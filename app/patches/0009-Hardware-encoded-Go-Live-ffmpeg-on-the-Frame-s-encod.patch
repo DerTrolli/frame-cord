@@ -1,0 +1,746 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 23:36:57 +0000
+Subject: [PATCH 09/11] Hardware-encoded Go Live: ffmpeg on the Frame's
+ encoder, frames swapped into Discord's stream
+
+---
+ src/main/frameEncoder.ts          | 272 ++++++++++++++++++++++++++++++
+ src/main/main.ts                  |   2 +
+ src/preload/VesktopNative.ts      |  17 ++
+ src/renderer/frame/headsetView.ts |  20 +++
+ src/renderer/frame/hwStream.ts    | 206 ++++++++++++++++++++++
+ src/renderer/frame/streamStats.ts |   5 +
+ src/renderer/patches/vaapiH264.ts |   9 +-
+ src/renderer/workers/vaapiH264.js |  65 +++++++
+ src/shared/IpcEvents.ts           |   6 +
+ 9 files changed, 599 insertions(+), 3 deletions(-)
+ create mode 100644 src/main/frameEncoder.ts
+ create mode 100644 src/renderer/frame/hwStream.ts
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+new file mode 100644
+index 0000000..a19460b
+--- /dev/null
++++ b/src/main/frameEncoder.ts
+@@ -0,0 +1,272 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Hardware encoding for Go Live on the Steam Frame. Chromium only has software encoders
++// here (OpenH264 costs a full CPU core and can't keep 30 fps), so ffmpeg reads the SteamVR
++// headset camera and encodes it on the Frame's own video encoder (V4L2 m2m). The H.264
++// access units are sent to the renderer, which swaps them into Discord's video sender.
++
++import { ChildProcess, execFile, spawn } from "child_process";
++import { existsSync, readdirSync, readFileSync } from "fs";
++import { join } from "path";
++
++import { WebContents } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { handle } from "./utils/ipcWrappers";
++
++const FFMPEG = process.env.FRAME_CORD_FFMPEG || "ffmpeg";
++const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
++const CAMERA_NAME = /steamvr/i;
++
++export interface HwEncodeOptions {
++    width: number;
++    height: number;
++    fps: number;
++    /** bits per second */
++    bitrate: number;
++    /** where to shrink the camera picture: on the GPU (Vulkan) or the CPU */
++    scaler?: "vulkan" | "cpu";
++}
++
++export interface AccessUnit {
++    data: Uint8Array;
++    key: boolean;
++}
++
++/** /dev/videoN of the SteamVR headset camera, or null. */
++export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): string | null {
++    try {
++        for (const dev of readdirSync(sysfs).sort()) {
++            const name = readFileSync(join(sysfs, dev, "name"), "utf8").trim();
++            if (CAMERA_NAME.test(name)) return `/dev/${dev}`;
++        }
++    } catch {
++        // no video4linux on this system
++    }
++    return null;
++}
++
++/** Even width for a height, keeping 16:9 like Discord's own stream sizes. */
++export function streamSize(height: number) {
++    const h = Math.max(2, Math.round(height / 2) * 2);
++    return { width: Math.round((h * 16) / 9 / 2) * 2, height: h };
++}
++
++/** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
++export function streamBitrate(width: number, height: number, fps: number) {
++    return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
++}
++
++/** ffmpeg arguments: camera -> scale + NV12 -> hardware H.264 -> Annex B with AUDs on stdout. */
++export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = process.env): string[] {
++    const input = env.FRAME_CORD_HWENC_INPUT
++        ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
++        : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
++    // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
++    // and the encoder hangs on 1080p, so drop frames first, then shrink.
++    const vulkan = (o.scaler ?? "vulkan") === "vulkan";
++    const vf =
++        env.FRAME_CORD_HWENC_VF ||
++        (vulkan
++            ? `fps=${o.fps},hwupload,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
++            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`);
++    return [
++        ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
++        "-hide_banner",
++        "-loglevel",
++        "warning",
++        "-fflags",
++        "nobuffer",
++        "-flags",
++        "low_delay",
++        ...input,
++        "-an",
++        "-vf",
++        vf,
++        "-c:v",
++        CODEC,
++        "-b:v",
++        String(o.bitrate),
++        "-maxrate",
++        String(o.bitrate),
++        // a keyframe every second so new viewers and lost packets recover quickly
++        "-g",
++        String(o.fps),
++        "-bf",
++        "0",
++        ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
++        // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
++        "-bsf:v",
++        "dump_extra=freq=keyframe,h264_metadata=aud=insert",
++        "-f",
++        "h264",
++        "pipe:1"
++    ];
++}
++
++/**
++ * Splits an H.264 Annex B byte stream into access units at access unit delimiters
++ * (NAL type 9). The delimiters are dropped; key is true when the unit has an IDR slice.
++ */
++export class AnnexBSplitter {
++    private buf = new Uint8Array(0);
++
++    constructor(private onUnit: (au: AccessUnit) => void) {}
++
++    push(chunk: Uint8Array) {
++        const merged = new Uint8Array(this.buf.length + chunk.length);
++        merged.set(this.buf);
++        merged.set(chunk, this.buf.length);
++        this.buf = merged;
++
++        const auds = findAuds(this.buf);
++        if (!auds.length) return;
++        for (let k = 0; k + 1 < auds.length; k++) this.emit(this.buf.subarray(auds[k], auds[k + 1]));
++        // keep the unit that is still arriving (and drop anything before the first AUD)
++        this.buf = this.buf.slice(auds[auds.length - 1]);
++    }
++
++    /** Emit what is left, e.g. when the encoder exits. */
++    flush() {
++        if (findAuds(this.buf)[0] === 0) this.emit(this.buf);
++        this.buf = new Uint8Array(0);
++    }
++
++    private emit(unit: Uint8Array) {
++        const nals = splitNals(unit).filter(n => (n[0] & 0x1f) !== 9);
++        if (!nals.length) return;
++        let size = 0;
++        for (const n of nals) size += 4 + n.length;
++        const data = new Uint8Array(size);
++        let o = 0;
++        let key = false;
++        for (const n of nals) {
++            data.set([0, 0, 0, 1], o);
++            data.set(n, o + 4);
++            o += 4 + n.length;
++            if ((n[0] & 0x1f) === 5) key = true;
++        }
++        this.onUnit({ data, key });
++    }
++}
++
++/** Start positions (including a 4-byte start code's leading zero) of every AUD NAL. */
++export function findAuds(b: Uint8Array): number[] {
++    const out: number[] = [];
++    for (let i = 0; i + 3 < b.length; i++) {
++        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
++            if ((b[i + 3] & 0x1f) === 9) out.push(i > 0 && b[i - 1] === 0 ? i - 1 : i);
++            i += 2;
++        }
++    }
++    return out;
++}
++
++/** NAL unit payloads (without start codes) in an Annex B buffer. */
++export function splitNals(b: Uint8Array): Uint8Array[] {
++    const starts: Array<[number, number]> = [];
++    for (let i = 0; i + 2 < b.length; i++) {
++        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
++            starts.push([i, i + 3]);
++            i += 2;
++        }
++    }
++    const out: Uint8Array[] = [];
++    for (let k = 0; k < starts.length; k++) {
++        let end = k + 1 < starts.length ? starts[k + 1][0] : b.length;
++        // a 4-byte start code's leading zero belongs to the next start code, not this NAL
++        while (end > starts[k][1] && b[end - 1] === 0 && k + 1 < starts.length) end--;
++        if (end > starts[k][1]) out.push(b.subarray(starts[k][1], end));
++    }
++    return out;
++}
++
++let probeResult: Promise<{ ok: boolean; reason?: string }> | null = null;
++
++/** Whether hardware Go Live can run here: a headset camera and an ffmpeg with the encoder. */
++export function probe() {
++    probeResult ??= new Promise(resolve => {
++        if (process.platform !== "linux") return resolve({ ok: false, reason: "not Linux" });
++        if (process.env.FRAME_CORD_HWENC === "0") return resolve({ ok: false, reason: "turned off" });
++        if (!process.env.FRAME_CORD_HWENC_INPUT && !findHeadsetCameraDevice())
++            return resolve({ ok: false, reason: "no SteamVR camera" });
++        execFile(FFMPEG, ["-hide_banner", "-encoders"], { timeout: 5000 }, (err, stdout) => {
++            if (err) return resolve({ ok: false, reason: `ffmpeg not usable: ${err.message}` });
++            if (!new RegExp(`\\b${CODEC}\\b`).test(stdout))
++                return resolve({ ok: false, reason: `ffmpeg has no ${CODEC}` });
++            resolve({ ok: true });
++        });
++    });
++    return probeResult;
++}
++
++let current: { proc: ChildProcess; target: WebContents } | null = null;
++
++export function stop() {
++    if (!current) return;
++    const { proc } = current;
++    current = null;
++    proc.kill("SIGTERM");
++    setTimeout(() => proc.exitCode === null && proc.kill("SIGKILL"), 2000);
++}
++
++export function start(target: WebContents, o: HwEncodeOptions) {
++    stop();
++    o = { scaler: (process.env.FRAME_CORD_HWENC_SCALER as "cpu" | "vulkan") || "vulkan", ...o };
++    const device = findHeadsetCameraDevice() ?? "/dev/video99";
++    const args = buildFfmpegArgs(device, o);
++    console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
++
++    const proc = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
++    const me = { proc, target };
++    current = me;
++    let units = 0;
++    const splitter = new AnnexBSplitter(au => {
++        units++;
++        if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key);
++    });
++    proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
++    // A GPU path that hangs without output: give up on it and use CPU scaling
++    if (o.scaler === "vulkan") {
++        setTimeout(
++            () => {
++                if (current === me && units === 0) proc.kill("SIGKILL");
++            },
++            Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000
++        );
++    }
++    let errTail = "";
++    proc.stderr!.on("data", (chunk: Buffer) => (errTail = (errTail + chunk.toString()).slice(-2000)));
++    proc.on("error", e => (errTail += `\n${e.message}`));
++    proc.on("close", code => {
++        splitter.flush();
++        console.log(`[FrameCord] hw-encode stopped (exit ${code}, ${units} frames) ${errTail.trim()}`);
++        // GPU scaling didn't work on this system: try again with CPU scaling
++        if (current === me && units === 0 && o.scaler === "vulkan") {
++            current = null;
++            console.log("[FrameCord] hw-encode retrying with CPU scaling");
++            return start(target, { ...o, scaler: "cpu" });
++        }
++        if (current === me) current = null;
++        if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim());
++    });
++}
++
++export function registerFrameEncoder() {
++    handle(IpcEvents.FRAME_HWENC_PROBE, () => probe());
++    handle(IpcEvents.FRAME_HWENC_START, (e, o: HwEncodeOptions) => {
++        if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
++        start(e.sender, {
++            width: o.width,
++            height: o.height,
++            fps: o.fps,
++            bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps)
++        });
++        return true;
++    });
++    handle(IpcEvents.FRAME_HWENC_STOP, () => stop());
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 31e045e..42a859f 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -17,6 +17,7 @@ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+ import { LEAN, LEAN_DISABLED_FEATURES, registerUpdaterStub } from "./frame";
++import { registerFrameEncoder } from "./frameEncoder";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, mainWin, openDeepLink } from "./mainWindow";
+@@ -128,6 +129,7 @@ function init() {
+         if (process.platform === "win32") app.setAppUserModelId("dev.vencord.vesktop");
+ 
+         registerScreenShareHandler();
++        registerFrameEncoder();
+         registerMediaPermissionsHandler();
+         initKeybinds();
+         initSocket();
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index a1bbaa8..6ec9557 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -96,6 +96,23 @@ export const VesktopNative = {
+         unmute: () => invoke<void>(IpcEvents.VIRT_MIC_UNMUTE),
+         stop: () => invoke<void>(IpcEvents.VIRT_MIC_STOP)
+     },
++    /** Frame Cord: hardware-encoded Go Live (Steam Frame). */
++    frameEncoder: {
++        probe: () => invoke<{ ok: boolean; reason?: string }>(IpcEvents.FRAME_HWENC_PROBE),
++        start: (o: { width: number; height: number; fps: number; bitrate?: number }) =>
++            invoke<boolean>(IpcEvents.FRAME_HWENC_START, o),
++        stop: () => invoke<void>(IpcEvents.FRAME_HWENC_STOP),
++        /** Only one listener at a time; a new one replaces the old. */
++        onFrames: (
++            onUnit: (data: Uint8Array, key: boolean) => void,
++            onEnded: (code: number | null, log: string) => void
++        ) => {
++            ipcRenderer.removeAllListeners(IpcEvents.FRAME_HWENC_AU);
++            ipcRenderer.removeAllListeners(IpcEvents.FRAME_HWENC_ENDED);
++            ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean) => onUnit(data, key));
++            ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string) => onEnded(code, log));
++        }
++    },
+     keybinds: {
+         getStatus: () => invoke<KeybindStatus>(IpcEvents.KEYBINDS_GET_STATUS),
+         getSocketPath: () => sendSync<string>(IpcEvents.KEYBINDS_GET_SOCKET_PATH),
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index 55ff62d..b415ab7 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -13,6 +13,7 @@ import { Logger } from "@vencord/types/utils";
+ import { openScreenSharePicker } from "renderer/components/ScreenSharePicker";
+ import { isLinux } from "renderer/utils";
+ 
++import { hardwareEncodingAvailable, startHardwareStream } from "./hwStream";
+ import { HEADSET_SOURCE_PREFIX } from "./sources";
+ 
+ const logger = new Logger("FrameCordHeadsetView");
+@@ -130,6 +131,25 @@ export async function getHeadsetDisplayMedia(getQuality: () => StreamQuality): P
+     }
+ 
+     const quality = getQuality();
++
++    // Preferred: the Frame's hardware encoder (a fraction of the CPU the software encoder needs)
++    if (quality.resolution > 0 && (await hardwareEncodingAvailable())) {
++        const height = quality.resolution;
++        const width = Math.round((height * 16) / 9 / 2) * 2;
++        try {
++            const hw = await startHardwareStream({
++                width,
++                height,
++                fps: quality.frameRate,
++                cameraDeviceId: camera.deviceId
++            });
++            console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, encoder: "hardware" })}`);
++            return hw;
++        } catch (e) {
++            logger.error("Hardware encoder failed to start, using software encoding", e);
++        }
++    }
++
+     let stream: MediaStream;
+     try {
+         stream = await navigator.mediaDevices.getUserMedia({ video: streamConstraints(camera.deviceId, quality) });
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+new file mode 100644
+index 0000000..674a437
+--- /dev/null
++++ b/src/renderer/frame/hwStream.ts
+@@ -0,0 +1,206 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Hardware-encoded Go Live. The main process runs ffmpeg on the Frame's video encoder and
++// sends H.264 access units here. Discord gets a placeholder track (a blank frame per access
++// unit, cheap for Chromium to encode), and the encoded-transform worker swaps each encoded
++// placeholder frame for the matching hardware-encoded one.
++// If the swap can't happen (no encryption worker, codec isn't H.264, encoder stops), the
++// placeholder is fed from the headset camera instead, i.e. the normal software path.
++
++import { getConnections } from "./streamStats";
++
++declare const MediaStreamTrackGenerator: new (init: { kind: "video" }) => MediaStreamTrack & {
++    writable: WritableStream<VideoFrame>;
++};
++declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack }) => {
++    readable: ReadableStream<VideoFrame>;
++};
++
++const log = (msg: string, extra?: unknown) =>
++    console.log(`[FrameCord] hw-encode ${msg}${extra === undefined ? "" : " " + JSON.stringify(extra)}`);
++
++const workers = new Set<Worker>();
++const workerListeners = new Set<(data: any) => void>();
++
++/** Called for every encryption worker Discord creates (see patches/vaapiH264). */
++export function registerEncryptionWorker(worker: Worker) {
++    workers.add(worker);
++    // Runs before Discord's own onmessage; our messages stop here
++    worker.addEventListener("message", e => {
++        const d = e.data;
++        if (d && typeof d === "object" && ("frameCordConfirmed" in d || "frameCordCodec" in d)) {
++            e.stopImmediatePropagation();
++            workerListeners.forEach(l => l(d));
++        }
++    });
++}
++
++function broadcast(msg: any) {
++    for (const w of workers) {
++        try {
++            w.postMessage(msg);
++        } catch {
++            workers.delete(w);
++        }
++    }
++}
++
++/** Find the SSRC Chromium uses for our track, via getStats on every open connection. */
++export async function findSsrc(track: MediaStreamTrack, connections = getConnections()): Promise<number | null> {
++    for (const pc of connections) {
++        try {
++            const report = await pc.getStats();
++            let sourceId: string | null = null;
++            report.forEach((s: any) => {
++                if (s.type === "media-source" && s.trackIdentifier === track.id) sourceId = s.id;
++            });
++            if (!sourceId) continue;
++            let ssrc: number | null = null;
++            report.forEach((s: any) => {
++                if (s.type === "outbound-rtp" && s.mediaSourceId === sourceId) ssrc = s.ssrc;
++            });
++            if (ssrc != null) return ssrc;
++        } catch {
++            // closed meanwhile
++        }
++    }
++    return null;
++}
++
++export interface HwStreamOptions {
++    width: number;
++    height: number;
++    fps: number;
++    /** Headset camera, used if the hardware path can't be used for this stream. */
++    cameraDeviceId: string;
++    /** How long to wait for the worker to confirm the swap before falling back. */
++    confirmTimeoutMs?: number;
++}
++
++export async function hardwareEncodingAvailable() {
++    try {
++        const r = await VesktopNative.frameEncoder?.probe();
++        if (!r?.ok) log("unavailable", r);
++        return !!r?.ok;
++    } catch {
++        return false;
++    }
++}
++
++/** Starts the hardware encoder and returns the placeholder stream to hand to Discord. */
++export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStream> {
++    const { width, height, fps } = o;
++    const generator = new MediaStreamTrackGenerator({ kind: "video" });
++    const writer = generator.writable.getWriter();
++
++    // One blank I420 frame, reused: black Y, neutral chroma
++    const blank = new Uint8Array(width * height * 1.5);
++    blank.fill(16, 0, width * height);
++    blank.fill(128, width * height);
++
++    let mode: "starting" | "hardware" | "fallback" | "stopped" = "starting";
++    let fallbackCamera: MediaStream | null = null;
++    let ssrc: number | null = null;
++    let timestamp = 0;
++
++    const writeBlank = () => {
++        timestamp += Math.round(1e6 / fps);
++        const frame = new VideoFrame(blank, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
++        writer.write(frame).catch(() => frame.close());
++    };
++
++    const stopHardware = () => {
++        VesktopNative.frameEncoder.stop().catch(() => {});
++        broadcast({ frameCordHw: false });
++    };
++
++    async function fallBack(reason: string, extra?: unknown) {
++        if (mode === "fallback" || mode === "stopped") return;
++        log(`falling back to software encoding: ${reason}`, extra);
++        mode = "fallback";
++        stopHardware();
++        try {
++            fallbackCamera = await navigator.mediaDevices.getUserMedia({
++                video: {
++                    deviceId: { exact: o.cameraDeviceId },
++                    height: { ideal: height, max: height },
++                    frameRate: { ideal: fps, max: fps },
++                    resizeMode: "crop-and-scale"
++                } as MediaTrackConstraints
++            });
++            if (mode !== "fallback") return stopTracks(fallbackCamera);
++            const reader = new MediaStreamTrackProcessor({
++                track: fallbackCamera.getVideoTracks()[0]
++            }).readable.getReader();
++            for (;;) {
++                const { value, done } = await reader.read();
++                if (done || mode !== "fallback") {
++                    value?.close();
++                    break;
++                }
++                await writer.write(value).catch(() => value.close());
++            }
++        } catch (e) {
++            log("fallback camera failed", String(e));
++        }
++    }
++
++    const onWorker = (d: any) => {
++        if (d.frameCordConfirmed && mode === "starting") {
++            mode = "hardware";
++            log("streaming with the hardware encoder", { width, height, fps, ssrc });
++        } else if (d.frameCordCodec) {
++            fallBack("Discord isn't sending H.264", d.frameCordCodec);
++        }
++    };
++    workerListeners.add(onWorker);
++
++    VesktopNative.frameEncoder.onFrames(
++        (data, key) => {
++            if (mode === "fallback" || mode === "stopped") return;
++            // the unit goes to the worker first, so it is queued when the placeholder arrives
++            if (ssrc != null) broadcast({ frameCordAu: data, key });
++            writeBlank();
++        },
++        (code, stderr) => {
++            if (mode === "stopped") return;
++            fallBack(`encoder stopped (exit ${code})`, stderr.slice(-400));
++        }
++    );
++
++    const ok = await VesktopNative.frameEncoder.start({ width, height, fps });
++    if (!ok) throw new Error("hardware encoder did not start");
++
++    // Learn the SSRC of our track once Discord has added it to a connection
++    (async () => {
++        const deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
++        while (mode === "starting" && ssrc == null && Date.now() < deadline) {
++            await new Promise(r => setTimeout(r, 250));
++            ssrc = await findSsrc(generator);
++            if (ssrc != null) broadcast({ frameCordHw: true, ssrc });
++        }
++        while (mode === "starting" && Date.now() < deadline) await new Promise(r => setTimeout(r, 250));
++        if (mode === "starting")
++            fallBack(ssrc == null ? "stream not found in any connection" : "worker never swapped a frame");
++    })();
++
++    const stop = generator.stop.bind(generator);
++    generator.stop = () => {
++        const wasHardware = mode !== "fallback";
++        mode = "stopped";
++        workerListeners.delete(onWorker);
++        if (wasHardware) stopHardware();
++        stopTracks(fallbackCamera);
++        stop();
++    };
++    generator.contentHint = "motion";
++    return new MediaStream([generator]);
++}
++
++function stopTracks(s: MediaStream | null) {
++    s?.getTracks().forEach(t => t.stop());
++}
+diff --git a/src/renderer/frame/streamStats.ts b/src/renderer/frame/streamStats.ts
+index 603b2d7..633a252 100644
+--- a/src/renderer/frame/streamStats.ts
++++ b/src/renderer/frame/streamStats.ts
+@@ -64,6 +64,11 @@ async function tick() {
+     }
+ }
+ 
++/** Peer connections created since startup that are still open. */
++export function getConnections(): RTCPeerConnection[] {
++    return [...connections].filter(pc => pc.connectionState !== "closed");
++}
++
+ export function installStreamStats(win: typeof globalThis = globalThis) {
+     const Original = win.RTCPeerConnection;
+     if (!Original || (Original as any).__frameCord) return;
+diff --git a/src/renderer/patches/vaapiH264.ts b/src/renderer/patches/vaapiH264.ts
+index 1216f29..15da833 100644
+--- a/src/renderer/patches/vaapiH264.ts
++++ b/src/renderer/patches/vaapiH264.ts
+@@ -5,7 +5,7 @@
+  */
+ 
+ import script from "file://../workers/vaapiH264.js";
+-import { Settings } from "renderer/settings";
++import { registerEncryptionWorker } from "renderer/frame/hwStream";
+ import { isLinux } from "renderer/utils";
+ 
+ import { addPatch } from "./shared";
+@@ -14,7 +14,8 @@ addPatch({
+     patches: [
+         {
+             find: '"Encoded transforms not supported"',
+-            predicate: () => isLinux && Settings.store.hardwareVideoEncoding,
++            // Frame Cord: always on Linux, Go Live hardware encoding on the Frame needs the worker
++            predicate: () => isLinux,
+             group: true,
+             replacement: [
+                 {
+@@ -41,7 +42,9 @@ addPatch({
+         const config = `const workerUrl = ${JSON.stringify(url.href)};\n`;
+         const blobUrl = URL.createObjectURL(new Blob([config, script], { type: "text/javascript" }));
+         try {
+-            return new Worker(blobUrl, options);
++            const worker = new Worker(blobUrl, options);
++            registerEncryptionWorker(worker);
++            return worker;
+         } finally {
+             URL.revokeObjectURL(blobUrl);
+         }
+diff --git a/src/renderer/workers/vaapiH264.js b/src/renderer/workers/vaapiH264.js
+index 2d3cc8f..ea45f21 100644
+--- a/src/renderer/workers/vaapiH264.js
++++ b/src/renderer/workers/vaapiH264.js
+@@ -38,6 +38,70 @@ function fixKeyframeHeaders(frame) {
+     frame.data = ordered.buffer;
+ }
+ 
++// Frame Cord: hardware-encoded Go Live. The page sends H.264 access units from the Frame's
++// video encoder; each frame Chromium encodes from the (blank) placeholder track is replaced
++// by the next one, so viewers get the hardware-encoded picture. Runs before Discord's own
++// encryption transform, like the fix above.
++const frameCordSwap = {
++    active: false,
++    ssrc: 0,
++    queue: [],
++    waitingForKey: true,
++    confirmed: false,
++    swapped: 0,
++    dropped: 0
++};
++
++function frameCordMessage(event) {
++    const d = event.data;
++    if (!d || typeof d !== "object") return;
++    if ("frameCordHw" in d) {
++        frameCordSwap.active = !!d.frameCordHw;
++        frameCordSwap.ssrc = d.ssrc >>> 0;
++        frameCordSwap.queue = [];
++        frameCordSwap.waitingForKey = true;
++        frameCordSwap.confirmed = false;
++        event.stopImmediatePropagation();
++    } else if ("frameCordAu" in d) {
++        if (frameCordSwap.active) {
++            frameCordSwap.queue.push({ data: d.frameCordAu, key: !!d.key });
++            // fell behind (Chromium skipped placeholder frames): restart at the next keyframe
++            if (frameCordSwap.queue.length > 8) {
++                frameCordSwap.queue = [];
++                frameCordSwap.waitingForKey = true;
++                frameCordSwap.dropped++;
++            }
++        }
++        event.stopImmediatePropagation();
++    }
++}
++self.addEventListener("message", frameCordMessage);
++
++/** Returns false when the frame should be dropped instead of sent. */
++function frameCordSwapFrame(frame) {
++    if (!frameCordSwap.active) return true;
++    const meta = frame.getMetadata();
++    // only the Go Live sender; a webcam in the same call keeps its own picture
++    if (meta.synchronizationSource !== frameCordSwap.ssrc) return true;
++    if (meta.mimeType !== "video/H264") {
++        self.postMessage({ frameCordCodec: meta.mimeType });
++        return true;
++    }
++    let unit = frameCordSwap.queue.shift();
++    if (frameCordSwap.waitingForKey) {
++        while (unit && !unit.key) unit = frameCordSwap.queue.shift();
++    }
++    if (!unit) return false;
++    frameCordSwap.waitingForKey = false;
++    frame.data = unit.data;
++    frameCordSwap.swapped++;
++    if (!frameCordSwap.confirmed) {
++        frameCordSwap.confirmed = true;
++        self.postMessage({ frameCordConfirmed: true });
++    }
++    return true;
++}
++
+ self.addEventListener("rtctransform", ({ transformer }) => {
+     if (!transformer.options.vesktopVideoSender) {
+         return;
+@@ -46,6 +110,7 @@ self.addEventListener("rtctransform", ({ transformer }) => {
+     const readable = transformer.readable.pipeThrough(
+         new TransformStream({
+             transform(frame, controller) {
++                if (!frameCordSwapFrame(frame)) return;
+                 fixKeyframeHeaders(frame);
+                 controller.enqueue(frame);
+             }
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index cb86216..94f656b 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -53,6 +53,12 @@ export const enum IpcEvents {
+     VIRT_MIC_UNMUTE = "VCD_VIRT_MIC_UNMUTE",
+     VIRT_MIC_STOP = "VCD_VIRT_MIC_STOP",
+ 
++    FRAME_HWENC_PROBE = "FC_HWENC_PROBE",
++    FRAME_HWENC_START = "FC_HWENC_START",
++    FRAME_HWENC_STOP = "FC_HWENC_STOP",
++    FRAME_HWENC_AU = "FC_HWENC_AU",
++    FRAME_HWENC_ENDED = "FC_HWENC_ENDED",
++
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+     RPC_CLOSE = "VCD_RPC_CLOSE",

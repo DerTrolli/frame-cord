@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 23:50:53 +0000
+Subject: [PATCH 11/11] Fix hardware Go Live: ArrayBuffer for swapped frames,
+ stale encoder exits, camera lookup order; repeat SPS/PPS on keyframes
+
+---
+ src/main/frameEncoder.ts          |  4 +++-
+ src/main/frameEncoderCore.ts      | 35 +++++++++++++++++++++++++------
+ src/renderer/workers/vaapiH264.js |  4 +++-
+ 3 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 2bc988c..5b28537 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -93,7 +93,9 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+             console.log("[FrameCord] hw-encode retrying with CPU scaling");
+             return start(target, { ...o, scaler: "cpu" });
+         }
+-        if (current === me) current = null;
++        // an encoder replaced by a newer start() must not end the newer stream
++        if (current !== me) return;
++        current = null;
+         if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim());
+     });
+ }
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 2f828e0..427aa51 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -33,13 +33,22 @@ export interface AccessUnit {
+ 
+ /** /dev/videoN of the SteamVR headset camera, or null. */
+ export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): string | null {
++    let devs: string[];
+     try {
+-        for (const dev of readdirSync(sysfs).sort()) {
+-            const name = readFileSync(join(sysfs, dev, "name"), "utf8").trim();
+-            if (CAMERA_NAME.test(name)) return `/dev/${dev}`;
+-        }
++        devs = readdirSync(sysfs);
+     } catch {
+-        // no video4linux on this system
++        return null; // no video4linux on this system
++    }
++    // numeric order: video2 before video10
++    devs.sort(
++        (a, b) => (Number(a.replace(/\D/g, "")) || 0) - (Number(b.replace(/\D/g, "")) || 0) || a.localeCompare(b)
++    );
++    for (const dev of devs) {
++        try {
++            if (CAMERA_NAME.test(readFileSync(join(sysfs, dev, "name"), "utf8").trim())) return `/dev/${dev}`;
++        } catch {
++            // unreadable entry: skip it
++        }
+     }
+     return null;
+ }
+@@ -132,9 +141,23 @@ export class AnnexBSplitter {
+         this.buf = new Uint8Array(0);
+     }
+ 
++    private sps: Uint8Array | null = null;
++    private pps: Uint8Array | null = null;
++
+     private emit(unit: Uint8Array) {
+-        const nals = splitNals(unit).filter(n => (n[0] & 0x1f) !== 9);
++        let nals = splitNals(unit).filter(n => (n[0] & 0x1f) !== 9);
+         if (!nals.length) return;
++        // Remember the stream headers and put them in front of every keyframe that lacks
++        // them (the Frame's encoder only sends them once), so late viewers can decode.
++        const types = nals.map(n => n[0] & 0x1f);
++        if (types.includes(7)) this.sps = nals[types.indexOf(7)].slice();
++        if (types.includes(8)) this.pps = nals[types.indexOf(8)].slice();
++        if (types.includes(5)) {
++            const add: Uint8Array[] = [];
++            if (!types.includes(7) && this.sps) add.push(this.sps);
++            if (!types.includes(8) && this.pps) add.push(this.pps);
++            if (add.length) nals = [...add, ...nals];
++        }
+         let size = 0;
+         for (const n of nals) size += 4 + n.length;
+         const data = new Uint8Array(size);
+diff --git a/src/renderer/workers/vaapiH264.js b/src/renderer/workers/vaapiH264.js
+index ea45f21..6cb868b 100644
+--- a/src/renderer/workers/vaapiH264.js
++++ b/src/renderer/workers/vaapiH264.js
+@@ -93,7 +93,9 @@ function frameCordSwapFrame(frame) {
+     }
+     if (!unit) return false;
+     frameCordSwap.waitingForKey = false;
+-    frame.data = unit.data;
++    const u = unit.data;
++    // RTCEncodedVideoFrame.data only takes an ArrayBuffer
++    frame.data = u instanceof ArrayBuffer ? u : u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+     frameCordSwap.swapped++;
+     if (!frameCordSwap.confirmed) {
+         frameCordSwap.confirmed = true;

@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: 24
       - run: corepack enable
+      - name: ffmpeg and xvfb for the hardware Go Live tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1
@@ -39,13 +41,13 @@ jobs:
         with:
           node-version: 24
       - run: corepack enable
+      - name: ffmpeg and xvfb for the hardware Go Live tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1
           npx playwright install --with-deps chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
-      - name: Install xvfb for the launch test
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
       - name: Build, test and launch-test the ARM64 app
         run: FC_SMOKE=1 app/build.sh
       - uses: actions/upload-artifact@v4

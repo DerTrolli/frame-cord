@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 23:37:51 +0000
+Subject: [PATCH 10/11] Split hardware encoder helpers into a core module; set
+ VBV buffer
+
+---
+ src/main/frameEncoder.ts     | 174 ++-------------------------------
+ src/main/frameEncoderCore.ts | 182 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 190 insertions(+), 166 deletions(-)
+ create mode 100644 src/main/frameEncoderCore.ts
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index a19460b..2bc988c 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -10,180 +10,22 @@
+ // access units are sent to the renderer, which swaps them into Discord's video sender.
+ 
+ import { ChildProcess, execFile, spawn } from "child_process";
+-import { existsSync, readdirSync, readFileSync } from "fs";
+-import { join } from "path";
++import { existsSync } from "fs";
+ 
+ import { WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
++import {
++    AnnexBSplitter,
++    buildFfmpegArgs,
++    findHeadsetCameraDevice,
++    HwEncodeOptions,
++    streamBitrate
++} from "./frameEncoderCore";
+ import { handle } from "./utils/ipcWrappers";
+ 
+ const FFMPEG = process.env.FRAME_CORD_FFMPEG || "ffmpeg";
+ const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
+-const CAMERA_NAME = /steamvr/i;
+-
+-export interface HwEncodeOptions {
+-    width: number;
+-    height: number;
+-    fps: number;
+-    /** bits per second */
+-    bitrate: number;
+-    /** where to shrink the camera picture: on the GPU (Vulkan) or the CPU */
+-    scaler?: "vulkan" | "cpu";
+-}
+-
+-export interface AccessUnit {
+-    data: Uint8Array;
+-    key: boolean;
+-}
+-
+-/** /dev/videoN of the SteamVR headset camera, or null. */
+-export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): string | null {
+-    try {
+-        for (const dev of readdirSync(sysfs).sort()) {
+-            const name = readFileSync(join(sysfs, dev, "name"), "utf8").trim();
+-            if (CAMERA_NAME.test(name)) return `/dev/${dev}`;
+-        }
+-    } catch {
+-        // no video4linux on this system
+-    }
+-    return null;
+-}
+-
+-/** Even width for a height, keeping 16:9 like Discord's own stream sizes. */
+-export function streamSize(height: number) {
+-    const h = Math.max(2, Math.round(height / 2) * 2);
+-    return { width: Math.round((h * 16) / 9 / 2) * 2, height: h };
+-}
+-
+-/** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
+-export function streamBitrate(width: number, height: number, fps: number) {
+-    return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
+-}
+-
+-/** ffmpeg arguments: camera -> scale + NV12 -> hardware H.264 -> Annex B with AUDs on stdout. */
+-export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = process.env): string[] {
+-    const input = env.FRAME_CORD_HWENC_INPUT
+-        ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
+-        : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
+-    // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
+-    // and the encoder hangs on 1080p, so drop frames first, then shrink.
+-    const vulkan = (o.scaler ?? "vulkan") === "vulkan";
+-    const vf =
+-        env.FRAME_CORD_HWENC_VF ||
+-        (vulkan
+-            ? `fps=${o.fps},hwupload,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
+-            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`);
+-    return [
+-        ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
+-        "-hide_banner",
+-        "-loglevel",
+-        "warning",
+-        "-fflags",
+-        "nobuffer",
+-        "-flags",
+-        "low_delay",
+-        ...input,
+-        "-an",
+-        "-vf",
+-        vf,
+-        "-c:v",
+-        CODEC,
+-        "-b:v",
+-        String(o.bitrate),
+-        "-maxrate",
+-        String(o.bitrate),
+-        // a keyframe every second so new viewers and lost packets recover quickly
+-        "-g",
+-        String(o.fps),
+-        "-bf",
+-        "0",
+-        ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
+-        // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
+-        "-bsf:v",
+-        "dump_extra=freq=keyframe,h264_metadata=aud=insert",
+-        "-f",
+-        "h264",
+-        "pipe:1"
+-    ];
+-}
+-
+-/**
+- * Splits an H.264 Annex B byte stream into access units at access unit delimiters
+- * (NAL type 9). The delimiters are dropped; key is true when the unit has an IDR slice.
+- */
+-export class AnnexBSplitter {
+-    private buf = new Uint8Array(0);
+-
+-    constructor(private onUnit: (au: AccessUnit) => void) {}
+-
+-    push(chunk: Uint8Array) {
+-        const merged = new Uint8Array(this.buf.length + chunk.length);
+-        merged.set(this.buf);
+-        merged.set(chunk, this.buf.length);
+-        this.buf = merged;
+-
+-        const auds = findAuds(this.buf);
+-        if (!auds.length) return;
+-        for (let k = 0; k + 1 < auds.length; k++) this.emit(this.buf.subarray(auds[k], auds[k + 1]));
+-        // keep the unit that is still arriving (and drop anything before the first AUD)
+-        this.buf = this.buf.slice(auds[auds.length - 1]);
+-    }
+-
+-    /** Emit what is left, e.g. when the encoder exits. */
+-    flush() {
+-        if (findAuds(this.buf)[0] === 0) this.emit(this.buf);
+-        this.buf = new Uint8Array(0);
+-    }
+-
+-    private emit(unit: Uint8Array) {
+-        const nals = splitNals(unit).filter(n => (n[0] & 0x1f) !== 9);
+-        if (!nals.length) return;
+-        let size = 0;
+-        for (const n of nals) size += 4 + n.length;
+-        const data = new Uint8Array(size);
+-        let o = 0;
+-        let key = false;
+-        for (const n of nals) {
+-            data.set([0, 0, 0, 1], o);
+-            data.set(n, o + 4);
+-            o += 4 + n.length;
+-            if ((n[0] & 0x1f) === 5) key = true;
+-        }
+-        this.onUnit({ data, key });
+-    }
+-}
+-
+-/** Start positions (including a 4-byte start code's leading zero) of every AUD NAL. */
+-export function findAuds(b: Uint8Array): number[] {
+-    const out: number[] = [];
+-    for (let i = 0; i + 3 < b.length; i++) {
+-        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
+-            if ((b[i + 3] & 0x1f) === 9) out.push(i > 0 && b[i - 1] === 0 ? i - 1 : i);
+-            i += 2;
+-        }
+-    }
+-    return out;
+-}
+-
+-/** NAL unit payloads (without start codes) in an Annex B buffer. */
+-export function splitNals(b: Uint8Array): Uint8Array[] {
+-    const starts: Array<[number, number]> = [];
+-    for (let i = 0; i + 2 < b.length; i++) {
+-        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
+-            starts.push([i, i + 3]);
+-            i += 2;
+-        }
+-    }
+-    const out: Uint8Array[] = [];
+-    for (let k = 0; k < starts.length; k++) {
+-        let end = k + 1 < starts.length ? starts[k + 1][0] : b.length;
+-        // a 4-byte start code's leading zero belongs to the next start code, not this NAL
+-        while (end > starts[k][1] && b[end - 1] === 0 && k + 1 < starts.length) end--;
+-        if (end > starts[k][1]) out.push(b.subarray(starts[k][1], end));
+-    }
+-    return out;
+-}
+ 
+ let probeResult: Promise<{ ok: boolean; reason?: string }> | null = null;
+ 
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+new file mode 100644
+index 0000000..2f828e0
+--- /dev/null
++++ b/src/main/frameEncoderCore.ts
+@@ -0,0 +1,182 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Pure helpers (no Electron) for hardware encoding of Go Live; see frameEncoder.ts.
++// Hardware encoding for Go Live on the Steam Frame. Chromium only has software encoders
++// here (OpenH264 costs a full CPU core and can't keep 30 fps), so ffmpeg reads the SteamVR
++// headset camera and encodes it on the Frame's own video encoder (V4L2 m2m). The H.264
++// access units are sent to the renderer, which swaps them into Discord's video sender.
++
++import { readdirSync, readFileSync } from "fs";
++import { join } from "path";
++
++const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
++const CAMERA_NAME = /steamvr/i;
++
++export interface HwEncodeOptions {
++    width: number;
++    height: number;
++    fps: number;
++    /** bits per second */
++    bitrate: number;
++    /** where to shrink the camera picture: on the GPU (Vulkan) or the CPU */
++    scaler?: "vulkan" | "cpu";
++}
++
++export interface AccessUnit {
++    data: Uint8Array;
++    key: boolean;
++}
++
++/** /dev/videoN of the SteamVR headset camera, or null. */
++export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): string | null {
++    try {
++        for (const dev of readdirSync(sysfs).sort()) {
++            const name = readFileSync(join(sysfs, dev, "name"), "utf8").trim();
++            if (CAMERA_NAME.test(name)) return `/dev/${dev}`;
++        }
++    } catch {
++        // no video4linux on this system
++    }
++    return null;
++}
++
++/** Even width for a height, keeping 16:9 like Discord's own stream sizes. */
++export function streamSize(height: number) {
++    const h = Math.max(2, Math.round(height / 2) * 2);
++    return { width: Math.round((h * 16) / 9 / 2) * 2, height: h };
++}
++
++/** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
++export function streamBitrate(width: number, height: number, fps: number) {
++    return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
++}
++
++/** ffmpeg arguments: camera -> scale + NV12 -> hardware H.264 -> Annex B with AUDs on stdout. */
++export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = process.env): string[] {
++    const input = env.FRAME_CORD_HWENC_INPUT
++        ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
++        : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
++    // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
++    // and the encoder hangs on 1080p, so drop frames first, then shrink.
++    const vulkan = (o.scaler ?? "vulkan") === "vulkan";
++    const vf =
++        env.FRAME_CORD_HWENC_VF ||
++        (vulkan
++            ? `fps=${o.fps},hwupload,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
++            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`);
++    return [
++        ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
++        "-hide_banner",
++        "-loglevel",
++        "warning",
++        "-fflags",
++        "nobuffer",
++        "-flags",
++        "low_delay",
++        ...input,
++        "-an",
++        "-vf",
++        vf,
++        "-c:v",
++        CODEC,
++        "-b:v",
++        String(o.bitrate),
++        "-maxrate",
++        String(o.bitrate),
++        "-bufsize",
++        String(o.bitrate),
++        // a keyframe every second so new viewers and lost packets recover quickly
++        "-g",
++        String(o.fps),
++        "-bf",
++        "0",
++        ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
++        // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
++        "-bsf:v",
++        "dump_extra=freq=keyframe,h264_metadata=aud=insert",
++        "-f",
++        "h264",
++        "pipe:1"
++    ];
++}
++
++/**
++ * Splits an H.264 Annex B byte stream into access units at access unit delimiters
++ * (NAL type 9). The delimiters are dropped; key is true when the unit has an IDR slice.
++ */
++export class AnnexBSplitter {
++    private buf = new Uint8Array(0);
++
++    constructor(private onUnit: (au: AccessUnit) => void) {}
++
++    push(chunk: Uint8Array) {
++        const merged = new Uint8Array(this.buf.length + chunk.length);
++        merged.set(this.buf);
++        merged.set(chunk, this.buf.length);
++        this.buf = merged;
++
++        const auds = findAuds(this.buf);
++        if (!auds.length) return;
++        for (let k = 0; k + 1 < auds.length; k++) this.emit(this.buf.subarray(auds[k], auds[k + 1]));
++        // keep the unit that is still arriving (and drop anything before the first AUD)
++        this.buf = this.buf.slice(auds[auds.length - 1]);
++    }
++
++    /** Emit what is left, e.g. when the encoder exits. */
++    flush() {
++        if (findAuds(this.buf)[0] === 0) this.emit(this.buf);
++        this.buf = new Uint8Array(0);
++    }
++
++    private emit(unit: Uint8Array) {
++        const nals = splitNals(unit).filter(n => (n[0] & 0x1f) !== 9);
++        if (!nals.length) return;
++        let size = 0;
++        for (const n of nals) size += 4 + n.length;
++        const data = new Uint8Array(size);
++        let o = 0;
++        let key = false;
++        for (const n of nals) {
++            data.set([0, 0, 0, 1], o);
++            data.set(n, o + 4);
++            o += 4 + n.length;
++            if ((n[0] & 0x1f) === 5) key = true;
++        }
++        this.onUnit({ data, key });
++    }
++}
++
++/** Start positions (including a 4-byte start code's leading zero) of every AUD NAL. */
++export function findAuds(b: Uint8Array): number[] {
++    const out: number[] = [];
++    for (let i = 0; i + 3 < b.length; i++) {
++        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
++            if ((b[i + 3] & 0x1f) === 9) out.push(i > 0 && b[i - 1] === 0 ? i - 1 : i);
++            i += 2;
++        }
++    }
++    return out;
++}
++
++/** NAL unit payloads (without start codes) in an Annex B buffer. */
++export function splitNals(b: Uint8Array): Uint8Array[] {
++    const starts: Array<[number, number]> = [];
++    for (let i = 0; i + 2 < b.length; i++) {
++        if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1) {
++            starts.push([i, i + 3]);
++            i += 2;
++        }
++    }
++    const out: Uint8Array[] = [];
++    for (let k = 0; k < starts.length; k++) {
++        let end = k + 1 < starts.length ? starts[k + 1][0] : b.length;
++        // a 4-byte start code's leading zero belongs to the next start code, not this NAL
++        while (end > starts[k][1] && b[end - 1] === 0 && k + 1 < starts.length) end--;
++        if (end > starts[k][1]) out.push(b.subarray(starts[k][1], end));
++    }
++    return out;
++}

@@ -60,7 +60,9 @@ pnpm install --frozen-lockfile --reporter=silent
 echo "==> Upstream checks (lint, format, types)"
 pnpm test
 
-echo "==> Frame Cord tests (headset view in Chromium with a fake camera)"
+# The end-to-end tests run in Electron's own Chromium (it decodes H.264)
+[ -x node_modules/electron/dist/electron ] || node node_modules/electron/install.js
+echo "==> Frame Cord tests (headset view, hardware Go Live unit + end to end)"
 "$here/tests/run.sh" "$src"
 
 [ "$mode" = check ] && { echo "==> Patches apply and pass checks"; exit 0; }

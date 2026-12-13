@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
-# Runs the headsetView browser tests against a patched Vesktop tree.
+# Runs the Frame Cord tests against a patched Vesktop tree.
 #   app/tests/run.sh <patched-source-dir>
-# Needs node >= 22, the tree's node_modules (esbuild), and playwright with Chromium.
-set -euo pipefail
+# 1. run.mjs   headsetView browser tests (Playwright Chromium)
+# 2. unit.mjs  hardware Go Live: ffmpeg args, Annex B splitter, camera finder, encoder retry, worker logic
+# 3. e2e.mjs   hardware Go Live end to end in Electron's Chromium (H.264) under xvfb
+# Needs node >= 22, the tree's node_modules (esbuild, electron), ffmpeg with libx264, xvfb-run, playwright.
+# Only run one part with PARTS="unit e2e" etc.
+set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: run.sh <patched vesktop source dir>}" && pwd)
-exec node "$here/run.mjs" "$src"
+parts=${PARTS:-"headset unit e2e"}
+# these confuse Electron / the Node test processes
+unset NODE_OPTIONS
+rc=0
+for p in $parts; do
+    echo "=== $p"
+    case $p in
+        headset) node "$here/run.mjs" "$src" ;;
+        unit) node "$here/unit.mjs" "$src" 2>&1 | grep -v '^\[FrameCord\]' ; [ "${PIPESTATUS[0]}" -eq 0 ] ;;
+        e2e) node "$here/e2e.mjs" "$src" 2>&1 | grep -v -E 'dbus|ERROR:|agent-proxy|redirector.gvt1|Don.t test which|Use the Read tool|If a host that' ; [ "${PIPESTATUS[0]}" -eq 0 ] ;;
+        *) echo "unknown part $p"; false ;;
+    esac || rc=1
+done
+exit $rc
