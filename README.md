@@ -20,6 +20,8 @@ What it does:
 2. Runs `tools/probe.sh`, which only reads system information (no sudo, no installs, no settings changed) and writes `~/frame-cord-report.txt`.
 3. Keeps watching for 15 minutes in the background. Start a game in VR during that time so the report shows what game capture is available.
 
+While the repository is private, either set a read-only token first (`export FRAME_CORD_TOKEN=...`), or download `tools/probe.sh` and run `bash probe.sh`, then `bash probe.sh --watch 15` while you play.
+
 Then send `~/frame-cord-report.txt` back. Your user name and device name are replaced with `<user>` and `<host>`.
 
 To remove it: `rm -rf ~/.local/share/frame-cord ~/frame-cord-report.txt`
