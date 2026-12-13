@@ -7,8 +7,13 @@
 # nodes every 15 s. When you close Vesktop, it writes
 # ~/frame-cord-vesktop-report.txt for you to send back.
 #
+# Screen share: under gamescope, Chromium only asks the screen-share portal
+# (PipeWire) when XDG_SESSION_TYPE=wayland, so we set that and keep drawing
+# on X11 with --ozone-platform=x11. Same approach as Steamcord (BSD-3).
+#
 # Usage:
 #   try-vesktop.sh            install if needed, then start with logging
+#   try-vesktop.sh --x11      start with the old X11 capture (for comparison)
 #   try-vesktop.sh --install  install and add the menu entry only
 #   try-vesktop.sh --remove   remove the test install and menu entry
 
@@ -113,17 +118,42 @@ run_vesktop() {
   MON_PID=$!
   trap 'kill "$MON_PID" 2>/dev/null' EXIT
 
-  say "Starting Vesktop. Close it when you are done testing."
-  # shellcheck disable=SC2046
-  ELECTRON_ENABLE_LOGGING=1 "$APPDIR/vesktop" $(sandbox_flags) >"$LOG" 2>&1
+  local mode="${CAPTURE_MODE:-portal}" started
+  started="$(date '+%Y-%m-%d %H:%M:%S')"
+  local -a flags=(--enable-features=WebRtcPipeWireCamera)
+  local -a envs=(ELECTRON_ENABLE_LOGGING=1)
+  [ -n "$(sandbox_flags)" ] && flags+=("$(sandbox_flags)")
+  if [ "$mode" = "portal" ] && [ "${XDG_CURRENT_DESKTOP:-}" = "gamescope" ]; then
+    envs+=(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}")
+    flags+=(--ozone-platform=x11)
+  fi
+  {
+    printf 'Capture mode: %s\nEnv: %s\nFlags: %s\n' "$mode" "${envs[*]}" "${flags[*]}"
+    printf '\n===== Portal setup =====\n'
+    ls /usr/share/xdg-desktop-portal/portals/ 2>&1
+    for f in /usr/share/xdg-desktop-portal/*.conf /etc/xdg-desktop-portal/*.conf "$HOME"/.config/xdg-desktop-portal/*.conf; do
+      [ -f "$f" ] && { echo "--- $f"; cat "$f"; }
+    done
+    systemctl --user --no-pager --plain list-units 'xdg-desktop-portal*' 2>&1 | head -12
+  } >>"$REPORT" 2>&1
+
+  say "Starting Vesktop ($mode capture). Close it when you are done testing."
+  env "${envs[@]}" "$APPDIR/vesktop" "${flags[@]}" >"$LOG" 2>&1
   local rc=$?
+  {
+    printf '\n===== Portal and PipeWire journal during the test =====\n'
+    journalctl --user --no-pager -o short-monotonic --since "$started" \
+      -u 'xdg-desktop-portal*' -u pipewire -u wireplumber -u steamvr-v4l2cam 2>&1 | tail -200
+  } >>"$REPORT" 2>&1
 
   kill "$MON_PID" 2>/dev/null
   wait "$MON_PID" 2>/dev/null
   {
     printf '\n===== Vesktop exited with code %s at %s =====\n' "$rc" "$(date -u '+%H:%M:%S')"
     printf '\n===== Vesktop log (errors and warnings, last 300 lines) =====\n'
-    grep -aiE 'error|warn|fail|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|sandbox' "$LOG" | tail -300
+    grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox' "$LOG" | tail -300
+    printf '\n===== Vesktop log, last 60 lines =====\n'
+    tail -60 "$LOG"
   } >>"$REPORT"
   redact
   say "Report written to: $REPORT"
@@ -133,6 +163,7 @@ case "${1:-}" in
   --install) install_vesktop ;;
   --remove) remove_vesktop ;;
   -h|--help) sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  --x11) CAPTURE_MODE=x11 run_vesktop ;;
   "") run_vesktop ;;
   *) die "Unknown option: $1 (try --help)" ;;
 esac

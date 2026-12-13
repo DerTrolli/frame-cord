@@ -21,6 +21,7 @@
 - Vesktop showed a "severely outdated" warning: 1.6.7 was pinned from a stale page; newest is 1.7.2 (27 Nov 2026). Pin bumped; weekly `vesktop-bump` workflow now opens PRs for new releases.
 
 ## Next
+- Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
 - Confirm what the game share and the camera show (flat view, one eye, both eyes) and stream quality.
 - Phase 1: standalone launch without the desktop (non-Steam app entry or SteamVR driver), mic set to echo_cancel_source.
 - Then choose the window route and the game capture route; write the Phase 1 spec.

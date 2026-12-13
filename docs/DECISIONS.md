@@ -16,5 +16,7 @@ One line each, with the reason. Every agent reads this before working.
 | 2026-12-13 | App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
 | 2026-12-13 | v1 beta ships with full README, CONTRIBUTING, ARCHITECTURE and TESTING docs so forks can build and test easily | User request |
 | 2026-12-13 | Pin Vesktop by version + SHA-256 in tools/try-vesktop.sh; tools/bump-vesktop.sh + weekly workflow propose bumps | Stale pin caused an outdated warning; bumps stay reviewable |
+| 2026-12-13 | Under gamescope, start Vesktop with XDG_SESSION_TYPE=wayland and --ozone-platform=x11 so Chromium uses the ScreenCast portal (PipeWire) instead of X11 capture | X11 capture can't see VR games and crashed on full screen; approach from Steamcord (BSD-3) |
+| 2026-12-13 | Camera via PipeWire (WebRtcPipeWireCamera) instead of raw V4L2 | Raw V4L2 SteamVR camera showed swapped colours |
 
 Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
