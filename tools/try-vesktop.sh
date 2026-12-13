@@ -7,6 +7,9 @@
 # nodes every 15 s. When you close Vesktop, it writes
 # ~/frame-cord-vesktop-report.txt for you to send back.
 #
+# The report covers the whole session: a snapshot every 15 s while Vesktop
+# runs, then the portal/PipeWire journal and Vesktop's log when you close it.
+#
 # Screen share: under gamescope, Chromium only asks the screen-share portal
 # (PipeWire) when XDG_SESSION_TYPE=wayland, so we set that and keep drawing
 # on X11 with --ozone-platform=x11. Same approach as Steamcord (BSD-3).
@@ -14,6 +17,7 @@
 # Usage:
 #   try-vesktop.sh            install if needed, then start with logging
 #   try-vesktop.sh --x11      start with the old X11 capture (for comparison)
+#   PW_CAMERA=1 try-vesktop.sh  read the camera through PipeWire (experimental)
 #   try-vesktop.sh --install  install and add the menu entry only
 #   try-vesktop.sh --remove   remove the test install and menu entry
 
@@ -107,6 +111,8 @@ monitor() {
 
 run_vesktop() {
   install_vesktop
+  # Keep the previous report instead of overwriting it.
+  [ -s "$REPORT" ] && mv -f "$REPORT" "${REPORT%.txt}-previous.txt"
   : >"$REPORT"
   {
     printf 'Frame Cord Vesktop test, Vesktop %s\nStarted (UTC): %s\n' "$VESKTOP_VERSION" "$(date -u '+%Y-%m-%d %H:%M:%S')"
@@ -120,7 +126,8 @@ run_vesktop() {
 
   local mode="${CAPTURE_MODE:-portal}" started
   started="$(date '+%Y-%m-%d %H:%M:%S')"
-  local -a flags=(--enable-features=WebRtcPipeWireCamera)
+  local -a flags=()
+  [ "${PW_CAMERA:-0}" = "1" ] && flags+=(--enable-features=WebRtcPipeWireCamera)
   local -a envs=(ELECTRON_ENABLE_LOGGING=1)
   [ -n "$(sandbox_flags)" ] && flags+=("$(sandbox_flags)")
   if [ "$mode" = "portal" ] && [ "${XDG_CURRENT_DESKTOP:-}" = "gamescope" ]; then
@@ -162,7 +169,7 @@ run_vesktop() {
 case "${1:-}" in
   --install) install_vesktop ;;
   --remove) remove_vesktop ;;
-  -h|--help) sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,22p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   --x11) CAPTURE_MODE=x11 run_vesktop ;;
   "") run_vesktop ;;
   *) die "Unknown option: $1 (try --help)" ;;
