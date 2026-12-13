@@ -1,6 +1,7 @@
 name: vesktop-bump
 # Weekly check for a new Vesktop release. Opens a pull request that bumps the
-# pinned version and checksum; CI runs on it, then a person tests on the Frame.
+# pinned version and checksum (tools/try-vesktop.sh) and the app pin
+# (app/UPSTREAM); CI (app.yml --check) shows whether our patches still apply, then a person tests on the Frame.
 on:
   schedule:
     - cron: "0 6 * * 1"
@@ -32,4 +33,4 @@ jobs:
           git commit -am "Bump pinned Vesktop to $VERSION"
           git push -u origin "$branch"
           gh pr create --title "Bump pinned Vesktop to $VERSION" \
-            --body "New Vesktop release [v$VERSION](https://github.com/Vencord/Vesktop/releases/tag/v$VERSION). Checksum computed from the release download. Before merging, run the device test checklist on the Steam Frame."
+            --body "New Vesktop release [v$VERSION](https://github.com/Vencord/Vesktop/releases/tag/v$VERSION). Checksum computed from the release download; app/UPSTREAM tag and commit updated. The app workflow check shows whether the patch queue still applies. Before merging, run the device test checklist on the Steam Frame."

@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+# Frame Cord installer and launcher setup for the Steam Frame (SteamOS ARM64).
+#
+# Installs the latest Frame Cord release from GitHub, keeps the previous
+# version for rollback, and writes a launcher (~/.local/bin/frame-cord) that
+# checks for updates in the background each time it starts.
+#
+# Usage:
+#   install.sh                 install or update to the latest release
+#   install.sh --from FILE     install a local frame-cord-<version>-arm64.tar.gz
+#                              (uses FILE.sha256 next to it, if present)
+#   install.sh --rollback      switch back to the previous version
+#   install.sh --no-autostart  do not start Frame Cord at login
+#   install.sh --remove        remove everything this script added
+#
+# While the repository is private, set FRAME_CORD_TOKEN to a GitHub token with
+# read access to it. It is saved (mode 600) so the launcher can check for
+# updates. Other settings:
+#   FRAME_CORD_REPO     default DerTrolli/frame-cord
+#   FRAME_CORD_API      default https://api.github.com
+#   FRAME_CORD_UPDATE=0 stop the launcher from checking for updates
+#
+# Layout under ~/.local/share/frame-cord:
+#   app/<version>/  installed versions    app/current, app/previous  symlinks
+#   install.sh      copy of this script (used by the launcher to update)
+#   token           saved token (mode 600)       launcher.log   log file
+
+set -u
+export LC_ALL=C
+
+REPO="${FRAME_CORD_REPO:-DerTrolli/frame-cord}"
+API="${FRAME_CORD_API:-https://api.github.com}"
+API="${API%/}"
+
+BASE="$HOME/.local/share/frame-cord"
+APPS="$BASE/app"
+TOKEN_FILE="$BASE/token"
+SKIP_FILE="$BASE/skip-version"
+LOG="$BASE/launcher.log"
+SELF_COPY="$BASE/install.sh"
+BIN="$HOME/.local/bin/frame-cord"
+MENU_FILE="$HOME/.local/share/applications/frame-cord.desktop"
+AUTOSTART_FILE="$HOME/.config/autostart/frame-cord.desktop"
+# Same names as tools/try-vesktop.sh uses, so --remove from either restores it.
+OLD_AUTOSTART="$HOME/.config/autostart/vesktop.desktop"
+OLD_AUTOSTART_BACKUP="$OLD_AUTOSTART.frame-cord-disabled"
+
+QUIET=0
+say() { [ "$QUIET" = 1 ] || printf '\033[1m[frame-cord]\033[0m %s\n' "$*"; }
+die() {
+  printf '\033[1;31m[frame-cord] %s\033[0m\n' "$*" >&2
+  log "ERROR: $*"
+  exit 1
+}
+log() {
+  mkdir -p "$BASE" 2>/dev/null || return 0
+  if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 200000 ]; then
+    tail -n 500 "$LOG" >"$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+  fi
+  printf '%s installer: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null
+  return 0
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---- version and symlink helpers -------------------------------------------
+
+valid_version() {
+  case "$1" in
+    ''|*[!0-9A-Za-z._+-]*|.*|*..*) return 1 ;;
+  esac
+  return 0
+}
+
+current_version() {
+  local t
+  t="$(readlink "$APPS/current" 2>/dev/null)" || return 1
+  basename "$t"
+}
+
+# Point symlink $1 at version $2 atomically.
+set_link() {
+  local name="$1" ver="$2"
+  ln -sfn "$ver" "$APPS/.$name.new" && mv -T -f "$APPS/.$name.new" "$APPS/$name"
+}
+
+# Make version $1 the current one; the old current becomes "previous".
+activate() {
+  local new="$1" old
+  old="$(current_version || true)"
+  if [ -n "$old" ] && [ "$old" != "$new" ]; then
+    set_link previous "$old" || die "Could not update the previous link."
+  fi
+  set_link current "$new" || die "Could not switch the current link."
+  # Keep only current and previous.
+  local keep_prev d
+  keep_prev="$(basename "$(readlink "$APPS/previous" 2>/dev/null || echo .)")"
+  for d in "$APPS"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    d="$(basename "$d")"
+    [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || rm -rf "${APPS:?}/$d"
+  done
+  log "now on version $new (previous: ${old:-none})"
+}
+
+# ---- installing a tarball ---------------------------------------------------
+
+# install_tarball TARBALL EXPECTED_SHA256_OR_EMPTY VERSION
+install_tarball() {
+  local tarball="$1" want="$2" ver="$3" got tmp top
+  valid_version "$ver" || die "Unsafe version string: $ver"
+  if [ -n "$want" ]; then
+    got="$(sha256sum "$tarball" | cut -d' ' -f1)"
+    [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded."
+    say "Checksum OK."
+  else
+    say "Warning: no checksum available, skipping verification."
+  fi
+  if tar -tzf "$tarball" 2>/dev/null | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+    die "Tarball contains unsafe paths, refusing to unpack."
+  fi
+  mkdir -p "$APPS"
+  tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS."
+  tar -xzf "$tarball" -C "$tmp" || { rm -rf "$tmp"; die "Could not unpack the tarball."; }
+  top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [ -z "$top" ] || [ ! -f "$top/frame-cord" ]; then
+    rm -rf "$tmp"
+    die "The tarball has no frame-cord executable in its top directory."
+  fi
+  chmod +x "$top/frame-cord"
+  rm -rf "${APPS:?}/$ver"
+  mv "$top" "$APPS/$ver" || { rm -rf "$tmp"; die "Could not move the new version into place."; }
+  rm -rf "$tmp"
+  activate "$ver"
+  say "Installed version $ver."
+}
+
+# ---- GitHub access ----------------------------------------------------------
+
+load_token() {
+  if [ -z "${FRAME_CORD_TOKEN:-}" ] && [ -r "$TOKEN_FILE" ]; then
+    FRAME_CORD_TOKEN="$(head -n 1 "$TOKEN_FILE")"
+  fi
+  return 0
+}
+
+# gh_get URL OUTFILE ACCEPT MAXTIME   (the token never appears on the command line)
+gh_get() {
+  local url="$1" out="$2" accept="$3" max="$4"
+  local cfg
+  cfg="$(mktemp)" || return 1
+  {
+    printf 'header = "Accept: %s"\n' "$accept"
+    printf 'header = "X-GitHub-Api-Version: 2022-11-28"\n'
+    [ -n "${FRAME_CORD_TOKEN:-}" ] && printf 'header = "Authorization: Bearer %s"\n' "$FRAME_CORD_TOKEN"
+  } >"$cfg"
+  curl -fsSL --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null
+  local rc=$?
+  rm -f "$cfg"
+  return $rc
+}
+
+# Fill LATEST_TAG, LATEST_TARBALL_URL, LATEST_SHA_URL for the newest app-v release.
+find_latest() {
+  local dir="$1" max="$2" rel
+  rel="$dir/release.json"
+  gh_get "$API/repos/$REPO/releases/latest" "$rel" "application/vnd.github+json" "$max" || return 1
+  if ! parse_release "$rel"; then
+    # "latest" can be a different kind of release; look through the list.
+    gh_get "$API/repos/$REPO/releases?per_page=30" "$rel" "application/vnd.github+json" "$max" || return 1
+    parse_release "$rel" || return 1
+  fi
+  return 0
+}
+
+parse_release() {
+  have python3 || return 1
+  local out
+  out="$(python3 -I -c '
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+rels = data if isinstance(data, list) else [data]
+for r in rels:
+    tag = str(r.get("tag_name", ""))
+    if not tag.startswith("app-v") or r.get("draft") or r.get("prerelease"):
+        continue
+    ver = tag[5:]
+    tar = sha = ""
+    for a in r.get("assets", []):
+        if a.get("name") == "frame-cord-%s-arm64.tar.gz" % ver:
+            tar = a.get("url", "")
+        elif a.get("name") == "frame-cord-%s-arm64.tar.gz.sha256" % ver:
+            sha = a.get("url", "")
+    if tar:
+        print(ver); print(tar); print(sha)
+        sys.exit(0)
+sys.exit(1)
+' "$1")" || return 1
+  LATEST_VERSION="$(printf '%s\n' "$out" | sed -n 1p)"
+  LATEST_TARBALL_URL="$(printf '%s\n' "$out" | sed -n 2p)"
+  LATEST_SHA_URL="$(printf '%s\n' "$out" | sed -n 3p)"
+  valid_version "$LATEST_VERSION"
+}
+
+# Download and install the latest release. $1 = max seconds for the metadata call.
+# $2 = "background" for quiet mode (returns instead of exiting on "no network").
+install_latest() {
+  local meta_max="$1" mode="$2" tmp want cur
+  have curl || die "curl is missing."
+  have python3 || die "python3 is missing."
+  load_token
+  tmp="$(mktemp -d)" || die "Cannot create a temporary directory."
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" RETURN
+  if ! find_latest "$tmp" "$meta_max"; then
+    if [ "$mode" = background ]; then
+      log "update check: no release information (offline, no access, or none published)"
+      return 0
+    fi
+    die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN."
+  fi
+  cur="$(current_version || true)"
+  if [ "$cur" = "$LATEST_VERSION" ]; then
+    say "Already on the latest version ($cur)."
+    log "update check: already on $cur"
+    return 0
+  fi
+  if [ "$mode" = background ] && [ -f "$SKIP_FILE" ] && [ "$(cat "$SKIP_FILE")" = "$LATEST_VERSION" ]; then
+    log "update check: $LATEST_VERSION was rolled back from, not reinstalling"
+    return 0
+  fi
+  say "Downloading version $LATEST_VERSION..."
+  log "downloading $LATEST_VERSION (current: ${cur:-none})"
+  gh_get "$LATEST_TARBALL_URL" "$tmp/app.tar.gz" "application/octet-stream" 900 \
+    || { [ "$mode" = background ] && { log "download failed"; return 0; }; die "Download failed."; }
+  want=""
+  if [ -n "$LATEST_SHA_URL" ]; then
+    gh_get "$LATEST_SHA_URL" "$tmp/app.sha256" "application/octet-stream" 60 \
+      || { [ "$mode" = background ] && { log "checksum download failed"; return 0; }; die "Checksum download failed."; }
+    want="$(awk 'NF{print tolower($1); exit}' "$tmp/app.sha256")"
+    case "$want" in
+      *[!0-9a-f]*|'') die "The checksum file is not valid." ;;
+    esac
+    [ "${#want}" = 64 ] || die "The checksum file is not valid."
+  else
+    [ "$mode" = background ] && { log "no checksum asset, not installing"; return 0; }
+    die "The release has no .sha256 asset."
+  fi
+  install_tarball "$tmp/app.tar.gz" "$want" "$LATEST_VERSION"
+  rm -f "$SKIP_FILE"
+}
+
+# ---- launcher and desktop entries ------------------------------------------
+
+write_launcher() {
+  mkdir -p "$(dirname "$BIN")"
+  cat >"$BIN.new" <<'LAUNCHER'
+#!/usr/bin/env bash
+# Frame Cord launcher (written by install.sh). Starts the installed version and
+# looks for a newer one in the background; it never waits for the network.
+BASE="$HOME/.local/share/frame-cord"
+LOG="$BASE/launcher.log"
+APP="$BASE/app/current/frame-cord"
+mkdir -p "$BASE"
+note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
+
+if [ ! -x "$APP" ]; then
+  note "no installed version at $APP"
+  echo "Frame Cord is not installed. Run install.sh again." >&2
+  exit 1
+fi
+
+# One instance only: a running copy would swallow this launch.
+if pgrep -u "$(id -u)" -f "$BASE/app/" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
+  note "closing a running instance"
+  pkill -TERM -u "$(id -u)" -f "$BASE/app/" 2>/dev/null
+  pkill -TERM -u "$(id -u)" -x vesktop 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    pgrep -u "$(id -u)" -f "$BASE/app/" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+fi
+
+# Update check: detached, short network timeout, installs for the next start.
+if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
+  ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+fi
+
+note "starting $(basename "$(readlink "$BASE/app/current")")"
+exec "$APP" --ozone-platform=x11 "$@"
+LAUNCHER
+  chmod +x "$BIN.new" && mv -f "$BIN.new" "$BIN"
+  say "Wrote launcher $BIN"
+}
+
+write_entries() {
+  local autostart="$1"
+  mkdir -p "$(dirname "$MENU_FILE")"
+  cat >"$MENU_FILE" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Frame Cord
+Comment=Discord for Steam Frame
+Exec=$BIN
+Icon=discord
+Terminal=false
+Categories=Network;InstantMessaging;
+DESK
+  say "Added menu entry: Frame Cord"
+  if [ "$autostart" = 1 ]; then
+    mkdir -p "$(dirname "$AUTOSTART_FILE")"
+    cat >"$AUTOSTART_FILE" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Frame Cord
+Exec=$BIN
+Terminal=false
+X-GNOME-Autostart-enabled=true
+DESK
+    say "Frame Cord will start at login (use --no-autostart to skip)."
+    if [ -f "$OLD_AUTOSTART" ]; then
+      mv -f "$OLD_AUTOSTART" "$OLD_AUTOSTART_BACKUP"
+      say "Turned off Vesktop's own autostart (backup: $OLD_AUTOSTART_BACKUP). --remove puts it back."
+    fi
+  else
+    rm -f "$AUTOSTART_FILE"
+  fi
+}
+
+# ---- commands ---------------------------------------------------------------
+
+do_remove() {
+  rm -f "$BIN" "$MENU_FILE" "$AUTOSTART_FILE"
+  if [ -d "$APPS" ]; then
+    rm -rf "$APPS"
+  fi
+  rm -f "$SELF_COPY" "$TOKEN_FILE" "$SKIP_FILE" "$LOG" "$LOG.tmp" "$BASE/.lock"
+  rmdir "$BASE" 2>/dev/null || true
+  if [ -f "$OLD_AUTOSTART_BACKUP" ]; then
+    mv -f "$OLD_AUTOSTART_BACKUP" "$OLD_AUTOSTART" && say "Restored Vesktop's own autostart entry."
+  fi
+  say "Removed Frame Cord. Your login data is in ~/.config/vesktop (delete it to log out)."
+}
+
+do_rollback() {
+  local cur prev
+  cur="$(current_version || true)"
+  prev="$(basename "$(readlink "$APPS/previous" 2>/dev/null || true)")"
+  { [ -n "$prev" ] && [ -x "$APPS/$prev/frame-cord" ]; } || die "There is no previous version to roll back to."
+  set_link previous "$cur" || die "Could not update the previous link."
+  set_link current "$prev" || die "Could not switch the current link."
+  # Do not let the next start immediately update to the version just left.
+  [ -n "$cur" ] && printf '%s\n' "$cur" >"$SKIP_FILE"
+  log "rolled back from $cur to $prev"
+  say "Rolled back to version $prev (was $cur). Run install.sh again to update."
+}
+
+# Version from frame-cord-<version>-arm64.tar.gz.
+version_from_name() {
+  local n
+  n="$(basename "$1")"
+  n="${n#frame-cord-}"
+  n="${n%-arm64.tar.gz}"
+  printf '%s' "$n"
+}
+
+do_from() {
+  local f="$1" ver want=""
+  [ -f "$f" ] || die "File not found: $f"
+  ver="$(version_from_name "$f")"
+  valid_version "$ver" || die "Cannot read a version from the name $(basename "$f") (expected frame-cord-<version>-arm64.tar.gz)."
+  if [ -f "$f.sha256" ]; then
+    want="$(awk 'NF{print tolower($1); exit}' "$f.sha256")"
+  fi
+  install_tarball "$f" "$want" "$ver"
+  rm -f "$SKIP_FILE"
+}
+
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local mode=install from="" autostart=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) [ $# -ge 2 ] || die "--from needs a file."; from="$2"; mode=from; shift ;;
+      --rollback) mode=rollback ;;
+      --remove) mode=remove ;;
+      --no-autostart) autostart=0 ;;
+      --background-update) mode=background; QUIET=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1 (try --help)" ;;
+    esac
+    shift
+  done
+
+  [ "$(id -u)" -ne 0 ] || die "Run this as your normal user, not with sudo."
+  have tar && have sha256sum || die "tar and sha256sum are required."
+  [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || say "Warning: this is not an ARM64 system; the release is the ARM64 build."
+
+  if [ "$mode" = remove ]; then do_remove; exit 0; fi
+
+  mkdir -p "$BASE" "$APPS"
+  if have flock; then
+    exec 9>"$BASE/.lock"
+    if [ "$mode" = background ]; then
+      flock -n 9 || { log "update check: another installer is running"; exit 0; }
+    else
+      flock -w 120 9 || die "Another install is running."
+    fi
+  fi
+
+  case "$mode" in
+    background)
+      log "update check started"
+      install_latest 5 background
+      exit 0
+      ;;
+    rollback) do_rollback; exit 0 ;;
+    from) do_from "$from" ;;
+    install)
+      if [ -n "${FRAME_CORD_TOKEN:-}" ]; then
+        ( umask 077; printf '%s\n' "$FRAME_CORD_TOKEN" >"$TOKEN_FILE" )
+        say "Saved the token for update checks (mode 600)."
+      fi
+      install_latest 30 interactive
+      ;;
+  esac
+
+  # Keep a copy of this script so the launcher can update itself.
+  if [ -r "$0" ] && [ -f "$0" ]; then
+    if [ "$(readlink -f "$0")" != "$SELF_COPY" ]; then
+      cp -f "$0" "$SELF_COPY" && chmod +x "$SELF_COPY"
+    fi
+  elif [ ! -x "$SELF_COPY" ]; then
+    say "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
+  fi
+  write_launcher
+  write_entries "$autostart"
+  say "Done. Start Frame Cord from the menu or run: $BIN"
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "Note: $HOME/.local/bin is not in your PATH." ;; esac
+}
+
+main "$@"
