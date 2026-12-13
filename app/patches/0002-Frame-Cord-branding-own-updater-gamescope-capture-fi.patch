@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 20:33:28 +0000
+Subject: [PATCH 2/2] Frame Cord branding, own updater, gamescope capture fix
+
+---
+ package.json            | 45 ++++++++++++-----------------------------
+ src/main/frame.ts       | 21 +++++++++++++++++++
+ src/main/main.ts        |  5 +++--
+ src/main/screenShare.ts |  4 +++-
+ 4 files changed, 40 insertions(+), 35 deletions(-)
+ create mode 100644 src/main/frame.ts
+
+diff --git a/package.json b/package.json
+index f0b7fb7..d21d732 100644
+--- a/package.json
++++ b/package.json
+@@ -1,8 +1,8 @@
+ {
+     "name": "vesktop",
+-    "version": "1.7.2",
++    "version": "1.7.2-frame.1",
+     "private": true,
+-    "description": "Vesktop is a custom Discord desktop app",
++    "description": "Frame Cord: Discord for the Steam Frame, based on Vesktop",
+     "keywords": [],
+     "homepage": "https://vencord.dev/",
+     "license": "GPL-3.0-or-later",
+@@ -58,9 +58,9 @@
+         "pnpm": ">=11"
+     },
+     "build": {
+-        "appId": "dev.vencord.vesktop",
+-        "productName": "Vesktop",
+-        "executableName": "vesktop",
++        "appId": "dev.framecord.app",
++        "productName": "Frame Cord",
++        "executableName": "frame-cord",
+         "files": [
+             "!*",
+             "!node_modules",
+@@ -84,46 +84,25 @@
+         "linux": {
+             "icon": "build/icon.svg",
+             "category": "Network",
+-            "maintainer": "vendicated+vesktop@riseup.net",
++            "maintainer": "Frame Cord contributors",
+             "target": [
+-                {
+-                    "target": "deb",
+-                    "arch": [
+-                        "x64",
+-                        "arm64"
+-                    ]
+-                },
+                 {
+                     "target": "tar.gz",
+                     "arch": [
+-                        "x64",
+-                        "arm64"
+-                    ]
+-                },
+-                {
+-                    "target": "rpm",
+-                    "arch": [
+-                        "x64",
+-                        "arm64"
+-                    ]
+-                },
+-                {
+-                    "target": "AppImage",
+-                    "arch": [
+-                        "x64",
+-                        "arm64"
++                        "arm64",
++                        "x64"
+                     ]
+                 }
+             ],
+             "desktop": {
+                 "entry": {
+-                    "Name": "Vesktop",
++                    "Name": "Frame Cord",
+                     "GenericName": "Internet Messenger",
+                     "Type": "Application",
+                     "Categories": "Network;InstantMessaging;Chat;",
+                     "Keywords": "discord;vencord;electron;chat;",
+                     "MimeType": "x-scheme-handler/discord",
+-                    "StartupWMClass": "vesktop"
++                    "StartupWMClass": "frame-cord"
+                 }
+             }
+         },
+@@ -193,7 +172,9 @@
+             ]
+         },
+         "publish": {
+-            "provider": "github"
++            "provider": "github",
++            "owner": "DerTrolli",
++            "repo": "frame-cord"
+         },
+         "rpm": {
+             "fpm": [
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+new file mode 100644
+index 0000000..9e922c7
+--- /dev/null
++++ b/src/main/frame.ts
+@@ -0,0 +1,21 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Frame Cord main process bits that differ from upstream Vesktop.
++
++import { IpcEvents } from "shared/IpcEvents";
++
++import { handle } from "./utils/ipcWrappers";
++
++/** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
++export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURRENT_DESKTOP === "gamescope";
++
++// Frame Cord is updated by its own launcher, not by Vesktop's updater, which would
++// compare against Vesktop releases and offer installers that don't fit the Frame.
++export function registerUpdaterStub() {
++    handle(IpcEvents.UPDATER_IS_OUTDATED, () => false);
++    handle(IpcEvents.UPDATER_OPEN, () => {});
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index ebb386b..72fe530 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -5,7 +5,6 @@
+  */
+ 
+ import "./cli";
+-import "./updater";
+ import "./ipc";
+ import "./rpc";
+ import "./userAssets";
+@@ -17,6 +16,7 @@ import { parseShortcutCommand } from "shared/utils/keybind";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
++import { registerUpdaterStub } from "./frame";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, mainWin, openDeepLink } from "./mainWindow";
+@@ -27,7 +27,8 @@ import { setAsDefaultProtocolClient } from "./utils/setAsDefaultProtocolClient";
+ import { showWindow } from "./utils/showWindow";
+ import { isDeckGameMode } from "./utils/steamOS";
+ 
+-console.log("Vesktop v" + app.getVersion());
++console.log("Frame Cord v" + app.getVersion() + " (based on Vesktop)");
++registerUpdaterStub();
+ 
+ // Make the Vencord files use our DATA_DIR
+ process.env.VENCORD_USER_DATA_DIR = DATA_DIR;
+diff --git a/src/main/screenShare.ts b/src/main/screenShare.ts
+index 4a53a05..9c71228 100644
+--- a/src/main/screenShare.ts
++++ b/src/main/screenShare.ts
+@@ -11,6 +11,7 @@ import type { StreamPick } from "renderer/components/ScreenSharePicker";
+ import { IpcCommands, IpcEvents } from "shared/IpcEvents";
+ 
+ import { IS_WAYLAND } from "./constants";
++import { IS_GAMESCOPE } from "./frame";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { handle } from "./utils/ipcWrappers";
+ import { isDiscordUrl } from "./utils/isDiscordUrl";
+@@ -43,7 +44,8 @@ export function registerScreenShareHandler() {
+         const width = IS_WAYLAND ? 1920 : 176;
+         const sources = await desktopCapturer
+             .getSources({
+-                types: ["window", "screen"],
++                // Frame Cord: capturing the whole gamescope screen crashes Chromium
++                types: IS_GAMESCOPE ? ["window"] : ["window", "screen"],
+                 thumbnailSize: {
+                     width,
+                     height: width * (9 / 16)
