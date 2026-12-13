@@ -441,7 +441,8 @@ case_no_autostart() {
 case_vesktop_autostart() {
   publish 1.0.0
   mkdir -p "$HOME/.config/autostart"
-  printf '[Desktop Entry]\nName=Vesktop\nExec=vesktop\n' >"$HOME/.config/autostart/vesktop.desktop"
+  mkdir -p "$HOME/fakebin" && printf '#!/bin/sh\n' >"$HOME/fakebin/vesktop" && chmod +x "$HOME/fakebin/vesktop"
+  printf '[Desktop Entry]\nName=Vesktop\nExec=env FOO=1 %s --start-minimized\n' "$HOME/fakebin/vesktop" >"$HOME/.config/autostart/vesktop.desktop"
   cp "$HOME/.config/autostart/vesktop.desktop" "$T/vesktop.orig"
   installed
   expect "vesktop autostart disabled" absent "$HOME/.config/autostart/vesktop.desktop"
@@ -455,6 +456,24 @@ case_vesktop_autostart() {
   expect "restored unchanged" cmp -s "$HOME/.config/autostart/vesktop.desktop" "$T/vesktop.orig"
   expect "backup gone" absent "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
   expect "frame-cord autostart gone" absent "$HOME/.config/autostart/frame-cord.desktop"
+}
+
+case_stale_vesktop_autostart() {
+  # Autostart entry left behind by a Vesktop that is no longer installed
+  publish 1.0.0
+  mkdir -p "$HOME/.config/autostart"
+  printf '[Desktop Entry]\nName=Vesktop\nExec=%s/gone/vesktop\n' "$HOME" >"$HOME/.config/autostart/vesktop.desktop"
+  installed
+  expect "stale entry removed" absent "$HOME/.config/autostart/vesktop.desktop"
+  expect "no backup of a stale entry" absent "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  expect "says it removed a leftover" has "$OUT" "leftover Vesktop autostart"
+  expect "no PATH note" not_has "$OUT" "not in your PATH"
+  # a backup made earlier whose Vesktop has since gone is dropped, not restored
+  printf '[Desktop Entry]\nExec=%s/gone/vesktop\n' "$HOME" >"$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  run_install --remove
+  expect "stale backup not restored" absent "$HOME/.config/autostart/vesktop.desktop"
+  expect "stale backup deleted" absent "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  expect "remove names the right data folder" has "$OUT" ".config/frame-cord"
 }
 
 case_remove_keeps_vesktop_config() {
@@ -549,7 +568,7 @@ CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
-  public_no_token
+  public_no_token stale_vesktop_autostart
 )
 
 FAILED=0 RAN=0

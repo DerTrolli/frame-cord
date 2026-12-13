@@ -389,12 +389,31 @@ X-GNOME-Autostart-enabled=true
 DESK
     say "Frame Cord will start at login (use --no-autostart to skip)."
     if [ -f "$OLD_AUTOSTART" ]; then
-      mv -f "$OLD_AUTOSTART" "$OLD_AUTOSTART_BACKUP"
-      say "Turned off Vesktop's own autostart (backup: $OLD_AUTOSTART_BACKUP). --remove puts it back."
+      if entry_target_exists "$OLD_AUTOSTART"; then
+        mv -f "$OLD_AUTOSTART" "$OLD_AUTOSTART_BACKUP"
+        say "Turned off Vesktop's own autostart (backup: $OLD_AUTOSTART_BACKUP). --remove puts it back."
+      else
+        rm -f "$OLD_AUTOSTART"
+        say "Removed a leftover Vesktop autostart entry (that Vesktop is no longer installed)."
+      fi
     fi
   else
     rm -f "$AUTOSTART_FILE"
   fi
+}
+
+# True if the program a .desktop entry starts still exists (skips "env VAR=x" prefixes).
+entry_target_exists() {
+  local cmd
+  cmd="$(sed -n 's/^Exec=//p' "$1" | head -n 1)"
+  # shellcheck disable=SC2086 # split the Exec line into words on purpose
+  set -- $cmd
+  while [ "${1:-}" = env ] || case "${1:-}" in *=*) true ;; *) false ;; esac; do shift; done
+  [ -n "${1:-}" ] || return 1
+  case "$1" in
+    /*) [ -x "$1" ] ;;
+    *) have "$1" ;;
+  esac
 }
 
 # ---- commands ---------------------------------------------------------------
@@ -407,9 +426,13 @@ do_remove() {
   rm -f "$SELF_COPY" "$TOKEN_FILE" "$SKIP_FILE" "$LOG" "$LOG.tmp" "$BASE/.lock"
   rmdir "$BASE" 2>/dev/null || true
   if [ -f "$OLD_AUTOSTART_BACKUP" ]; then
-    mv -f "$OLD_AUTOSTART_BACKUP" "$OLD_AUTOSTART" && say "Restored Vesktop's own autostart entry."
+    if entry_target_exists "$OLD_AUTOSTART_BACKUP"; then
+      mv -f "$OLD_AUTOSTART_BACKUP" "$OLD_AUTOSTART" && say "Restored Vesktop's own autostart entry."
+    else
+      rm -f "$OLD_AUTOSTART_BACKUP"
+    fi
   fi
-  say "Removed Frame Cord. Your login data is in ~/.config/vesktop (delete it to log out)."
+  say "Removed Frame Cord. Your login data is in ~/.config/frame-cord (delete it to log out)."
 }
 
 do_rollback() {
@@ -485,6 +508,8 @@ main() {
     background)
       log "update check started"
       install_latest 5 background
+      # Keep the installer itself current too (fixes reach existing installs)
+      fetch_self && log "installer copy refreshed" || log "installer copy not refreshed"
       exit 0
       ;;
     rollback) do_rollback; exit 0 ;;
@@ -514,7 +539,6 @@ main() {
   write_launcher
   write_entries "$autostart"
   say "Done. Start Frame Cord from the menu or run: $BIN"
-  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "Note: $HOME/.local/bin is not in your PATH." ;; esac
 }
 
 main "$@"
