@@ -219,6 +219,9 @@ watch_probe() {
 
 usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
 
+# Allow other scripts to reuse the functions above with `source probe.sh`.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
+
 case "${1:-}" in
   -h|--help) usage ;;
   --watch)
