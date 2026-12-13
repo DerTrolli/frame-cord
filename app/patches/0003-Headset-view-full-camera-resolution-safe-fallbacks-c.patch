@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 20:49:21 +0000
+Subject: [PATCH 3/3] Headset view: full camera resolution, safe fallbacks,
+ cleanup
+
+---
+ src/renderer/frame/headsetView.ts | 44 ++++++++++++++++++++++++++-----
+ 1 file changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index 1afd835..f37e1cb 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -67,7 +67,9 @@ function cropToEye(track: MediaStreamTrack, eye: Exclude<Eye, "full">): MediaStr
+         .pipeTo(generator.writable)
+         .catch(e => logger.warn("Eye crop stopped", e));
+ 
+-    // Discord stops the track it was given; make sure the camera is released too
++    // Discord stops the track it was given; make sure the camera is released too,
++    // and end Discord's track if the camera goes away (SteamVR closed)
++    track.addEventListener("ended", () => generator.stop());
+     const stop = generator.stop.bind(generator);
+     generator.stop = () => {
+         stop();
+@@ -82,7 +84,13 @@ async function snapshot(stream: MediaStream) {
+     video.srcObject = stream;
+     try {
+         await video.play();
+-        if (!video.videoWidth) await new Promise(r => video.addEventListener("loadeddata", r, { once: true }));
++        if (!video.videoWidth) {
++            // SteamVR may be idle and send no frames; don't keep the picker waiting
++            await Promise.race([
++                new Promise(r => video.addEventListener("loadeddata", r, { once: true })),
++                new Promise((_, reject) => setTimeout(() => reject(new Error("no frames from headset camera")), 3000))
++            ]);
++        }
+         const { videoWidth: w, videoHeight: h } = video;
+         const draw = (sx: number, sw: number) => {
+             const canvas = document.createElement("canvas");
+@@ -111,9 +119,21 @@ export async function getHeadsetDisplayMedia(): Promise<MediaStream | null> {
+     const camera = await findHeadsetCamera();
+     if (!camera) return null;
+ 
+-    const camStream = await navigator.mediaDevices.getUserMedia({
+-        video: { deviceId: { exact: camera.deviceId }, frameRate: { ideal: 60 } }
+-    });
++    let camStream: MediaStream;
++    try {
++        // Without a size Chromium opens the camera at about 640x480; ask for the largest mode
++        camStream = await navigator.mediaDevices.getUserMedia({
++            video: {
++                deviceId: { exact: camera.deviceId },
++                width: { ideal: 3840 },
++                height: { ideal: 2160 },
++                frameRate: { ideal: 60 }
++            }
++        });
++    } catch (e) {
++        logger.error("Could not open the headset camera, using normal screen share", e);
++        return null;
++    }
+     let handedOff = false;
+     try {
+         const thumbs = await snapshot(camStream);
+@@ -127,11 +147,21 @@ export async function getHeadsetDisplayMedia(): Promise<MediaStream | null> {
+             false
+         );
+ 
+-        if (pick.id === DESKTOP_ID) return null;
++        if (pick.id === DESKTOP_ID) {
++            // The picker already started game audio capture; the desktop picker sets it up again
++            await VesktopNative.virtmic.stop().catch(() => {});
++            return null;
++        }
+ 
+         const eye = pick.id.slice(HEADSET_SOURCE_PREFIX.length) as Eye;
+         let track = camStream.getVideoTracks()[0];
+-        if (eye === "left" || eye === "right") track = cropToEye(track, eye);
++        if (eye === "left" || eye === "right") {
++            try {
++                track = cropToEye(track, eye);
++            } catch (e) {
++                logger.error("Eye crop unavailable, streaming both eyes", e);
++            }
++        }
+         track.contentHint = pick.contentHint || "motion";
+ 
+         logger.info("Go Live from the headset", { eye, settings: track.getSettings?.() });

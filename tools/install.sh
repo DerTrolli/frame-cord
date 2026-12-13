@@ -45,6 +45,17 @@ AUTOSTART_FILE="$HOME/.config/autostart/frame-cord.desktop"
 OLD_AUTOSTART="$HOME/.config/autostart/vesktop.desktop"
 OLD_AUTOSTART_BACKUP="$OLD_AUTOSTART.frame-cord-disabled"
 
+# Temp dirs removed on any exit (die, signal, normal return).
+CLEAN_DL=""
+CLEAN_UNPACK=""
+cleanup() {
+  [ -n "$CLEAN_DL" ] && rm -rf "$CLEAN_DL"
+  [ -n "$CLEAN_UNPACK" ] && rm -rf "$CLEAN_UNPACK"
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
 QUIET=0
 say() { [ "$QUIET" = 1 ] || printf '\033[1m[frame-cord]\033[0m %s\n' "$*"; }
 die() {
@@ -71,6 +82,19 @@ valid_version() {
   return 0
 }
 
+# version_gt A B: true when A sorts strictly newer than B (version sort, so
+# 1.7.2-frame.10 is newer than 1.7.2-frame.1).
+version_gt() {
+  [ "$1" != "$2" ] || return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+previous_version() {
+  local t
+  t="$(readlink "$APPS/previous" 2>/dev/null)" || return 1
+  basename "$t"
+}
+
 current_version() {
   local t
   t="$(readlink "$APPS/current" 2>/dev/null)" || return 1
@@ -88,11 +112,16 @@ activate() {
   local new="$1" old
   old="$(current_version || true)"
   if [ -n "$old" ] && [ "$old" != "$new" ]; then
-    set_link previous "$old" || die "Could not update the previous link."
+    set_link previous "$old" || return 1
   fi
-  set_link current "$new" || die "Could not switch the current link."
-  # Keep only current and previous.
+  set_link current "$new" || return 1
+  # Remove stale unpack dirs from interrupted installs (we hold the lock and
+  # our own unpack dir is already gone).
   local keep_prev d
+  for d in "$APPS"/.unpack.*; do
+    [ -d "$d" ] && rm -rf "$d"
+  done
+  # Keep only current and previous (this also drops any leftover $ver.old).
   keep_prev="$(basename "$(readlink "$APPS/previous" 2>/dev/null || echo .)")"
   for d in "$APPS"/*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
@@ -100,6 +129,7 @@ activate() {
     [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || rm -rf "${APPS:?}/$d"
   done
   log "now on version $new (previous: ${old:-none})"
+  return 0
 }
 
 # ---- installing a tarball ---------------------------------------------------
@@ -120,17 +150,32 @@ install_tarball() {
   fi
   mkdir -p "$APPS"
   tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS."
-  tar -xzf "$tarball" -C "$tmp" || { rm -rf "$tmp"; die "Could not unpack the tarball."; }
+  CLEAN_UNPACK="$tmp"
+  tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball."
   top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   if [ -z "$top" ] || [ ! -f "$top/frame-cord" ]; then
-    rm -rf "$tmp"
     die "The tarball has no frame-cord executable in its top directory."
   fi
   chmod +x "$top/frame-cord"
-  rm -rf "${APPS:?}/$ver"
-  mv "$top" "$APPS/$ver" || { rm -rf "$tmp"; die "Could not move the new version into place."; }
+  # Move any existing copy aside; it is deleted only after activation worked.
+  local aside=""
+  rm -rf "${APPS:?}/$ver.old"
+  if [ -e "$APPS/$ver" ] || [ -L "$APPS/$ver" ]; then
+    aside="$APPS/$ver.old"
+    mv "$APPS/$ver" "$aside" || die "Could not move the existing version $ver aside."
+  fi
+  if ! mv "$top" "$APPS/$ver"; then
+    [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
+    die "Could not move the new version into place."
+  fi
   rm -rf "$tmp"
-  activate "$ver"
+  CLEAN_UNPACK=""
+  if ! activate "$ver"; then
+    rm -rf "${APPS:?}/$ver"
+    [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
+    die "Could not switch to version $ver; kept the old one."
+  fi
+  [ -z "$aside" ] || rm -rf "$aside"
   say "Installed version $ver."
 }
 
@@ -207,13 +252,12 @@ sys.exit(1)
 # Download and install the latest release. $1 = max seconds for the metadata call.
 # $2 = "background" for quiet mode (returns instead of exiting on "no network").
 install_latest() {
-  local meta_max="$1" mode="$2" tmp want cur
+  local meta_max="$1" mode="$2" tmp want cur prev
   have curl || die "curl is missing."
   have python3 || die "python3 is missing."
   load_token
   tmp="$(mktemp -d)" || die "Cannot create a temporary directory."
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" RETURN
+  CLEAN_DL="$tmp"
   if ! find_latest "$tmp" "$meta_max"; then
     if [ "$mode" = background ]; then
       log "update check: no release information (offline, no access, or none published)"
@@ -222,14 +266,17 @@ install_latest() {
     die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN."
   fi
   cur="$(current_version || true)"
-  if [ "$cur" = "$LATEST_VERSION" ]; then
-    say "Already on the latest version ($cur)."
-    log "update check: already on $cur"
+  if [ -n "$cur" ] && ! version_gt "$LATEST_VERSION" "$cur"; then
+    say "Already up to date ($cur; latest release is $LATEST_VERSION)."
+    log "update check: on $cur, latest is $LATEST_VERSION, nothing newer"
     return 0
   fi
-  if [ "$mode" = background ] && [ -f "$SKIP_FILE" ] && [ "$(cat "$SKIP_FILE")" = "$LATEST_VERSION" ]; then
-    log "update check: $LATEST_VERSION was rolled back from, not reinstalling"
-    return 0
+  if [ "$mode" = background ]; then
+    prev="$(previous_version || true)"
+    if [ "$prev" = "$LATEST_VERSION" ] || { [ -f "$SKIP_FILE" ] && [ "$(cat "$SKIP_FILE")" = "$LATEST_VERSION" ]; }; then
+      log "update check: $LATEST_VERSION was rolled back from, not reinstalling"
+      return 0
+    fi
   fi
   say "Downloading version $LATEST_VERSION..."
   log "downloading $LATEST_VERSION (current: ${cur:-none})"
@@ -264,6 +311,14 @@ BASE="$HOME/.local/share/frame-cord"
 LOG="$BASE/launcher.log"
 APP="$BASE/app/current/frame-cord"
 mkdir -p "$BASE"
+# Match only running installed copies (never .unpack.* dirs mid-install). The app
+# runs via the symlink target, so match the resolved paths as well.
+rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+PAT="$(rx "$BASE/app/current/")"
+for l in current previous; do
+  r="$(readlink -f "$BASE/app/$l" 2>/dev/null)"
+  [ -n "$r" ] && PAT="$PAT|$(rx "$r/")"
+done
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
 
 if [ ! -x "$APP" ]; then
@@ -273,12 +328,12 @@ if [ ! -x "$APP" ]; then
 fi
 
 # One instance only: a running copy would swallow this launch.
-if pgrep -u "$(id -u)" -f "$BASE/app/" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
+if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
   note "closing a running instance"
-  pkill -TERM -u "$(id -u)" -f "$BASE/app/" 2>/dev/null
+  pkill -TERM -u "$(id -u)" -f "$PAT" 2>/dev/null
   pkill -TERM -u "$(id -u)" -x vesktop 2>/dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    pgrep -u "$(id -u)" -f "$BASE/app/" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1 || break
+    pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1 || break
     sleep 0.5
   done
 fi
