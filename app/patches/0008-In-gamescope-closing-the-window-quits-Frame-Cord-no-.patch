@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:58:40 +0000
+Subject: [PATCH 8/8] In gamescope, closing the window quits Frame Cord (no
+ tray to hide in)
+
+---
+ src/main/mainWindow.ts | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 2f63852..9a123f7 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -29,7 +29,7 @@ import { createAboutWindow } from "./about";
+ import { CommandLine } from "./cli";
+ import { BrowserUserAgent, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH } from "./constants";
+ import { AppEvents } from "./events";
+-import { LEAN } from "./frame";
++import { IS_GAMESCOPE, LEAN } from "./frame";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { darwinURL } from "./main";
+ import { Settings, State, VencordSettings } from "./settings";
+@@ -426,7 +426,8 @@ function createMainWindow() {
+     win.setMenuBarVisibility(false);
+ 
+     win.on("close", e => {
+-        const useTray = !isDeckGameMode && Settings.store.minimizeToTray && Settings.store.tray;
++        // Frame Cord: in gamescope there is no tray to get it back from, so closing quits
++        const useTray = !isDeckGameMode && !IS_GAMESCOPE && Settings.store.minimizeToTray && Settings.store.tray;
+         if (isQuitting || (process.platform !== "darwin" && !useTray)) return;
+ 
+         e.preventDefault();
+@@ -442,7 +443,7 @@ function createMainWindow() {
+     });
+ 
+     initWindowBoundsListeners(win);
+-    if (!isDeckGameMode && (Settings.store.tray ?? true) && process.platform !== "darwin")
++    if (!isDeckGameMode && !IS_GAMESCOPE && (Settings.store.tray ?? true) && process.platform !== "darwin")
+         initTray(win, q => (isQuitting = q));
+ 
+     initMenuBar(win);

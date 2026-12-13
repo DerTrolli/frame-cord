@@ -67,11 +67,8 @@ check "main process logs as Frame Cord" 'grep -q "Frame Cord v" "$log"'
 check "own data folder (~/.config/frame-cord), not Vesktop's" '[ -d "$work/home/.config/frame-cord/settings" ] && [ ! -e "$work/home/.config/vesktop" ]'
 check "Discord window opened" '[ -n "$page_ws" ]'
 
-if [ -n "$page_ws" ]; then
-    # Give Discord + Vencord time to load, then ask the page what it has
-    state=""
-    for _ in $(seq 30); do
-        state=$(python3 - "$page_ws" <<'PY' || true
+# Tiny DevTools client: cdp.py <page websocket> <expression> prints the value
+cat >"$work/cdp.py" <<'PY'
 import json, sys, base64, os, socket, struct, urllib.parse
 u = urllib.parse.urlparse(sys.argv[1])
 s = socket.create_connection((u.hostname, u.port), timeout=10)
@@ -80,10 +77,7 @@ s.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: we
            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
 buf = b""
 while b"\r\n\r\n" not in buf: buf += s.recv(4096)
-expr = ("JSON.stringify({vencord: typeof Vencord !== 'undefined', "
-        "native: typeof VesktopNative !== 'undefined', "
-        "gdm: String(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia).includes('getHeadsetDisplayMedia') "
-        "|| String(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia).length > 0})")
+expr = sys.argv[2]
 msg = json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": expr, "returnByValue": True}}).encode()
 mask = os.urandom(4)
 hdr = bytes([0x81]) + (bytes([0x80 | len(msg)]) if len(msg) < 126 else bytes([0x80 | 126]) + struct.pack(">H", len(msg)))
@@ -97,7 +91,13 @@ while True:
 start = data.find(b"{")
 print(json.loads(data[start:].decode(errors="replace"))["result"]["result"].get("value", ""))
 PY
-)
+STATE_EXPR="JSON.stringify({vencord: typeof Vencord !== 'undefined', native: typeof VesktopNative !== 'undefined'})"
+
+if [ -n "$page_ws" ]; then
+    # Give Discord + Vencord time to load, then ask the page what it has
+    state=""
+    for _ in $(seq 30); do
+        state=$(python3 "$work/cdp.py" "$page_ws" "$STATE_EXPR" || true)
         echo "$state" | grep -q '"vencord":true' && break
         sleep 2
     done
@@ -123,6 +123,13 @@ echo "      memory: $mem_mb MB in $nproc processes (lean mode: ${FRAME_CORD_LEAN
 [ -n "${FC_MEM_OUT:-}" ] && echo "$mem_mb $nproc" >"$FC_MEM_OUT"
 if [ -n "${FC_MEM_BUDGET_MB:-}" ]; then
     check "memory under ${FC_MEM_BUDGET_MB} MB" '[ "$mem_mb" -le "$FC_MEM_BUDGET_MB" ]'
+fi
+
+# On the Frame there is no tray, so closing the window must quit the app (gamescope mode)
+if [ -n "$page_ws" ] && kill -0 "$pid" 2>/dev/null; then
+    python3 "$work/cdp.py" "$page_ws" "setTimeout(() => window.close(), 200); 'closing'" >/dev/null 2>&1 || true
+    for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    check "closing the window quits the app" '! kill -0 "$pid" 2>/dev/null'
 fi
 
 if [ "$fail" != 0 ]; then
