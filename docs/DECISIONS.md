@@ -1,0 +1,19 @@
+# Decisions
+
+One line each, with the reason. Every agent reads this before working.
+
+| Date | Decision | Why |
+| --- | --- | --- |
+| 2026-12-13 | Use Vesktop ARM64 unmodified as the Discord client; no fork | Active, GPL-3.0, ARM64 AppImage, Wayland screenshare with sound already works |
+| 2026-12-13 | Study Necrosiak/Steamcord's gamescope portal shim; reuse only if its license allows | Closest prior art for Go Live from gamescope |
+| 2026-12-13 | Install Babble-style: one-line script, home folder only, no sudo | User's preferred install experience; survives SteamOS updates |
+| 2026-12-13 | Floating window: rely on Steam's detach first; separate VR window is a nice-to-have | User request |
+| 2026-12-13 | Phase 0 is a read-only probe run from this repo | Decide window and capture routes from real device data |
+| 2026-12-13 | Agent work follows the user's token rule book (max 2 agents, cheapest tier with a check) | User request |
+| 2026-12-13 | Shell scripts must pass `shellcheck -S warning` in CI | Cheap gate before review |
+| 2026-12-13 | Repo stays private until the v1 beta; Phase 0 probe runs as a downloaded file or with a read-only token | User request |
+| 2026-12-13 | Pin a tested Vesktop version; a scheduled CI job checks new Vesktop releases, runs the test gates and opens a PR to bump the pin | Upstream moves fast; updates must not break the app |
+| 2026-12-13 | App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
+| 2026-12-13 | v1 beta ships with full README, CONTRIBUTING, ARCHITECTURE and TESTING docs so forks can build and test easily | User request |
+
+Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).

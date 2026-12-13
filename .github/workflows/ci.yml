@@ -1,0 +1,17 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  shell:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: for f in tools/*.sh; do bash -n "$f"; done
+      - name: ShellCheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck -S warning tools/*.sh
+      - name: Probe smoke test
+        run: |
+          FRAME_CORD_REPORT_DIR="$RUNNER_TEMP" bash tools/probe.sh
+          grep -q "end of single probe" "$RUNNER_TEMP/frame-cord-report.txt"
