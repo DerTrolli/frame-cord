@@ -33,11 +33,94 @@ APPDIR="$BASE/vesktop-$VESKTOP_VERSION"
 DESKTOP_FILE="$HOME/.local/share/applications/frame-cord-vesktop-test.desktop"
 SELF="$(readlink -f "$0")"
 HERE="$(dirname "$SELF")"
-[ -f "$HERE/probe.sh" ] || { echo "probe.sh must be in the same folder as this script." >&2; exit 1; }
-# shellcheck source=probe.sh
-source "$HERE/probe.sh"
+STEP_TIMEOUT=15
 REPORT="$HOME/frame-cord-vesktop-report.txt"
 LOG="$BASE/vesktop.log"
+
+# ---- helpers shared with probe.sh (kept in sync by tools/check-sync.sh) ----
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Write a section header.
+sec() { printf '\n===== %s =====\n' "$1" >>"$REPORT"; }
+
+# Run a command with a timeout and record it and its output.
+run() {
+  printf '\n$ %s\n' "$*" >>"$REPORT"
+  if ! have "${1%% *}"; then
+    printf '(not installed)\n' >>"$REPORT"
+    return 0
+  fi
+  timeout "$STEP_TIMEOUT" "$@" >>"$REPORT" 2>&1
+  local rc=$?
+  [ "$rc" -ne 0 ] && printf '(exit code %s)\n' "$rc" >>"$REPORT"
+  return 0
+}
+
+# Summarise PipeWire video nodes (game capture candidates).
+video_nodes() {
+  if ! have pw-dump; then
+    echo "(pw-dump not installed)"
+    return
+  fi
+  if have python3; then
+    timeout "$STEP_TIMEOUT" pw-dump 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    objs = json.load(sys.stdin)
+except Exception as e:
+    print("(could not parse pw-dump: %s)" % e); sys.exit(0)
+found = 0
+for o in objs:
+    if o.get("type") != "PipeWire:Interface:Node":
+        continue
+    info = o.get("info") or {}
+    p = info.get("props") or {}
+    mc = p.get("media.class", "")
+    if "Video" not in mc and "gamescope" not in str(p.get("node.name", "")).lower():
+        continue
+    found += 1
+    keep = ["node.name", "node.description", "media.class",
+            "application.name", "application.process.binary", "object.serial"]  # media.name left out: can hold media titles
+    print("node id=%s state=%s" % (o.get("id"), info.get("state")))
+    for k in keep:
+        if k in p:
+            print("  %s = %s" % (k, p[k]))
+    for prm in (info.get("params") or {}).get("EnumFormat", [])[:3]:
+        print("  format: %s" % json.dumps(prm, sort_keys=True)[:400])
+if not found:
+    print("(no video nodes right now)")
+'
+  else
+    timeout "$STEP_TIMEOUT" pw-dump 2>/dev/null | grep -iE '"(node.name|media.class|node.description)"' | grep -iE -B1 -A1 'video|gamescope' || echo "(no video nodes right now)"
+  fi
+}
+
+game_processes() {
+  ps -eo pid,etimes,comm,args --no-headers 2>/dev/null \
+    | grep -iE 'gamescope|vrcompositor|vrserver|vrmonitor|steamwebhelper -|/reaper|proton|fex|wayvr|vesktop|kwin|plasmashell|xdg-desktop-portal|pipewire|wireplumber' \
+    | grep -v grep \
+    | awk '{ out=$1" "$2" "$3; for (i=4; i<=NF && i<=6; i++) out=out" "$i; print out }' \
+    | sed -E 's/((token|key|secret|pass[a-z]*|login|steamid)[=: ]+)[^ ]+/\1<hidden>/Ig' \
+    | cut -c1-160
+}
+
+# Hide the user name, host name and hardware (MAC) addresses in the report.
+redact() {
+  local u h
+  u="$(id -un 2>/dev/null || true)"
+  h="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)"
+  sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g' "$REPORT"
+  if [ -n "$u" ] && [ "$u" != "root" ]; then
+    u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
+    sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"
+  fi
+  if [ -n "$h" ]; then
+    h="$(printf '%s' "$h" | sed 's/[][\.*^$/]/\\&/g')"
+    sed -i -E "s/\b$h\b/<host>/g" "$REPORT"
+  fi
+  return 0
+}
+# ---- end of shared helpers ----
 
 say() { printf '\033[1m[frame-cord]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[frame-cord] %s\033[0m\n' "$*" >&2; exit 1; }
@@ -64,7 +147,7 @@ install_vesktop() {
   fi
   # Keep a copy of the scripts next to the install so the menu entry works.
   mkdir -p "$BASE/tools"
-  [ "$HERE" = "$BASE/tools" ] || cp -f "$HERE/try-vesktop.sh" "$HERE/probe.sh" "$BASE/tools/" 2>/dev/null
+  [ "$HERE" = "$BASE/tools" ] || cp -f "$SELF" "$BASE/tools/try-vesktop.sh"
   chmod +x "$BASE/tools/"*.sh 2>/dev/null
   mkdir -p "$(dirname "$DESKTOP_FILE")"
   cat >"$DESKTOP_FILE" <<DESK
@@ -82,7 +165,31 @@ DESK
 
 remove_vesktop() {
   rm -rf "$BASE"/vesktop-[0-9]* "$DESKTOP_FILE" "$LOG"
+  [ -f "$AUTOSTART_BACKUP" ] && mv -f "$AUTOSTART_BACKUP" "$AUTOSTART" && say "Restored Vesktop's own autostart entry."
   say "Removed the test install and menu entry. Your Vesktop login data is in ~/.config/vesktop (delete it to log out)."
+}
+
+# Vesktop allows only one instance; a running copy would swallow our launch.
+stop_running_vesktop() {
+  pgrep -u "$(id -u)" -x vesktop >/dev/null || return 0
+  say "Vesktop is already running. Closing it so the test version can start..."
+  echo "Closed an already running Vesktop before the test." >>"$REPORT"
+  pkill -TERM -u "$(id -u)" -x vesktop
+  for _ in $(seq 1 20); do
+    pgrep -u "$(id -u)" -x vesktop >/dev/null || return 0
+    sleep 0.5
+  done
+  die "Vesktop did not close. Quit it from its tray icon or menu, then run this again."
+}
+
+# Vesktop's own "Start with system" entry launches it without our settings.
+AUTOSTART="$HOME/.config/autostart/vesktop.desktop"
+AUTOSTART_BACKUP="$AUTOSTART.frame-cord-disabled"
+check_autostart() {
+  [ -f "$AUTOSTART" ] || return 0
+  { echo "Autostart entry found:"; grep -E '^(Exec|Hidden|X-GNOME-Autostart-enabled)=' "$AUTOSTART"; } >>"$REPORT"
+  mv -f "$AUTOSTART" "$AUTOSTART_BACKUP"
+  say "Turned off Vesktop's own autostart (backup: $AUTOSTART_BACKUP). --remove puts it back."
 }
 
 sandbox_flags() {
@@ -95,7 +202,8 @@ sandbox_flags() {
 }
 
 monitor() {
-  while :; do
+  local parent="$1" flag="$2"
+  while [ -e "$flag" ] && kill -0 "$parent" 2>/dev/null; do
     {
       printf '\n--- %s ---\n' "$(date -u '+%H:%M:%S')"
       echo "[games and VR]"; game_processes
@@ -120,9 +228,13 @@ run_vesktop() {
     printf 'Sandbox flag: %s\n' "$(sandbox_flags)"
   } >>"$REPORT"
 
-  monitor &
+  stop_running_vesktop
+  check_autostart
+
+  RUN_FLAG="$(mktemp)"
+  monitor "$$" "$RUN_FLAG" &
   MON_PID=$!
-  trap 'kill "$MON_PID" 2>/dev/null' EXIT
+  trap 'rm -f "$RUN_FLAG"; kill "$MON_PID" 2>/dev/null' EXIT
 
   local mode="${CAPTURE_MODE:-portal}" started
   started="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -153,6 +265,7 @@ run_vesktop() {
       -u 'xdg-desktop-portal*' -u pipewire -u wireplumber -u steamvr-v4l2cam 2>&1 | tail -200
   } >>"$REPORT" 2>&1
 
+  rm -f "$RUN_FLAG"
   kill "$MON_PID" 2>/dev/null
   wait "$MON_PID" 2>/dev/null
   {
