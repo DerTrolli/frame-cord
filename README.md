@@ -9,15 +9,7 @@ Frame Cord is built from the open-source [Vesktop](https://github.com/Vencord/Ve
 
 ## Install on the Steam Frame
 
-Open Konsole in VR (or over remote desktop) and paste one line.
-
-While the repository is private, put a GitHub token with read access in place of `TOKEN`:
-
-```bash
-T=TOKEN; curl -fsSL -H "Authorization: Bearer $T" -H "Accept: application/vnd.github.raw" https://api.github.com/repos/DerTrolli/frame-cord/contents/tools/install.sh | FRAME_CORD_TOKEN=$T bash
-```
-
-Once the repository is public:
+Open Konsole in VR (or over remote desktop) and paste:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/install.sh | bash
