@@ -194,6 +194,8 @@ if not n: print("(no audio playback streams right now)")
   redact() {
     local u h
     u="$(id -un 2>/dev/null || true)"; h="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)"
+    # factory default names (e.g. "frame") say nothing about you and would garble "frame-cord"
+    case "$h" in frame|steamdeck|steamos|localhost) h="" ;; esac
     sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g; s/[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/<token>/g; s/((token|key|secret|pass[a-z]*|login|steamid|authorization)[=: ]+)[^ ]+/\1<hidden>/Ig' "$OUT"
     if [ -n "$u" ] && [ "$u" != root ]; then
       u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
