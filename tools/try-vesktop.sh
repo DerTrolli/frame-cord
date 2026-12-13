@@ -18,6 +18,7 @@
 #   try-vesktop.sh            install if needed, then start with logging
 #   try-vesktop.sh --x11      start with the old X11 capture (for comparison)
 #   PW_CAMERA=1 try-vesktop.sh  read the camera through PipeWire (experimental)
+#   FC_WAYLAND=wayland-0 try-vesktop.sh  previous screen-share setting (crashed)
 #   try-vesktop.sh --install  install and add the menu entry only
 #   try-vesktop.sh --remove   remove the test install and menu entry
 
@@ -243,7 +244,18 @@ run_vesktop() {
   local -a envs=(ELECTRON_ENABLE_LOGGING=1)
   [ -n "$(sandbox_flags)" ] && flags+=("$(sandbox_flags)")
   if [ "$mode" = "portal" ] && [ "${XDG_CURRENT_DESKTOP:-}" = "gamescope" ]; then
-    envs+=(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}")
+    # Chromium imports the shared frames through EGL on a Wayland display. With
+    # no real display it crashes (EGL_NOT_INITIALIZED, then SIGSEGV), so point it
+    # at gamescope's own Wayland socket. FC_WAYLAND overrides this for testing.
+    local wl="${FC_WAYLAND:-}"
+    if [ -z "$wl" ]; then
+      if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${GAMESCOPE_WAYLAND_DISPLAY:-gamescope-0}" ]; then
+        wl="${GAMESCOPE_WAYLAND_DISPLAY:-gamescope-0}"
+      else
+        wl="wayland-0"
+      fi
+    fi
+    envs+=(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$wl")
     flags+=(--ozone-platform=x11)
   fi
   {
