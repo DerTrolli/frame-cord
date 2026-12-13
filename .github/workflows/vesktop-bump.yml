@@ -1,0 +1,35 @@
+name: vesktop-bump
+# Weekly check for a new Vesktop release. Opens a pull request that bumps the
+# pinned version and checksum; CI runs on it, then a person tests on the Frame.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  bump:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for a new Vesktop release
+        id: bump
+        run: echo "version=$(tools/bump-vesktop.sh)" >> "$GITHUB_OUTPUT"
+      - name: Open pull request
+        if: steps.bump.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          branch="bump/vesktop-$VERSION"
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            echo "Branch $branch already exists."; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "Bump pinned Vesktop to $VERSION"
+          git push -u origin "$branch"
+          gh pr create --title "Bump pinned Vesktop to $VERSION" \
+            --body "New Vesktop release [v$VERSION](https://github.com/Vencord/Vesktop/releases/tag/v$VERSION). Checksum computed from the release download. Before merging, run the device test checklist on the Steam Frame."

@@ -94,7 +94,7 @@ if not found:
 
 game_processes() {
   ps -eo pid,etimes,comm,args --no-headers 2>/dev/null \
-    | grep -iE 'gamescope|vrcompositor|vrserver|vrmonitor|steamwebhelper -|/reaper|proton|fex|wayvr|kwin|plasmashell|xdg-desktop-portal|pipewire|wireplumber' \
+    | grep -iE 'gamescope|vrcompositor|vrserver|vrmonitor|steamwebhelper -|/reaper|proton|fex|wayvr|vesktop|kwin|plasmashell|xdg-desktop-portal|pipewire|wireplumber' \
     | grep -v grep \
     | awk '{ out=$1" "$2" "$3; for (i=4; i<=NF && i<=6; i++) out=out" "$i; print out }' \
     | sed -E 's/((token|key|secret|pass[a-z]*|login|steamid)[=: ]+)[^ ]+/\1<hidden>/Ig' \

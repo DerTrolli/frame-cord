@@ -15,8 +15,8 @@
 set -u
 export LC_ALL=C
 
-VESKTOP_VERSION="1.6.7"
-VESKTOP_SHA256="23841d3348aa4addd7ca7301172d927feb1ad6e62b1bf288871004d65d154f7f"
+VESKTOP_VERSION="1.7.2"
+VESKTOP_SHA256="a6927995840369edb940b31a0a1ec1c5e3fff8628692627547a9b6bf0122b8eb"
 VESKTOP_URL="https://github.com/Vencord/Vesktop/releases/download/v${VESKTOP_VERSION}/vesktop-${VESKTOP_VERSION}-arm64.tar.gz"
 
 BASE="$HOME/.local/share/frame-cord"
@@ -50,6 +50,7 @@ install_vesktop() {
     rm -rf "$APPDIR"
     mv "$tmp/vesktop-$VESKTOP_VERSION-arm64" "$APPDIR"
     rm -rf "$tmp"
+    find "$BASE" -maxdepth 1 -type d -name 'vesktop-[0-9]*' ! -path "$APPDIR" -exec rm -rf {} +
     say "Installed to $APPDIR"
   fi
   # Keep a copy of the scripts next to the install so the menu entry works.
@@ -71,7 +72,7 @@ DESK
 }
 
 remove_vesktop() {
-  rm -rf "$BASE"/vesktop-* "$DESKTOP_FILE" "$LOG"
+  rm -rf "$BASE"/vesktop-[0-9]* "$DESKTOP_FILE" "$LOG"
   say "Removed the test install and menu entry. Your Vesktop login data is in ~/.config/vesktop (delete it to log out)."
 }
 
@@ -94,6 +95,7 @@ monitor() {
       echo "[default devices]"; pactl get-default-sink 2>/dev/null; pactl get-default-source 2>/dev/null
       echo "[video nodes]"; video_nodes
     } >>"$REPORT" 2>&1
+    redact
     sleep 15
   done
 }

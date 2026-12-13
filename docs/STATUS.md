@@ -14,8 +14,15 @@
 - Babble is registered as an external SteamVR driver in ~/.config/openvr/openvrpaths.vrpath. XSOverlay is installed.
 - Vesktop 1.6.7 ARM64 bundles venmic-arm64.node, so screenshare audio should work without compiling.
 
+## Phase 0b results (Vesktop 1.6.7 test, 2026-12-13)
+- Vesktop ARM64 starts from Konsole in the in-VR desktop (X11 on gamescope's :0), with the Chromium sandbox working (no --no-sandbox needed).
+- Voice call works with the headset mic and speakers. Screen share of the game works; the Discord camera shows the user's view (SteamVR v4l2 virtual camera).
+- The gamescope PipeWire node stayed suspended in all snapshots, so game share likely used Chromium's X11 capture, not the portal. To confirm.
+- Vesktop showed a "severely outdated" warning: 1.6.7 was pinned from a stale page; newest is 1.7.2 (27 Nov 2026). Pin bumped; weekly `vesktop-bump` workflow now opens PRs for new releases.
+
 ## Next
-- User runs `tools/try-vesktop.sh` (Phase 0b): login, voice call, Go Live during a game, then sends `~/frame-cord-vesktop-report.txt`.
+- Confirm what the game share and the camera show (flat view, one eye, both eyes) and stream quality.
+- Phase 1: standalone launch without the desktop (non-Steam app entry or SteamVR driver), mic set to echo_cancel_source.
 - Then choose the window route and the game capture route; write the Phase 1 spec.
 
 ## Required for the v1 beta (user requirements)

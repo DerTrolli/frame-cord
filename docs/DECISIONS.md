@@ -15,5 +15,6 @@ One line each, with the reason. Every agent reads this before working.
 | 2026-12-13 | Pin a tested Vesktop version; a scheduled CI job checks new Vesktop releases, runs the test gates and opens a PR to bump the pin | Upstream moves fast; updates must not break the app |
 | 2026-12-13 | App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
 | 2026-12-13 | v1 beta ships with full README, CONTRIBUTING, ARCHITECTURE and TESTING docs so forks can build and test easily | User request |
+| 2026-12-13 | Pin Vesktop by version + SHA-256 in tools/try-vesktop.sh; tools/bump-vesktop.sh + weekly workflow propose bumps | Stale pin caused an outdated warning; bumps stay reviewable |
 
 Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
