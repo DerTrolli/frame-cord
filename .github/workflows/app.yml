@@ -1,11 +1,11 @@
 name: app
 # Frame Cord app = Vesktop at the pin in app/UPSTREAM + the patch queue in app/patches.
 #   push / PR touching app/**  -> app/build.sh --check (patches apply, upstream lint + types)
-#   tag app-v*, manual run     -> full app/build.sh; tags also get a GitHub release
+#   push to main touching app/** or manual run -> full build; publishes release
+#   app-v<app/VERSION> unless it already exists (bump app/VERSION to release)
 on:
   push:
     branches: ["**"]
-    tags: ["app-v*"]
     paths: ["app/**", ".github/workflows/app.yml"]
   pull_request:
     paths: ["app/**", ".github/workflows/app.yml"]
@@ -14,7 +14,7 @@ permissions:
   contents: read
 jobs:
   check:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +24,7 @@ jobs:
       - run: corepack enable
       - run: app/build.sh --check
   build:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/app-v')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
@@ -43,10 +43,13 @@ jobs:
             app/out/*.sha256
           if-no-files-found: error
       - name: Create release
-        if: startsWith(github.ref, 'refs/tags/app-v')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" app/out/*.tar.gz app/out/*.sha256 \
-            --title "Frame Cord app ${TAG#app-v}" --generate-notes --verify-tag
+          tag="app-v$(cat app/VERSION)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; bump app/VERSION to publish a new one."
+            exit 0
+          fi
+          gh release create "$tag" app/out/*.tar.gz app/out/*.sha256 \
+            --target "$GITHUB_SHA" --title "Frame Cord app ${tag#app-v}" --generate-notes

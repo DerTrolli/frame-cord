@@ -46,6 +46,11 @@ for p in "$here"/patches/*.patch; do
 done
 
 cd "$src"
+# Our release version (app/VERSION) wins over the one in the patches
+FC_VERSION=$(cat "$here/VERSION") node -e '
+const fs = require("fs"); const p = JSON.parse(fs.readFileSync("package.json"));
+p.version = process.env.FC_VERSION; fs.writeFileSync("package.json", JSON.stringify(p, null, 4) + "\n");'
+echo "==> Frame Cord $(cat "$here/VERSION")"
 echo "==> Installing dependencies"
 pnpm install --frozen-lockfile --reporter=silent
 
