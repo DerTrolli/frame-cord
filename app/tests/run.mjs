@@ -16,6 +16,7 @@ const esbuild = load("esbuild");
 const { chromium } = load("playwright");
 
 const ts = path.join(src, "src/renderer/frame/headsetView.ts");
+if (!fs.existsSync(path.join(src, "src/renderer/frame/streamStats.ts"))) { console.error("missing streamStats.ts"); process.exit(2); }
 if (!fs.existsSync(ts)) { console.error("missing " + ts); process.exit(2); }
 
 const built = await esbuild.build({

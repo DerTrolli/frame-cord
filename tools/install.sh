@@ -357,7 +357,15 @@ if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
 fi
 
 note "starting $(basename "$(readlink "$BASE/app/current")")"
-exec "$APP" --ozone-platform=x11 "$@"
+# Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
+[ -f "$BASE/app.log" ] && mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
+# Lower priority (default nice 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
+NICE="${FRAME_CORD_NICE:-5}"
+case "$NICE" in ''|*[!0-9]*) NICE=5 ;; esac
+if [ "$NICE" != 0 ] && command -v nice >/dev/null 2>&1; then
+  exec nice -n "$NICE" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+fi
+exec "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
 LAUNCHER
   chmod +x "$BIN.new" && mv -f "$BIN.new" "$BIN"
   say "Wrote launcher $BIN"

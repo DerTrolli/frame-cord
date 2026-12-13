@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:26:59 +0000
+Subject: [PATCH 5/5] Headset view only, camera opened at the stream size;
+ encoder stats in the log
+
+---
+ src/renderer/frame/headsetView.ts        | 165 ++++++++++-------------
+ src/renderer/frame/streamStats.ts        |  80 +++++++++++
+ src/renderer/patches/screenShareFixes.ts |   5 +-
+ 3 files changed, 155 insertions(+), 95 deletions(-)
+ create mode 100644 src/renderer/frame/streamStats.ts
+
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index f37e1cb..55ff62d 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -6,7 +6,7 @@
+ 
+ // Go Live from the headset. Chromium can only capture the flat gamescope desktop on the
+ // Steam Frame, never the VR game. SteamVR publishes the headset view as a V4L2 camera
+-// ("SteamVR"), so we offer that camera (whole view or one eye) as screen share sources.
++// ("SteamVR"), so we offer that camera as a screen share source.
+ // Game audio comes from Vesktop's own venmic audio picker in the same dialog.
+ 
+ import { Logger } from "@vencord/types/utils";
+@@ -15,20 +15,20 @@ import { isLinux } from "renderer/utils";
+ 
+ import { HEADSET_SOURCE_PREFIX } from "./sources";
+ 
+-// Insertable streams are in Chromium but not yet in TypeScript's DOM types
+-declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack }) => {
+-    readable: ReadableStream<VideoFrame>;
+-};
+-declare const MediaStreamTrackGenerator: new (init: { kind: "video" }) => MediaStreamTrack & {
+-    writable: WritableStream<VideoFrame>;
+-};
+-
+ const logger = new Logger("FrameCordHeadsetView");
+ 
++export const HEADSET_ID = HEADSET_SOURCE_PREFIX + "headset";
+ const DESKTOP_ID = HEADSET_SOURCE_PREFIX + "desktop";
+ const CAMERA_LABEL = /steamvr/i;
+ 
+-export type Eye = "full" | "left" | "right";
++/** Stream settings picked in the picker. resolution is the height; 0 means the source size. */
++export interface StreamQuality {
++    resolution: number;
++    frameRate: number;
++}
++
++// Small preview for the picker thumbnail; the real stream is opened after the pick
++const PREVIEW = { height: { ideal: 360 }, frameRate: { ideal: 10, max: 15 } };
+ 
+ async function findHeadsetCamera() {
+     if (!isLinux) return null;
+@@ -41,43 +41,25 @@ async function findHeadsetCamera() {
+     }
+ }
+ 
+-/** Width of one eye: half the frame, rounded down to an even number for the encoder. */
+-export function eyeRect(width: number, height: number, eye: Exclude<Eye, "full">) {
+-    const w = Math.floor(width / 4) * 2;
+-    const h = Math.floor(height / 2) * 2;
+-    return { x: eye === "right" ? w : 0, y: 0, width: w, height: h };
+-}
+-
+-function cropToEye(track: MediaStreamTrack, eye: Exclude<Eye, "full">): MediaStreamTrack {
+-    const processor = new MediaStreamTrackProcessor({ track });
+-    const generator = new MediaStreamTrackGenerator({ kind: "video" });
+-    processor.readable
+-        .pipeThrough(
+-            new TransformStream<VideoFrame, VideoFrame>({
+-                transform(frame, ctl) {
+-                    try {
+-                        const visibleRect = eyeRect(frame.displayWidth, frame.displayHeight, eye);
+-                        ctl.enqueue(new VideoFrame(frame, { visibleRect }));
+-                    } finally {
+-                        frame.close();
+-                    }
+-                }
+-            })
+-        )
+-        .pipeTo(generator.writable)
+-        .catch(e => logger.warn("Eye crop stopped", e));
+-
+-    // Discord stops the track it was given; make sure the camera is released too,
+-    // and end Discord's track if the camera goes away (SteamVR closed)
+-    track.addEventListener("ended", () => generator.stop());
+-    const stop = generator.stop.bind(generator);
+-    generator.stop = () => {
+-        stop();
+-        track.stop();
++/**
++ * Camera constraints for the stream. Opening the camera at the size and frame rate Discord
++ * will send keeps every later step (scaling, colour conversion, encoding) as small as possible.
++ */
++export function streamConstraints(deviceId: string, quality: StreamQuality): MediaTrackConstraints {
++    const c: MediaTrackConstraints = {
++        deviceId: { exact: deviceId },
++        frameRate: { ideal: quality.frameRate, max: quality.frameRate }
+     };
+-    return generator;
++    if (quality.resolution > 0) {
++        c.height = { ideal: quality.resolution, max: quality.resolution };
++        // let Chromium scale the camera down instead of failing when it has no such mode
++        (c as any).resizeMode = "crop-and-scale";
++    }
++    return c;
+ }
+ 
++const stopAll = (s: MediaStream | null) => s?.getTracks().forEach(t => t.stop());
++
+ async function snapshot(stream: MediaStream) {
+     const video = document.createElement("video");
+     video.muted = true;
+@@ -92,82 +74,77 @@ async function snapshot(stream: MediaStream) {
+             ]);
+         }
+         const { videoWidth: w, videoHeight: h } = video;
+-        const draw = (sx: number, sw: number) => {
+-            const canvas = document.createElement("canvas");
+-            canvas.width = 480;
+-            canvas.height = Math.round((480 * h) / sw) || 270;
+-            canvas.getContext("2d")!.drawImage(video, sx, 0, sw, h, 0, 0, canvas.width, canvas.height);
+-            return canvas.toDataURL("image/jpeg", 0.8);
+-        };
+-        const left = eyeRect(w, h, "left");
+-        const right = eyeRect(w, h, "right");
+-        return { full: draw(0, w), left: draw(left.x, left.width), right: draw(right.x, right.width) };
++        const canvas = document.createElement("canvas");
++        canvas.width = 480;
++        canvas.height = Math.round((480 * h) / w) || 270;
++        canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
++        return canvas.toDataURL("image/jpeg", 0.8);
+     } catch (e) {
+         logger.warn("Could not take a headset preview", e);
+-        return { full: "", left: "", right: "" };
++        return "";
+     } finally {
+         video.srcObject = null;
+     }
+ }
+ 
+ /**
+- * Shows the picker with the headset sources. Returns a stream for a headset source, or
+- * null when there is no headset camera or the user picked the normal desktop capture.
+- * Throws when the user closes the picker.
++ * Shows the picker with the headset view. Returns a stream for the headset view, or null
++ * when there is no headset camera or the user picked the normal desktop capture.
++ * Throws when the user closes the picker. getQuality is read after the pick.
+  */
+-export async function getHeadsetDisplayMedia(): Promise<MediaStream | null> {
++export async function getHeadsetDisplayMedia(getQuality: () => StreamQuality): Promise<MediaStream | null> {
+     const camera = await findHeadsetCamera();
+     if (!camera) return null;
+ 
+-    let camStream: MediaStream;
++    let preview: MediaStream | null = null;
+     try {
+-        // Without a size Chromium opens the camera at about 640x480; ask for the largest mode
+-        camStream = await navigator.mediaDevices.getUserMedia({
+-            video: {
+-                deviceId: { exact: camera.deviceId },
+-                width: { ideal: 3840 },
+-                height: { ideal: 2160 },
+-                frameRate: { ideal: 60 }
+-            }
++        preview = await navigator.mediaDevices.getUserMedia({
++            video: { deviceId: { exact: camera.deviceId }, ...PREVIEW }
+         });
+     } catch (e) {
+         logger.error("Could not open the headset camera, using normal screen share", e);
+         return null;
+     }
+-    let handedOff = false;
++
++    let pick;
+     try {
+-        const thumbs = await snapshot(camStream);
+-        const pick = await openScreenSharePicker(
++        const thumb = await snapshot(preview);
++        // Free the camera while the picker is open so it can reopen at the stream size
++        stopAll(preview);
++        preview = null;
++        pick = await openScreenSharePicker(
+             [
+-                { id: HEADSET_SOURCE_PREFIX + "full", name: "Headset view (both eyes)", url: thumbs.full },
+-                { id: HEADSET_SOURCE_PREFIX + "left", name: "Left eye", url: thumbs.left },
+-                { id: HEADSET_SOURCE_PREFIX + "right", name: "Right eye", url: thumbs.right },
++                { id: HEADSET_ID, name: "Headset view", url: thumb },
+                 { id: DESKTOP_ID, name: "Flat desktop windows...", url: "" }
+             ],
+             false
+         );
++    } finally {
++        stopAll(preview);
++    }
+ 
+-        if (pick.id === DESKTOP_ID) {
+-            // The picker already started game audio capture; the desktop picker sets it up again
+-            await VesktopNative.virtmic.stop().catch(() => {});
+-            return null;
+-        }
++    if (pick.id === DESKTOP_ID) {
++        // The picker already started game audio capture; the desktop picker sets it up again
++        await VesktopNative.virtmic.stop().catch(() => {});
++        return null;
++    }
+ 
+-        const eye = pick.id.slice(HEADSET_SOURCE_PREFIX.length) as Eye;
+-        let track = camStream.getVideoTracks()[0];
+-        if (eye === "left" || eye === "right") {
+-            try {
+-                track = cropToEye(track, eye);
+-            } catch (e) {
+-                logger.error("Eye crop unavailable, streaming both eyes", e);
+-            }
++    const quality = getQuality();
++    let stream: MediaStream;
++    try {
++        stream = await navigator.mediaDevices.getUserMedia({ video: streamConstraints(camera.deviceId, quality) });
++    } catch (e) {
++        logger.error("Could not reopen the headset camera at the stream size, trying its default", e);
++        try {
++            stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: camera.deviceId } } });
++        } catch (e2) {
++            await VesktopNative.virtmic.stop().catch(() => {});
++            throw e2;
+         }
+-        track.contentHint = pick.contentHint || "motion";
+-
+-        logger.info("Go Live from the headset", { eye, settings: track.getSettings?.() });
+-        handedOff = true;
+-        return new MediaStream([track]);
+-    } finally {
+-        if (!handedOff) camStream.getTracks().forEach(t => t.stop());
+     }
++
++    const track = stream.getVideoTracks()[0];
++    track.contentHint = pick.contentHint || "motion";
++    console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, settings: track.getSettings?.() })}`);
++    return stream;
+ }
+diff --git a/src/renderer/frame/streamStats.ts b/src/renderer/frame/streamStats.ts
+new file mode 100644
+index 0000000..603b2d7
+--- /dev/null
++++ b/src/renderer/frame/streamStats.ts
+@@ -0,0 +1,80 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// While a stream is live, writes one line every 10 s about the video Discord is sending:
++// which encoder (software or hardware), size, frame rate, encode time per frame and what
++// limits quality ("cpu" means the encoder can't keep up). The launcher saves these lines
++// to app.log, where tools/perf-check.sh picks them up.
++
++const INTERVAL_MS = 10_000;
++const connections = new Set<RTCPeerConnection>();
++const previous = new Map<string, { framesEncoded: number; totalEncodeTime: number }>();
++
++export interface VideoSendStats {
++    encoder: string;
++    hardware: boolean | null;
++    codec: string;
++    width: number;
++    height: number;
++    fps: number;
++    msPerFrame: number | null;
++    limitedBy: string;
++}
++
++/** Summarise the outbound video entries of one getStats() report. */
++export function summarize(report: RTCStatsReport, prev = previous): VideoSendStats[] {
++    const out: VideoSendStats[] = [];
++    report.forEach((s: any) => {
++        if (s.type !== "outbound-rtp" || s.kind !== "video" || !s.framesEncoded) return;
++        const codec = s.codecId ? ((report.get(s.codecId) as any)?.mimeType ?? "") : "";
++        const last = prev.get(s.id);
++        const frames = s.framesEncoded - (last?.framesEncoded ?? 0);
++        const time = (s.totalEncodeTime ?? 0) - (last?.totalEncodeTime ?? 0);
++        prev.set(s.id, { framesEncoded: s.framesEncoded, totalEncodeTime: s.totalEncodeTime ?? 0 });
++        out.push({
++            encoder: s.encoderImplementation ?? "unknown",
++            hardware: typeof s.powerEfficientEncoder === "boolean" ? s.powerEfficientEncoder : null,
++            codec: codec.replace(/^video\//, ""),
++            width: s.frameWidth ?? 0,
++            height: s.frameHeight ?? 0,
++            fps: Math.round(s.framesPerSecond ?? 0),
++            msPerFrame: frames > 0 ? Math.round((time / frames) * 1000 * 10) / 10 : null,
++            limitedBy: s.qualityLimitationReason ?? "unknown"
++        });
++    });
++    return out;
++}
++
++async function tick() {
++    for (const pc of connections) {
++        if (pc.connectionState === "closed") {
++            connections.delete(pc);
++            continue;
++        }
++        try {
++            for (const s of summarize(await pc.getStats())) {
++                console.log(`[FrameCord] stream-stats ${JSON.stringify(s)}`);
++            }
++        } catch {
++            // connection went away between the check and getStats
++        }
++    }
++}
++
++export function installStreamStats(win: typeof globalThis = globalThis) {
++    const Original = win.RTCPeerConnection;
++    if (!Original || (Original as any).__frameCord) return;
++    const Wrapped = function (this: any, ...args: any[]) {
++        const pc = new Original(...(args as [RTCConfiguration?]));
++        connections.add(pc);
++        return pc;
++    } as any;
++    Wrapped.prototype = Original.prototype;
++    Object.setPrototypeOf(Wrapped, Original);
++    Wrapped.__frameCord = true;
++    win.RTCPeerConnection = Wrapped;
++    setInterval(tick, INTERVAL_MS);
++}
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index e94ef73..8f5169b 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -8,6 +8,7 @@ import { Logger } from "@vencord/types/utils";
+ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
++import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+ 
+@@ -184,11 +185,13 @@ async function getVirtmic() {
+     }
+ }
+ 
++installStreamStats();
++
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+ navigator.mediaDevices.getDisplayMedia = async function (opts) {
+     // our picker runs while this is pending, so the quality is final once it resolves
+     // Frame Cord: offer the SteamVR headset view first, fall back to normal capture
+-    const stream = (await getHeadsetDisplayMedia()) ?? (await originalGetDisplayMedia.call(this, opts));
++    const stream = (await getHeadsetDisplayMedia(getStreamQuality)) ?? (await originalGetDisplayMedia.call(this, opts));
+     const { resolution, frameRate } = getStreamQuality();
+     const track = stream.getVideoTracks()[0];
+ 

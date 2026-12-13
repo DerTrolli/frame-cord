@@ -1,10 +1,13 @@
 // Runs inside Chromium. Test bodies live in cases.js; this is the harness.
 window.__cameraLabel = "SteamVR";
 window.__gumFail = false;
+window.__gumCalls = [];
+window.__gumHook = null;
 window.__streams = [];
 window.__virmicStops = 0;
 window.__pickerCalls = [];
-window.VesktopNative = { virtmic: { stop: async () => { window.__virmicStops++; } } };
+const virtmicStop = async () => { window.__virmicStops++; };
+window.VesktopNative = { virtmic: { stop: virtmicStop } };
 
 const md = navigator.mediaDevices;
 const origEnum = md.enumerateDevices.bind(md);
@@ -19,7 +22,10 @@ md.enumerateDevices = async () => {
 };
 const origGum = md.getUserMedia.bind(md);
 md.getUserMedia = async c => {
+    window.__gumCalls.push(c);
     if (window.__gumFail) throw new DOMException("denied", "NotAllowedError");
+    // hook(constraints, callIndex) may throw to fail a specific call
+    if (window.__gumHook) window.__gumHook(c, window.__gumCalls.length);
     const s = await origGum(c);
     window.__streams.push(s);
     return s;
@@ -30,8 +36,11 @@ window.__ready = origGum({ video: true }).then(s => s.getTracks().forEach(t => t
 window.reset = () => {
     window.__cameraLabel = "SteamVR";
     window.__gumFail = false;
+    window.__gumCalls = [];
+    window.__gumHook = null;
     window.__streams = [];
     window.__virmicStops = 0;
+    window.VesktopNative.virtmic.stop = virtmicStop;
     window.__pickerCalls = [];
     window.__pickerImpl = () => Promise.reject(new Error("no picker impl set"));
 };

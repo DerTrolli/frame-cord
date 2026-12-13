@@ -148,7 +148,7 @@ mktar() {
   cat >"$st/vesktop-$ver-arm64/frame-cord" <<APP
 #!/usr/bin/env bash
 mkdir -p "\$HOME/record"
-{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; } >"\$HOME/record/last"
+{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
 APP
   chmod +x "$st/vesktop-$ver-arm64/frame-cord"
@@ -249,8 +249,22 @@ case_launcher_args() {
   expect "launcher exits 0" eq "$?" 0
   expect "app ran from current" eq "$(recorded version)" 1.0.0
   expect "first arg is ozone x11" eq "$(sed -n 2p "$HOME/record/last")" "arg=--ozone-platform=x11"
-  expect "user args follow, intact" eq "$(sed -n '3,6p' "$HOME/record/last" | tr '\n' '|')" "arg=--foo|arg=two words|arg=--|arg=bar|"
+  expect "logging to file enabled" eq "$(sed -n 3p "$HOME/record/last")" "arg=--enable-logging=file"
+  expect "log file in data dir" eq "$(sed -n 4p "$HOME/record/last")" "arg=--log-file=$HOME/.local/share/frame-cord/app.log"
+  expect "user args follow, intact" eq "$(sed -n '5,8p' "$HOME/record/last" | tr '\n' '|')" "arg=--foo|arg=two words|arg=--|arg=bar|"
   expect "env passed through" eq "$(recorded env)" hello
+  # Rotation: the previous log moves to app.log.1 at each start.
+  echo old-run >"$HOME/.local/share/frame-cord/app.log"
+  FRAME_CORD_UPDATE=0 "$LAUNCHER"
+  expect "old log rotated" eq "$(cat "$HOME/.local/share/frame-cord/app.log.1")" old-run
+  expect "no stale app.log" absent "$HOME/.local/share/frame-cord/app.log"
+  # Niceness: default 5, FRAME_CORD_NICE overrides, 0 means no nice.
+  base_ni="$(ps -o ni= -p $$ | tr -d " ")"
+  expect "default nice 5 over base" eq "$(recorded nice)" "$((base_ni + 5))"
+  FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=0 "$LAUNCHER"
+  expect "nice 0 leaves niceness alone" eq "$(recorded nice)" "$base_ni"
+  FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=9 "$LAUNCHER"
+  expect "custom nice 9 over base" eq "$(recorded nice)" "$((base_ni + 9))"
 }
 
 case_no_token() {

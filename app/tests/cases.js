@@ -1,124 +1,270 @@
-const hv = window.hv;
+const hv = window.hv, ss = window.ss;
 const cases = (window.__cases = []);
 const test = (n, f) => cases.push([n, f]);
-const FULL = "framecord:full", LEFT = "framecord:left", RIGHT = "framecord:right", DESK = "framecord:desktop";
+const HEAD = "framecord:headset", DESK = "framecord:desktop";
+const lastTrack = () => __streams[__streams.length - 1].getVideoTracks()[0];
+const q = (resolution, frameRate) => () => ({ resolution, frameRate });
+const vc = i => __gumCalls[i].video; // video constraints of the i-th getUserMedia call
 
-test("eyeRect: even sizes", () => {
-    eq(hv.eyeRect(1920, 1080, "left"), { x: 0, y: 0, width: 960, height: 1080 }, "left");
-    eq(hv.eyeRect(1920, 1080, "right"), { x: 960, y: 0, width: 960, height: 1080 }, "right");
-});
-test("eyeRect: odd sizes round down to even", () => {
-    for (const [w, h] of [[1921, 1081], [1923, 1079], [641, 481], [7, 5]]) {
-        for (const eye of ["left", "right"]) {
-            const r = hv.eyeRect(w, h, eye);
-            assert(r.width % 2 === 0 && r.height % 2 === 0, `even for ${w}x${h} ${eye}: ${JSON.stringify(r)}`);
-            assert(r.width <= w / 2 && r.height <= h, `within bounds ${w}x${h}`);
-            assert(r.x + r.width <= w, `rect inside frame ${w}x${h} ${eye}`);
-            assert(r.width > 0 && r.height > 0, "non-empty");
-        }
-    }
-    eq(hv.eyeRect(1921, 1081, "right"), { x: 960, y: 0, width: 960, height: 1080 }, "1921x1081 right");
-    // eyes must not overlap
-    const l = hv.eyeRect(1923, 100, "left"), r = hv.eyeRect(1923, 100, "right");
-    assert(l.x + l.width <= r.x, "eyes do not overlap");
-});
 test("no SteamVR camera -> null, picker not opened, camera not opened", async () => {
     window.__cameraLabel = "Integrated Webcam";
-    eq(await hv.getHeadsetDisplayMedia(), null, "result");
+    eq(await hv.getHeadsetDisplayMedia(q(720, 30)), null, "result");
     eq(__pickerCalls.length, 0, "picker calls");
     eq(__streams.length, 0, "getUserMedia calls");
 });
-test("picker offers 4 sources, thumbnails for the 3 headset ones", async () => {
+test("picker offers exactly headset + desktop, headset has a jpeg thumbnail", async () => {
     __pickerImpl = pick(DESK);
-    await hv.getHeadsetDisplayMedia();
+    await hv.getHeadsetDisplayMedia(q(720, 30));
     eq(__pickerCalls.length, 1, "picker calls");
     const s = __pickerCalls[0].sources;
-    eq(s.map(x => x.id), [FULL, LEFT, RIGHT, DESK], "ids");
-    for (const x of s.slice(0, 3)) {
-        assert(x.url.startsWith("data:image/jpeg"), `${x.id} thumbnail is a jpeg data url`);
-        assert(x.url.length > 500, `${x.id} thumbnail non-trivial (${x.url.length})`);
-    }
+    eq(s.map(x => x.id), [HEAD, DESK], "ids");
+    assert(s[0].url.startsWith("data:image/jpeg"), "thumbnail is a jpeg data url");
+    assert(s[0].url.length > 500, `thumbnail non-trivial (${s[0].url.length})`);
     assert(s.every(x => x.name), "all have names");
     eq(__pickerCalls[0].skip, false, "skipPicker");
 });
-test("full -> track at camera size, contentHint default motion", async () => {
-    __pickerImpl = pick(FULL);
-    const ms = await hv.getHeadsetDisplayMedia();
+test("preview opened small (height 360, fps<=15) and stopped before the picker opens", async () => {
+    __pickerImpl = pick(HEAD);
+    await hv.getHeadsetDisplayMedia(q(720, 30));
+    const p = vc(0);
+    eq(p.height.ideal, 360, "preview height");
+    assert(p.frameRate.max <= 15, "preview fps max " + JSON.stringify(p.frameRate));
+    eq(__pickerCalls[0].liveCams, 0, "live camera tracks when the picker opened");
+});
+test("no camera tracks live while the picker is open (checked mid-pick)", async () => {
+    let midPick = -1;
+    __pickerImpl = async () => { await sleep(50); midPick = liveCams(); return { id: HEAD }; };
+    await hv.getHeadsetDisplayMedia(q(720, 30));
+    eq(midPick, 0, "live tracks during pick");
+});
+test("headset pick -> stream track at requested height, fps <= requested, contentHint motion", async () => {
+    __pickerImpl = pick(HEAD);
+    const ms = await hv.getHeadsetDisplayMedia(q(480, 20));
     assert(ms instanceof MediaStream, "returns MediaStream");
+    eq(__gumCalls.length, 2, "preview + stream opens");
+    const c = vc(1);
+    eq(c.height, { ideal: 480, max: 480 }, "height constraint");
+    eq(c.frameRate, { ideal: 20, max: 20 }, "frameRate constraint");
+    eq(c.resizeMode, "crop-and-scale", "resizeMode");
     const tr = ms.getVideoTracks();
     eq(tr.length, 1, "one track");
     const st = tr[0].getSettings();
-    const camTrack = __streams[0].getVideoTracks()[0];
-    eq([st.width, st.height], [camTrack.getSettings().width, camTrack.getSettings().height], "size matches camera");
-    eq(tr[0].contentHint, "motion", "contentHint");
+    eq(st.height, 480, "track height");
+    assert(st.frameRate <= 20, "track fps " + st.frameRate);
     const f = await firstFrameSize(tr[0]);
-    eq([f.w, f.h], [st.width, st.height], "frame size");
+    eq([f.w, f.h], [st.width, st.height], "frame size matches settings");
+    eq(f.h, 480, "frame height");
+    eq(tr[0].contentHint, "motion", "contentHint");
+});
+test("different quality -> different height (240@15)", async () => {
+    __pickerImpl = pick(HEAD);
+    const ms = await hv.getHeadsetDisplayMedia(q(240, 15));
+    const st = ms.getVideoTracks()[0].getSettings();
+    eq(st.height, 240, "height");
+    assert(st.frameRate <= 15, "fps " + st.frameRate);
+});
+test("quality is read after the pick, not before", async () => {
+    let cur = { resolution: 360, frameRate: 30 };
+    __pickerImpl = async () => { cur = { resolution: 480, frameRate: 24 }; return { id: HEAD }; };
+    const ms = await hv.getHeadsetDisplayMedia(() => cur);
+    eq(ms.getVideoTracks()[0].getSettings().height, 480, "height from post-pick quality");
+});
+test("resolution 0 -> no height / resizeMode constraint, fps still capped", async () => {
+    __pickerImpl = pick(HEAD);
+    const ms = await hv.getHeadsetDisplayMedia(q(0, 30));
+    const c = vc(1);
+    assert(!("height" in c), "no height constraint: " + JSON.stringify(c));
+    assert(!("resizeMode" in c), "no resizeMode");
+    eq(c.frameRate, { ideal: 30, max: 30 }, "frameRate");
+    assert(ms.getVideoTracks()[0].getSettings().height > 0, "has a size");
+});
+test("streamConstraints: pure shape", () => {
+    eq(hv.streamConstraints("abc", { resolution: 720, frameRate: 30 }),
+        { deviceId: { exact: "abc" }, frameRate: { ideal: 30, max: 30 }, height: { ideal: 720, max: 720 }, resizeMode: "crop-and-scale" }, "720");
+    eq(hv.streamConstraints("abc", { resolution: 0, frameRate: 60 }),
+        { deviceId: { exact: "abc" }, frameRate: { ideal: 60, max: 60 } }, "0");
 });
 test("contentHint from picker is honoured", async () => {
-    __pickerImpl = pick(FULL, { contentHint: "detail" });
-    const ms = await hv.getHeadsetDisplayMedia();
+    __pickerImpl = pick(HEAD, { contentHint: "detail" });
+    const ms = await hv.getHeadsetDisplayMedia(q(480, 30));
     eq(ms.getVideoTracks()[0].contentHint, "detail", "contentHint");
 });
-for (const eye of ["left", "right"]) {
-    test(`${eye} -> output frames are half width`, async () => {
-        __pickerImpl = pick("framecord:" + eye);
-        const ms = await hv.getHeadsetDisplayMedia();
-        const cam = __streams[0].getVideoTracks()[0].getSettings();
-        const f = await firstFrameSize(ms.getVideoTracks()[0]);
-        const exp = hv.eyeRect(cam.width, cam.height, eye);
-        eq([f.w, f.h], [exp.width, exp.height], "frame size");
-        assert(f.w * 2 <= cam.width && f.w * 2 >= cam.width - 3, "about half of camera width");
-        eq(ms.getVideoTracks()[0].contentHint, "motion", "contentHint");
-    });
-}
-test("picker rejection -> throws, camera tracks stopped", async () => {
-    __pickerImpl = () => Promise.reject(new Error("closed"));
+test("reopen failure -> default constraints used, stream returned", async () => {
+    __pickerImpl = pick(HEAD);
+    __gumHook = (c, n) => { if (n === 2) throw new DOMException("overconstrained", "OverconstrainedError"); };
+    const ms = await hv.getHeadsetDisplayMedia(q(720, 30));
+    assert(ms instanceof MediaStream && ms.getVideoTracks().length === 1, "got a stream");
+    eq(__gumCalls.length, 3, "preview + failed + fallback");
+    const c = vc(2);
+    eq(Object.keys(c), ["deviceId"], "fallback only has deviceId");
+    eq(__virmicStops, 0, "virtmic untouched");
+    eq(lastTrack().readyState, "live", "fallback track live");
+});
+test("both reopen attempts fail -> throws, virtmic.stop called, no live tracks", async () => {
+    __pickerImpl = pick(HEAD);
+    __gumHook = (c, n) => { if (n >= 2) throw new DOMException("busy", "NotReadableError"); };
     let err;
-    try { await hv.getHeadsetDisplayMedia(); } catch (e) { err = e; }
-    assert(err && err.message === "closed", "rethrows picker error");
-    assert(__streams.length >= 1, "camera was opened");
+    try { await hv.getHeadsetDisplayMedia(q(720, 30)); } catch (e) { err = e; }
+    assert(err && err.name === "NotReadableError", "rethrows the last error: " + err);
+    eq(__gumCalls.length, 3, "gum calls");
+    eq(__virmicStops, 1, "virtmic.stop calls");
     eq(liveCams(), 0, "live camera tracks");
 });
-test("desktop pick -> null, virtmic.stop called, camera stopped", async () => {
+test("both fail tolerates virtmic.stop rejecting (still throws the camera error)", async () => {
+    VesktopNative.virtmic.stop = () => Promise.reject(new Error("boom"));
+    __pickerImpl = pick(HEAD);
+    __gumHook = (c, n) => { if (n >= 2) throw new DOMException("busy", "NotReadableError"); };
+    let err;
+    try { await hv.getHeadsetDisplayMedia(q(720, 30)); } catch (e) { err = e; }
+    assert(err && err.name === "NotReadableError", "camera error: " + err);
+});
+test("picker cancel -> throws, no live tracks, stream never reopened", async () => {
+    __pickerImpl = () => Promise.reject(new Error("closed"));
+    let err;
+    try { await hv.getHeadsetDisplayMedia(q(720, 30)); } catch (e) { err = e; }
+    assert(err && err.message === "closed", "rethrows picker error");
+    eq(__gumCalls.length, 1, "only the preview was opened");
+    eq(liveCams(), 0, "live camera tracks");
+});
+test("desktop pick -> null, virtmic.stop called, no live tracks, stream never opened", async () => {
     __pickerImpl = pick(DESK);
-    eq(await hv.getHeadsetDisplayMedia(), null, "result");
+    eq(await hv.getHeadsetDisplayMedia(q(720, 30)), null, "result");
     eq(__virmicStops, 1, "virtmic.stop calls");
+    eq(__gumCalls.length, 1, "only the preview");
     eq(liveCams(), 0, "live camera tracks");
 });
 test("desktop pick tolerates virtmic.stop rejecting", async () => {
     VesktopNative.virtmic.stop = () => Promise.reject(new Error("boom"));
     __pickerImpl = pick(DESK);
-    eq(await hv.getHeadsetDisplayMedia(), null, "result");
+    eq(await hv.getHeadsetDisplayMedia(q(720, 30)), null, "result");
     eq(liveCams(), 0, "live camera tracks");
 });
-test("getUserMedia failure -> null, picker not opened", async () => {
+test("preview getUserMedia failure -> null, picker not opened", async () => {
     __gumFail = true;
-    eq(await hv.getHeadsetDisplayMedia(), null, "result");
+    eq(await hv.getHeadsetDisplayMedia(q(720, 30)), null, "result");
     eq(__pickerCalls.length, 0, "picker calls");
 });
-test("stopping returned full track stops the camera", async () => {
-    __pickerImpl = pick(FULL);
-    const ms = await hv.getHeadsetDisplayMedia();
-    assert(liveCams() >= 1, "camera live while sharing");
+test("stopping the returned track stops the camera", async () => {
+    __pickerImpl = pick(HEAD);
+    const ms = await hv.getHeadsetDisplayMedia(q(480, 30));
+    eq(liveCams(), 1, "camera live while sharing");
     ms.getVideoTracks()[0].stop();
     eq(liveCams(), 0, "live camera tracks");
 });
-for (const eye of ["left", "right"]) {
-    test(`stopping returned ${eye} eye track stops the camera`, async () => {
-        __pickerImpl = pick("framecord:" + eye);
-        const ms = await hv.getHeadsetDisplayMedia();
-        assert(liveCams() >= 1, "camera live while sharing");
-        ms.getVideoTracks()[0].stop();
-        await sleep(100);
-        eq(liveCams(), 0, "live camera tracks");
-    });
+
+// ---- streamStats: real loopback WebRTC in Chromium ----
+async function loopback() {
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+    a.onicecandidate = e => e.candidate && b.addIceCandidate(e.candidate);
+    b.onicecandidate = e => e.candidate && a.addIceCandidate(e.candidate);
+    const canvas = document.createElement("canvas");
+    canvas.width = 640; canvas.height = 360;
+    const g = canvas.getContext("2d");
+    let n = 0;
+    const timer = setInterval(() => {
+        g.fillStyle = `hsl(${(n * 7) % 360},80%,50%)`; g.fillRect(0, 0, 640, 360);
+        g.fillStyle = "#fff"; g.fillRect((n * 13) % 600, (n * 7) % 320, 40, 40); n++;
+    }, 33);
+    const track = canvas.captureStream(30).getVideoTracks()[0];
+    a.addTrack(track, new MediaStream([track]));
+    await a.setLocalDescription(await a.createOffer());
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription(await b.createAnswer());
+    await a.setRemoteDescription(b.localDescription);
+    const close = () => { clearInterval(timer); track.stop(); a.close(); b.close(); };
+    return { a, b, close };
 }
-test("camera disappearing ends the eye track", async () => {
-    __pickerImpl = pick(LEFT);
-    const ms = await hv.getHeadsetDisplayMedia();
-    const cam = __streams[0].getVideoTracks()[0];
-    cam.stop(); // stop() fires no 'ended'; simulate device loss
-    cam.dispatchEvent(new Event("ended"));
-    await sleep(100);
-    eq(ms.getVideoTracks()[0].readyState, "ended", "eye track state");
+async function encoded(pc, min) {
+    for (let i = 0; i < 100; i++) {
+        const r = await pc.getStats();
+        let ok = false;
+        r.forEach(s => { if (s.type === "outbound-rtp" && s.kind === "video" && s.framesEncoded >= min) ok = true; });
+        if (ok) return;
+        await sleep(100);
+    }
+    throw new Error("no frames encoded in 10s");
+}
+test("summarize: real loopback stream -> encoder, size, codec; msPerFrame on 2nd call", async () => {
+    const { a, close } = await loopback();
+    try {
+        await encoded(a, 5);
+        const prev = new Map();
+        const first = ss.summarize(await a.getStats(), prev);
+        eq(first.length, 1, "one video sender");
+        eq(first[0].msPerFrame === null || typeof first[0].msPerFrame === "number", true, "first msPerFrame type");
+        await sleep(1000);
+        const [s] = ss.summarize(await a.getStats(), prev);
+        assert(typeof s.encoder === "string" && s.encoder.length > 0 && s.encoder !== "unknown", "encoder: " + s.encoder);
+        assert(s.width > 0 && s.height > 0, `size ${s.width}x${s.height}`);
+        eq(typeof s.msPerFrame, "number", "msPerFrame on 2nd call: " + s.msPerFrame);
+        assert(s.msPerFrame >= 0, "msPerFrame >= 0");
+        assert(typeof s.codec === "string" && s.codec.length > 0 && !s.codec.startsWith("video/"), "codec: " + s.codec);
+        assert(typeof s.limitedBy === "string" && s.limitedBy.length > 0, "limitedBy");
+        assert(typeof s.fps === "number" && s.fps >= 0, "fps");
+        eq(s.hardware === null || typeof s.hardware === "boolean", true, "hardware flag");
+    } finally { close(); }
+});
+test("summarize: ignores audio / idle senders and empty reports", async () => {
+    eq(ss.summarize(new Map(), new Map()), [], "empty report");
+    const fake = new Map([
+        ["a", { id: "a", type: "outbound-rtp", kind: "audio", framesEncoded: 10 }],
+        ["v", { id: "v", type: "outbound-rtp", kind: "video", framesEncoded: 0 }]
+    ]);
+    eq(ss.summarize(fake, new Map()), [], "audio + zero-frame video skipped");
+});
+test("summarize: msPerFrame math from deltas, null with no new frames", () => {
+    const rep = (n, t) => new Map([["v", { id: "v", type: "outbound-rtp", kind: "video", framesEncoded: n, totalEncodeTime: t,
+        codecId: "c", encoderImplementation: "X", frameWidth: 1280, frameHeight: 720, framesPerSecond: 29.6 }],
+        ["c", { id: "c", mimeType: "video/VP8" }]]);
+    const prev = new Map();
+    const a = ss.summarize(rep(100, 1.0), prev)[0];
+    eq(a.msPerFrame, 10, "first: 1.0s/100 frames");
+    eq([a.codec, a.fps, a.width, a.height, a.limitedBy], ["VP8", 30, 1280, 720, "unknown"], "fields");
+    eq(ss.summarize(rep(110, 1.5), prev)[0].msPerFrame, 50, "delta: 0.5s/10 frames");
+    eq(ss.summarize(rep(110, 1.5), prev).length, 0 + 1, "still listed");
+    eq(ss.summarize(rep(110, 1.5), prev)[0].msPerFrame, null, "no new frames -> null");
+});
+test("installStreamStats: wraps constructor, instanceof works, new pc tracked + logged, idempotent", async () => {
+    const Orig = window.RTCPeerConnection, origSI = window.setInterval, origLog = console.log;
+    let tick = null, installs = 0;
+    window.setInterval = (f, ms) => { installs++; if (!tick) tick = f; return origSI(() => {}, 1e9); };
+    try {
+        ss.installStreamStats(window);
+        window.setInterval = origSI;
+        const Wrapped = window.RTCPeerConnection;
+        assert(Wrapped !== Orig, "constructor replaced");
+        const probe = new Wrapped();
+        assert(probe instanceof Orig && probe instanceof Wrapped, "instanceof works both ways");
+        assert(typeof probe.createOffer === "function", "behaves as a peer connection");
+        probe.close();
+        ss.installStreamStats(window);
+        assert(window.RTCPeerConnection === Wrapped, "second install keeps the same wrapper");
+        eq(installs, 1, "only one polling timer");
+        // a connection created after install is polled by the timer callback
+        const a = new window.RTCPeerConnection(), b = new Orig();
+        const canvas = document.createElement("canvas"); canvas.width = 320; canvas.height = 180;
+        const g = canvas.getContext("2d"); let n = 0;
+        const t = origSI(() => { g.fillStyle = `hsl(${n++ * 9},80%,50%)`; g.fillRect(0, 0, 320, 180); }, 33);
+        const track = canvas.captureStream(30).getVideoTracks()[0];
+        try {
+            a.onicecandidate = e => e.candidate && b.addIceCandidate(e.candidate);
+            b.onicecandidate = e => e.candidate && a.addIceCandidate(e.candidate);
+            a.addTrack(track);
+            await a.setLocalDescription(await a.createOffer());
+            await b.setRemoteDescription(a.localDescription);
+            await b.setLocalDescription(await b.createAnswer());
+            await a.setRemoteDescription(b.localDescription);
+            await encoded(a, 5);
+            const lines = [];
+            console.log = (...x) => lines.push(x.join(" "));
+            await tick();
+            await sleep(300);
+            await tick();
+            console.log = origLog;
+            const l = lines.find(x => x.startsWith("[FrameCord] stream-stats "));
+            assert(l, "tick logged a stream-stats line; got " + JSON.stringify(lines));
+            const o = JSON.parse(l.slice("[FrameCord] stream-stats ".length));
+            assert(o.encoder && o.width > 0 && o.height > 0, "line content " + l);
+        } finally { console.log = origLog; clearInterval(t); track.stop(); a.close(); b.close(); }
+    } finally { window.RTCPeerConnection = Orig; window.setInterval = origSI; console.log = origLog; }
 });
