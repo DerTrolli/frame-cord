@@ -2,29 +2,36 @@
 
 Discord as a standalone app on the Valve Steam Frame: autostarts with the headset, voice calls with the headset mic and speakers, and Go Live streaming of the game you are playing, with no PC needed.
 
-Frame Cord runs the open-source [Vesktop](https://github.com/Vencord/Vesktop) Discord client (ARM64 build) unmodified and adds the Frame-specific parts around it: installer, launcher, audio routing and game capture.
+Frame Cord is built from the open-source [Vesktop](https://github.com/Vencord/Vesktop) Discord client (pinned in `app/UPSTREAM`) plus a small patch queue in `app/patches/`. Go Live can stream the headset view (both eyes, left eye or right eye) with the game's audio.
 
-> Status: **Phase 0, device check.** Nothing is installed yet besides the read-only check script.
+> Status: **beta testing on the Frame.**
 
-## Phase 0: run the device check
+## Install on the Steam Frame
 
-On the Steam Frame, open Konsole (desktop mode or remote desktop) and paste:
+Open Konsole in VR (or over remote desktop) and paste one line.
+
+While the repository is private, put a GitHub token with read access in place of `TOKEN`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/get.sh | bash
+T=TOKEN; curl -fsSL -H "Authorization: Bearer $T" -H "Accept: application/vnd.github.raw" https://api.github.com/repos/DerTrolli/frame-cord/contents/tools/install.sh | FRAME_CORD_TOKEN=$T bash
 ```
 
-What it does:
+Once the repository is public:
 
-1. Downloads this repository to `~/.local/share/frame-cord`.
-2. Runs `tools/probe.sh`, which only reads system information (no sudo, no installs, no settings changed) and writes `~/frame-cord-report.txt`.
-3. Keeps watching for 15 minutes in the background. Start a game in VR during that time so the report shows what game capture is available.
+```bash
+curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/install.sh | bash
+```
 
-While the repository is private, either set a read-only token first (`export FRAME_CORD_TOKEN=...`), or download `tools/probe.sh` and run `bash probe.sh`, then `bash probe.sh --watch 15` while you play.
+This installs the latest release, adds Frame Cord to the menu and to autostart (in place of Vesktop's autostart), and sets up the launcher. The launcher checks for a new release every time it starts and installs it for the next start.
 
-Then send `~/frame-cord-report.txt` back. Your user name and device name are replaced with `<user>` and `<host>`.
+- Go back one version: `~/.local/share/frame-cord/install.sh --rollback`
+- Remove everything and restore Vesktop's autostart: `~/.local/share/frame-cord/install.sh --remove`
 
-To remove it: `rm -rf ~/.local/share/frame-cord ~/frame-cord-report.txt`
+## Building and testing
+
+- `app/build.sh` builds the ARM64 app; `app/build.sh --check` only applies the patches and runs the checks and tests.
+- `tests/install.test.sh` tests the installer against a fake GitHub.
+- CI publishes a release (`app-v<app/VERSION>`) from `main` only when every check passes, including a launch test of the real ARM64 build.
 
 ## Docs
 

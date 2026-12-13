@@ -95,6 +95,10 @@ class H(BaseHTTPRequestHandler):
             if not os.path.exists(p):
                 return self.send(404)
             return self.send(200, open(p, "rb").read(), "application/octet-stream")
+        if path == "/repos/%s/contents/tools/install.sh" % REPO:
+            if accept != "application/vnd.github.raw":
+                return self.send(415, b'{"message":"wrong Accept"}')
+            return self.send(200, open(os.path.join(MOCK, "install.sh"), "rb").read(), "text/plain")
         if "application/vnd.github+json" not in accept:
             return self.send(415, b'{"message":"wrong Accept"}')
         if path == "/repos/%s/releases/latest" % REPO:
@@ -508,12 +512,29 @@ case_launcher_kill_scope() {
   kill "$unpacking" "$other" 2>/dev/null
 }
 
+case_piped_install() {
+  # curl ... | FRAME_CORD_TOKEN=... bash: no file on disk, so the script fetches its own copy
+  publish 1.0.0
+  cp "$INSTALL" "$MOCK/install.sh"
+  ( cd "$HOME" && FRAME_CORD_TOKEN="$TOKEN" bash <"$INSTALL" >"$OUT" 2>&1 ); RC=$?
+  expect "piped install exits 0" eq "$RC" 0
+  expect "current is 1.0.0" eq "$(cur)" 1.0.0
+  expect "script copy fetched from the repo" cmp -s "$BASE/install.sh" "$INSTALL"
+  expect "script copy is executable" test -x "$BASE/install.sh"
+  expect "fetched as raw with auth" has "$MOCK/requests.log" "/contents/tools/install.sh | application/vnd.github.raw | auth"
+  expect "no 'updates are off' note" not_has "$OUT" "automatic updates are off"
+  publish 1.1.0
+  "$LAUNCHER" >/dev/null 2>&1
+  settle
+  expect "launcher update works after piped install" eq "$(cur)" 1.1.0
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
-  remove_keeps_vesktop_config launcher_kill_scope
+  remove_keeps_vesktop_config launcher_kill_scope piped_install
 )
 
 FAILED=0 RAN=0

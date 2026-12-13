@@ -204,6 +204,19 @@ gh_get() {
   return $rc
 }
 
+# Download tools/install.sh from the repo into SELF_COPY (used when piped into bash).
+fetch_self() {
+  local tmp
+  tmp="$(mktemp)" || return 1
+  if gh_get "$API/repos/$REPO/contents/tools/install.sh" "$tmp" "application/vnd.github.raw" 30 \
+    && head -n 1 "$tmp" | grep -q '^#!' && bash -n "$tmp"; then
+    mv -f "$tmp" "$SELF_COPY" && chmod 755 "$SELF_COPY"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
 # Fill LATEST_TAG, LATEST_TARBALL_URL, LATEST_SHA_URL for the newest app-v release.
 find_latest() {
   local dir="$1" max="$2" rel
@@ -433,7 +446,9 @@ do_from() {
   rm -f "$SKIP_FILE"
 }
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() {
+  if [ -f "$0" ]; then sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; else echo "See the header of tools/install.sh in the repo."; fi
+}
 
 main() {
   local mode=install from="" autostart=1
@@ -488,8 +503,13 @@ main() {
     if [ "$(readlink -f "$0")" != "$SELF_COPY" ]; then
       cp -f "$0" "$SELF_COPY" && chmod +x "$SELF_COPY"
     fi
-  elif [ ! -x "$SELF_COPY" ]; then
-    say "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
+  else
+    # Run from a pipe (curl ... | bash): fetch our own copy from the repo instead
+    if fetch_self; then
+      :
+    elif [ ! -x "$SELF_COPY" ]; then
+      say "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
+    fi
   fi
   write_launcher
   write_entries "$autostart"
