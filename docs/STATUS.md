@@ -34,3 +34,7 @@
 
 ## Known leftovers
 - `get.sh` downloads `main` without a checksum. Phase 1 moves to tagged releases with SHA-256 checks, like Babble.
+
+## 2026-12-13: Frame Cord app 1.7.2-frame.2
+- Automated: upstream lint/format/types; 16 headset-view tests in Chromium with a fake camera; 12 installer tests against a fake GitHub; launch test of the real ARM64 build on an ARM64 runner (starts, own data folder, Vencord loads, up after 30 s). All pass on CI.
+- Not yet tested on the Frame: real SteamVR camera layout (side by side?), game audio via venmic, picker inside VR.

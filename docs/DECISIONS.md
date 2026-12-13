@@ -20,3 +20,9 @@ One line each, with the reason. Every agent reads this before working.
 | 2026-12-13 | Camera via PipeWire (WebRtcPipeWireCamera) instead of raw V4L2 | Raw V4L2 SteamVR camera showed swapped colours |
 
 Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
+
+## 2026-12-13: Build our own app from Vesktop source (patch queue)
+- User asked for our own build instead of wrapping the Vesktop release. Frame Cord = Vesktop at the tag in app/UPSTREAM + app/patches/*.patch, built by app/build.sh and released by CI (app-v<app/VERSION>) only after all tests pass.
+- Patch queue over a full fork: upstream bumps are a one-line pin change and CI shows at once whether our patches still apply.
+- Go Live uses the SteamVR headset camera (whole view, left or right eye) as picker sources inside the app; game audio uses Vesktop's own venmic app-audio picker. The DevTools bridge (tools/golive.py) is kept only as a fallback for plain Vesktop.
+- Own data folder (~/.config/frame-cord) and no Vesktop updater; tools/install.sh's launcher checks our releases on start and keeps the previous version for --rollback.
