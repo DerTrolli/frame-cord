@@ -84,7 +84,7 @@ class H(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         with open(os.path.join(MOCK, "requests.log"), "a") as f:
             f.write("%s | %s | %s\n" % (self.path, accept, "auth" if auth else "noauth"))
-        if auth != "Bearer " + TOKEN:
+        if auth != "Bearer " + TOKEN and not (read("public") == "1" and not auth):
             return self.send(404, b'{"message":"Not Found"}')   # what GitHub says for private repos
         port = self.server.server_address[1]
         path = self.path
@@ -529,12 +529,27 @@ case_piped_install() {
   expect "launcher update works after piped install" eq "$(cur)" 1.1.0
 }
 
+case_public_no_token() {
+  # Once the repo is public: no token at all, plain curl | bash
+  echo 1 >"$MOCK/public"
+  publish 1.0.0
+  cp "$INSTALL" "$MOCK/install.sh"
+  ( cd "$HOME" && env -u FRAME_CORD_TOKEN bash <"$INSTALL" >"$OUT" 2>&1 ); RC=$?
+  rm -f "$MOCK/public"
+  expect "install without token exits 0" eq "$RC" 0
+  expect "current is 1.0.0" eq "$(cur)" 1.0.0
+  expect "no token file" absent "$BASE/token"
+  expect "script copy fetched" cmp -s "$BASE/install.sh" "$INSTALL"
+  expect "requests sent without auth" not_has "$MOCK/requests.log" "| auth"
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
+  public_no_token
 )
 
 FAILED=0 RAN=0
