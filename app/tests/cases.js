@@ -268,3 +268,21 @@ test("installStreamStats: wraps constructor, instanceof works, new pc tracked + 
         } finally { console.log = origLog; clearInterval(t); track.stop(); a.close(); b.close(); }
     } finally { window.RTCPeerConnection = Orig; window.setInterval = origSI; console.log = origLog; }
 });
+
+test("Go Live options: only 480/720 and 30/60, default 480p 30", () => {
+    eq([...src.FRAME_RESOLUTIONS], ["480", "720"], "resolutions");
+    eq([...src.FRAME_FPS], ["30", "60"], "fps");
+    eq({ ...src.DEFAULT_QUALITY }, { resolution: "480", frameRate: "30" }, "default");
+});
+
+test("clampQuality maps every old or Discord option onto the Frame's options", () => {
+    const c = (r, f) => src.clampQuality(r, f);
+    eq(c(480, 30), { resolution: 480, frameRate: 30 }, "480p30");
+    eq(c(720, 60), { resolution: 720, frameRate: 60 }, "720p60");
+    eq(c(1080, 60), { resolution: 720, frameRate: 60 }, "1080 -> 720");
+    eq(c(2160, 30), { resolution: 720, frameRate: 30 }, "4K -> 720");
+    eq(c(0, 30), { resolution: 720, frameRate: 30 }, "source -> 720");
+    eq(c(360, 15), { resolution: 480, frameRate: 30 }, "15 fps -> 30");
+    eq(c(720, 5), { resolution: 720, frameRate: 30 }, "5 fps -> 30");
+    eq(c(NaN, NaN), { resolution: 720, frameRate: 30 }, "garbage -> safe values");
+});

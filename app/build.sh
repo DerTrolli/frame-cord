@@ -71,7 +71,13 @@ pnpm electron-builder --linux tar.gz --arm64 --publish never
 
 if [ -n "${FC_SMOKE:-}" ]; then
     echo "==> Launch test of the built app"
-    "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
+    # Run it without and with lean mode to see what lean mode saves
+    FRAME_CORD_LEAN=0 FC_MEM_OUT="$src/mem-full" "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
+    FC_MEM_OUT="$src/mem-lean" FC_MEM_BUDGET_MB="${FC_MEM_BUDGET_MB:-1200}" \
+        "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
+    read -r full_mb full_n <"$src/mem-full"
+    read -r lean_mb lean_n <"$src/mem-lean"
+    echo "==> Memory at the Discord login screen: $full_mb MB / $full_n processes without lean mode, $lean_mb MB / $lean_n processes with it"
 fi
 
 version=$(node -p 'require("./package.json").version')

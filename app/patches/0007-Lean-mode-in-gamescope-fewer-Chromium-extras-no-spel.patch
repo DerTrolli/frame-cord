@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:46:14 +0000
+Subject: [PATCH 7/7] Lean mode in gamescope: fewer Chromium extras, no spell
+ check
+
+---
+ src/main/frame.ts      | 18 ++++++++++++++++++
+ src/main/main.ts       |  8 +++++++-
+ src/main/mainWindow.ts |  4 +++-
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 9e922c7..05f4090 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -13,6 +13,24 @@ import { handle } from "./utils/ipcWrappers";
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURRENT_DESKTOP === "gamescope";
+ 
++/**
++ * Lean mode trims Chromium extras the Frame doesn't need, to save RAM and CPU next to a VR
++ * game. On by default in gamescope; FRAME_CORD_LEAN=0 turns it off, =1 forces it on.
++ */
++export const LEAN = process.env.FRAME_CORD_LEAN ? process.env.FRAME_CORD_LEAN !== "0" : IS_GAMESCOPE;
++
++export const LEAN_DISABLED_FEATURES = [
++    // keeps an idle renderer process around for faster navigation (~40-80 MB)
++    "SpareRendererForSitePerProcess",
++    // casting, translation and hint downloads: unused in a Discord client
++    "MediaRouter",
++    "DialMediaRouteProvider",
++    "OptimizationHints",
++    "Translate",
++    // keeps whole previous pages in memory for back/forward
++    "BackForwardCache"
++];
++
+ // Frame Cord is updated by its own launcher, not by Vesktop's updater, which would
+ // compare against Vesktop releases and offer installers that don't fit the Frame.
+ export function registerUpdaterStub() {
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 72fe530..31e045e 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -16,7 +16,7 @@ import { parseShortcutCommand } from "shared/utils/keybind";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { registerUpdaterStub } from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, registerUpdaterStub } from "./frame";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, mainWin, openDeepLink } from "./mainWindow";
+@@ -77,6 +77,12 @@ function init() {
+     disabledFeatures.add("HardwareMediaKeyHandling");
+     disabledFeatures.add("MediaSessionService");
+ 
++    // Frame Cord: fewer background extras next to a VR game
++    if (LEAN) {
++        LEAN_DISABLED_FEATURES.forEach(f => disabledFeatures.add(f));
++        console.log("Frame Cord lean mode on");
++    }
++
+     if (isLinux) {
+         // This is needed to fix washed out colours - https://github.com/electron/electron/issues/49566
+         // Supposed to be fixed already according to comments there, but it's just not lol, I can repro on Electron 43.0.0
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 6c14952..2f63852 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -29,6 +29,7 @@ import { createAboutWindow } from "./about";
+ import { CommandLine } from "./cli";
+ import { BrowserUserAgent, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH } from "./constants";
+ import { AppEvents } from "./events";
++import { LEAN } from "./frame";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { darwinURL } from "./main";
+ import { Settings, State, VencordSettings } from "./settings";
+@@ -371,7 +372,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+             contextIsolation: true,
+             devTools: true,
+             preload: join(__dirname, "preload.js"),
+-            spellcheck: true,
++            // Frame Cord: no spell check dictionaries in lean mode (VR keyboard use)
++            spellcheck: !LEAN,
+             // disable renderer backgrounding to prevent the app from unloading when in the background
+             backgroundThrottling: false
+         },

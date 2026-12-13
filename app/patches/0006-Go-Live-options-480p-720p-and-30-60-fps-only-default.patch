@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:45:38 +0000
+Subject: [PATCH 6/7] Go Live options: 480p/720p and 30/60 fps only, default
+ 480p 30 fps
+
+---
+ src/renderer/components/ScreenSharePicker.tsx | 23 ++++++++++++-------
+ src/renderer/frame/sources.ts                 | 15 ++++++++++++
+ src/renderer/patches/screenShareFixes.ts      |  8 +++++--
+ 3 files changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index 1dd753f..f0710cc 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -30,15 +30,16 @@ import {
+ } from "@vencord/types/webpack/common";
+ import { Node } from "@vencord/venmic";
+ import type { Dispatch, SetStateAction } from "react";
+-import { isHeadsetSource } from "renderer/frame/sources";
++import { clampQuality, DEFAULT_QUALITY, FRAME_FPS, FRAME_RESOLUTIONS, isHeadsetSource } from "renderer/frame/sources";
+ import { State, useSettings, useVesktopState } from "renderer/settings";
+ import { isLinux, isWindows } from "renderer/utils";
+ 
+ import { SimpleErrorBoundary } from "./SimpleErrorBoundary";
+ 
+-const StreamResolutions = ["480", "720", "1080", "1440", "2160", "0"] as const;
+-const StreamResolutionLabels = ["480", "720", "1080", "1440", "2160", "Source"];
+-const StreamFps = ["15", "30", "60"] as const;
++// Frame Cord: only what the Steam Frame can stream without the game lagging
++const StreamResolutions = FRAME_RESOLUTIONS;
++const StreamResolutionLabels = ["480", "720"];
++const StreamFps = FRAME_FPS;
+ 
+ const cl = classNameFactory("vcd-screen-picker-");
+ 
+@@ -694,10 +695,16 @@ function ModalComponent({
+         audio: true,
+         includeSources: "None"
+     });
+-    useVesktopState().screenshareQuality ??= {
+-        resolution: "720",
+-        frameRate: "30"
+-    };
++    const vesktopState = useVesktopState();
++    vesktopState.screenshareQuality ??= { ...DEFAULT_QUALITY };
++    {
++        // settings saved by older versions may hold options we no longer offer
++        const { resolution, frameRate } = vesktopState.screenshareQuality;
++        const q = clampQuality(Number(resolution), Number(frameRate));
++        if (String(q.resolution) !== resolution || String(q.frameRate) !== frameRate) {
++            vesktopState.screenshareQuality = { resolution: String(q.resolution), frameRate: String(q.frameRate) };
++        }
++    }
+ 
+     function handleGoLive() {
+         currentSettings = settings;
+diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
+index ec98e15..722c7dd 100644
+--- a/src/renderer/frame/sources.ts
++++ b/src/renderer/frame/sources.ts
+@@ -8,3 +8,18 @@
+ export const HEADSET_SOURCE_PREFIX = "framecord:";
+ 
+ export const isHeadsetSource = (id: string | undefined) => !!id?.startsWith(HEADSET_SOURCE_PREFIX);
++
++/**
++ * Go Live options offered on the Frame. Higher sizes make games lag and 15 fps is
++ * unwatchable, so only these are offered and anything else is clamped to them.
++ */
++export const FRAME_RESOLUTIONS = ["480", "720"] as const;
++export const FRAME_FPS = ["30", "60"] as const;
++export const DEFAULT_QUALITY = { resolution: "480", frameRate: "30" } as const;
++
++/** Clamp any resolution (height, 0 = source) and frame rate to the Frame's options. */
++export function clampQuality(resolution: number, frameRate: number) {
++    const res = !resolution || resolution > 600 ? 720 : 480;
++    const fps = frameRate > 45 ? 60 : 30;
++    return { resolution: res, frameRate: fps };
++}
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index 8f5169b..490afe4 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -8,6 +8,7 @@ import { Logger } from "@vencord/types/utils";
+ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
++import { clampQuality, DEFAULT_QUALITY } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+@@ -20,8 +21,9 @@ const PRESET_CUSTOM = 3;
+ 
+ // resolution 0 means source resolution
+ function getStreamQuality() {
+-    const { resolution = "720", frameRate = "30" } = State.store.screenshareQuality ?? {};
+-    return { resolution: Number(resolution), frameRate: Number(frameRate) };
++    const { resolution = DEFAULT_QUALITY.resolution, frameRate = DEFAULT_QUALITY.frameRate } =
++        State.store.screenshareQuality ?? {};
++    return clampQuality(Number(resolution), Number(frameRate));
+ }
+ 
+ function getTrackConstraints(resolution: number, frameRate: number): MediaTrackConstraints {
+@@ -148,6 +150,8 @@ addPatch({
+         try {
+             if (!quality) return;
+ 
++            // Discord's own stream menu offers more; keep to the Frame's options
++            quality = clampQuality(quality.resolution, quality.frameRate);
+             State.store.screenshareQuality = {
+                 resolution: String(quality.resolution),
+                 frameRate: String(quality.frameRate)

@@ -110,6 +110,21 @@ sleep_left=$((30 - SECONDS))
 [ "$sleep_left" -gt 0 ] && sleep "$sleep_left"
 check "still running after 30 s" 'kill -0 "$pid" 2>/dev/null'
 
+# Memory of the whole app (Electron + helpers), as PSS so shared pages are counted once
+mem_kb=0 nproc=0
+for p in $(pgrep -g "$pid" 2>/dev/null); do
+    case "$(cat "/proc/$p/comm" 2>/dev/null)" in Xvfb|xvfb-run|sh|bash) continue ;; esac
+    kb=$(awk '/^Pss:/ {print $2}' "/proc/$p/smaps_rollup" 2>/dev/null || true)
+    [ -n "$kb" ] || continue
+    mem_kb=$((mem_kb + kb)); nproc=$((nproc + 1))
+done
+mem_mb=$((mem_kb / 1024))
+echo "      memory: $mem_mb MB in $nproc processes (lean mode: ${FRAME_CORD_LEAN:-default})"
+[ -n "${FC_MEM_OUT:-}" ] && echo "$mem_mb $nproc" >"$FC_MEM_OUT"
+if [ -n "${FC_MEM_BUDGET_MB:-}" ]; then
+    check "memory under ${FC_MEM_BUDGET_MB} MB" '[ "$mem_mb" -le "$FC_MEM_BUDGET_MB" ]'
+fi
+
 if [ "$fail" != 0 ]; then
     echo "---- app log (last 80 lines) ----"
     tail -80 "$log"
