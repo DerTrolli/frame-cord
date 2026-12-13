@@ -543,9 +543,11 @@ case_piped_install() {
   expect "fetched as raw with auth" has "$MOCK/requests.log" "/contents/tools/install.sh | application/vnd.github.raw | auth"
   expect "no 'updates are off' note" not_has "$OUT" "automatic updates are off"
   publish 1.1.0
+  { cat "$INSTALL"; echo "# newer installer"; } >"$MOCK/install.sh"
   "$LAUNCHER" >/dev/null 2>&1
   settle
   expect "launcher update works after piped install" eq "$(cur)" 1.1.0
+  expect "background update refreshed the installer copy" cmp -s "$BASE/install.sh" "$MOCK/install.sh"
 }
 
 case_public_no_token() {

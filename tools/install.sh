@@ -206,9 +206,9 @@ gh_get() {
 
 # Download tools/install.sh from the repo into SELF_COPY (used when piped into bash).
 fetch_self() {
-  local tmp
+  local max="${1:-30}" tmp
   tmp="$(mktemp)" || return 1
-  if gh_get "$API/repos/$REPO/contents/tools/install.sh" "$tmp" "application/vnd.github.raw" 30 \
+  if gh_get "$API/repos/$REPO/contents/tools/install.sh" "$tmp" "application/vnd.github.raw" "$max" \
     && head -n 1 "$tmp" | grep -q '^#!' && bash -n "$tmp"; then
     mv -f "$tmp" "$SELF_COPY" && chmod 755 "$SELF_COPY"
     return 0
@@ -509,7 +509,7 @@ main() {
       log "update check started"
       install_latest 5 background
       # Keep the installer itself current too (fixes reach existing installs)
-      fetch_self && log "installer copy refreshed" || log "installer copy not refreshed"
+      fetch_self 5 && log "installer copy refreshed" || log "installer copy not refreshed"
       exit 0
       ;;
     rollback) do_rollback; exit 0 ;;
