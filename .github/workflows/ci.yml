@@ -8,12 +8,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Syntax check
-        run: for f in tools/*.sh; do bash -n "$f"; done
+        run: for f in tools/*.sh tests/*.sh app/*.sh app/tests/*.sh; do bash -n "$f"; done
       - name: ShellCheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck -S warning tools/*.sh
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh
       - name: Shared helpers in sync
         run: bash tools/check-sync.sh
       - name: Probe smoke test
         run: |
           FRAME_CORD_REPORT_DIR="$RUNNER_TEMP" bash tools/probe.sh
           grep -q "end of single probe" "$RUNNER_TEMP/frame-cord-report.txt"
+      - name: Installer tests (fake GitHub, temp HOME)
+        run: tests/install.test.sh

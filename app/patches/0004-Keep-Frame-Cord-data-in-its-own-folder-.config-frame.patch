@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 20:58:23 +0000
+Subject: [PATCH 4/4] Keep Frame Cord data in its own folder
+ (~/.config/frame-cord)
+
+---
+ package.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/package.json b/package.json
+index d21d732..a8e8d07 100644
+--- a/package.json
++++ b/package.json
+@@ -1,5 +1,5 @@
+ {
+-    "name": "vesktop",
++    "name": "frame-cord",
+     "version": "1.7.2-frame.1",
+     "private": true,
+     "description": "Frame Cord: Discord for the Steam Frame, based on Vesktop",

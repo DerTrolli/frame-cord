@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# End-to-end tests for tools/install.sh against a mocked GitHub API.
+#
+# Needs only bash, python3, curl, tar, sha256sum (plus coreutils/procps).
+# Everything happens in a temp directory with a temp HOME; the real $HOME is
+# never touched. install.sh refuses to run as root, so when started as root
+# this script re-runs itself as user "nobody" (via setpriv or runuser).
+#
+# Usage: tests/install.test.sh [case-name-substring ...]
+
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL="$HERE/../tools/install.sh"
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "running as root: re-running as user nobody (install.sh refuses root)"
+  if command -v setpriv >/dev/null 2>&1; then
+    exec setpriv --reuid=65534 --regid=65534 --clear-groups env -u HOME bash "$SELF" "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    exec runuser -u nobody -- bash "$SELF" "$@"
+  fi
+  echo "FAIL: running as root and neither setpriv nor runuser is available" >&2
+  exit 1
+fi
+
+for t in python3 curl tar sha256sum pgrep pkill setsid; do
+  command -v "$t" >/dev/null 2>&1 || { echo "FAIL: missing tool: $t" >&2; exit 1; }
+done
+
+ROOT="$(mktemp -d "${TMPDIR:-/tmp}/frame-cord-test.XXXXXX")" || exit 1
+MOCK="$ROOT/mock"
+REAL_PATH="$PATH"
+SERVER_PID=""
+TOKEN="test-token-123"
+REPO="test/repo"
+mkdir -p "$MOCK/files" "$ROOT/shims"
+
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
+  # Fake processes started by the tests all live under $ROOT.
+  pkill -KILL -f "$ROOT/" 2>/dev/null
+  rm -rf "$ROOT"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
+# ---- mock GitHub API ---------------------------------------------------------
+
+cat >"$ROOT/server.py" <<'PY'
+import json, os, sys, time, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MOCK, TOKEN, REPO = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def read(name, default=""):
+    try:
+        return open(os.path.join(MOCK, name)).read().strip()
+    except OSError:
+        return default
+
+def release(ver, port):
+    base = "http://127.0.0.1:%d/assets/" % port
+    names = ["frame-cord-%s-arm64.tar.gz" % ver, "frame-cord-%s-arm64.tar.gz.sha256" % ver]
+    return {"tag_name": "app-v" + ver, "draft": False, "prerelease": False,
+            "assets": [{"name": n, "url": base + n} for n in names
+                       if os.path.exists(os.path.join(MOCK, "files", n))]}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def send(self, code, body=b"", ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        delay = float(read("delay", "0") or 0)
+        if delay:
+            time.sleep(delay)
+        accept = self.headers.get("Accept", "")
+        auth = self.headers.get("Authorization", "")
+        with open(os.path.join(MOCK, "requests.log"), "a") as f:
+            f.write("%s | %s | %s\n" % (self.path, accept, "auth" if auth else "noauth"))
+        if auth != "Bearer " + TOKEN:
+            return self.send(404, b'{"message":"Not Found"}')   # what GitHub says for private repos
+        port = self.server.server_address[1]
+        path = self.path
+        if path.startswith("/assets/"):
+            if accept != "application/octet-stream":
+                return self.send(415, b'{"message":"wrong Accept"}')
+            p = os.path.join(MOCK, "files", os.path.basename(path))
+            if not os.path.exists(p):
+                return self.send(404)
+            return self.send(200, open(p, "rb").read(), "application/octet-stream")
+        if "application/vnd.github+json" not in accept:
+            return self.send(415, b'{"message":"wrong Accept"}')
+        if path == "/repos/%s/releases/latest" % REPO:
+            ver = read("latest")
+            if not ver:
+                return self.send(404, b'{"message":"Not Found"}')
+            return self.send(200, json.dumps(release(ver, port)).encode())
+        if path.startswith("/repos/%s/releases" % REPO):
+            vers = [v for v in read("list").split() if v]
+            return self.send(200, json.dumps([release(v, port) for v in vers]).encode())
+        self.send(404)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+srv.daemon_threads = True
+open(os.path.join(MOCK, "port"), "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+
+python3 -I "$ROOT/server.py" "$MOCK" "$TOKEN" "$REPO" >"$ROOT/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do [ -s "$MOCK/port" ] && break; sleep 0.1; done
+[ -s "$MOCK/port" ] || { echo "FAIL: mock server did not start"; cat "$ROOT/server.log"; exit 1; }
+PORT="$(cat "$MOCK/port")"
+
+# pgrep/pkill shims: the launcher also stops any process named "vesktop" of the
+# current user. Never let a test kill the developer's real Vesktop.
+for t in pgrep pkill; do
+  real="$(command -v "$t")"
+  cat >"$ROOT/shims/$t" <<SHIM
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do [ "\$a" = vesktop ] && a=vesktop-not-under-test; args+=("\$a"); done
+exec "$real" "\${args[@]}"
+SHIM
+  chmod +x "$ROOT/shims/$t"
+done
+
+# ---- fixtures ----------------------------------------------------------------
+
+# mktar VERSION OUTDIR [MARKER] : OUTDIR/frame-cord-VERSION-arm64.tar.gz whose
+# top directory is vesktop-VERSION-arm64/ with an executable frame-cord that
+# records its name, args and FC_TEST_VAR to $HOME/record/.
+mktar() {
+  local ver="$1" out="$2" marker="${3:-}" st
+  st="$(mktemp -d "$ROOT/stage.XXXXXX")"
+  mkdir -p "$st/vesktop-$ver-arm64" "$out"
+  cat >"$st/vesktop-$ver-arm64/frame-cord" <<APP
+#!/usr/bin/env bash
+mkdir -p "\$HOME/record"
+{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; } >"\$HOME/record/last"
+echo x >>"\$HOME/record/count"
+APP
+  chmod +x "$st/vesktop-$ver-arm64/frame-cord"
+  [ -z "$marker" ] || echo "$marker" >"$st/vesktop-$ver-arm64/marker"
+  tar -czf "$out/frame-cord-$ver-arm64.tar.gz" -C "$st" "vesktop-$ver-arm64"
+  rm -rf "$st"
+}
+
+# publish VERSION [bad]: add a release to the mock (bad = wrong checksum).
+publish() {
+  local ver="$1" f="$MOCK/files"
+  mktar "$ver" "$f"
+  if [ "${2:-}" = bad ]; then
+    printf '%064d  frame-cord-%s-arm64.tar.gz\n' 0 "$ver" >"$f/frame-cord-$ver-arm64.tar.gz.sha256"
+  else
+    (cd "$f" && sha256sum "frame-cord-$ver-arm64.tar.gz" >"frame-cord-$ver-arm64.tar.gz.sha256")
+  fi
+  echo "$ver" >>"$MOCK/list"
+  echo "$ver" >"$MOCK/latest"
+}
+
+set_latest() { echo "$1" >"$MOCK/latest"; }
+
+# ---- per-case environment ------------------------------------------------------
+
+newenv() {
+  T="$(mktemp -d "$ROOT/case.XXXXXX")"
+  export HOME="$T/home" TMPDIR="$T/tmp"
+  mkdir -p "$HOME" "$TMPDIR"
+  rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
+  mkdir -p "$MOCK/files"
+  unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR
+  export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
+  export PATH="$ROOT/shims:$REAL_PATH"
+  BASE="$HOME/.local/share/frame-cord"
+  APPS="$BASE/app"
+  LAUNCHER="$HOME/.local/bin/frame-cord"
+  OUT="$T/out"
+}
+
+run_install() { bash "$INSTALL" "$@" >"$OUT" 2>&1; RC=$?; }
+installed() { FRAME_CORD_TOKEN="$TOKEN" run_install "$@"; }
+cur() { basename "$(readlink "$APPS/current" 2>/dev/null)"; }
+cur_is() { [ "$(cur)" = "$1" ]; }
+prev() { basename "$(readlink "$APPS/previous" 2>/dev/null)"; }
+recorded() { sed -n "s/^$1=//p" "$HOME/record/last" 2>/dev/null; }
+runs() { wc -l <"$HOME/record/count" 2>/dev/null || echo 0; }
+
+# wait_for SECONDS cmd... : poll until cmd succeeds.
+wait_for() {
+  local n=$(( $1 * 10 )); shift
+  while [ "$n" -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done
+  return 1
+}
+bg_running() { pgrep -u "$(id -u)" -f "$BASE/install.sh --background-update" >/dev/null; }
+bg_done() { ! bg_running; }
+# The background updater must be finished before the case's dir can go away.
+settle() { wait_for 20 bg_done; }
+
+F=0
+expect() { # expect DESCRIPTION cmd...
+  local d="$1"; shift
+  "$@" || { echo "    expected: $d"; F=1; }
+}
+eq() { [ "$1" = "$2" ] || { echo "    expected [$2], got [$1]"; return 1; }; }
+has() { grep -qF -- "$2" "$1"; }
+not_has() { ! grep -qF -- "$2" "$1"; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+absent() { ! exists "$1"; }
+empty_dir() { [ -z "$(ls -A "$1")" ]; }
+no_unpack() { local d; for d in "$APPS"/.unpack.*; do [ -e "$d" ] && return 1; done; return 0; }
+
+# ---- cases -----------------------------------------------------------------------
+
+case_fresh_install() {
+  publish 1.0.0-frame.1
+  installed
+  expect "install exits 0" eq "$RC" 0
+  expect "current is 1.0.0-frame.1" eq "$(cur)" 1.0.0-frame.1
+  expect "app is executable" test -x "$APPS/current/frame-cord"
+  expect "launcher installed" test -x "$LAUNCHER"
+  expect "menu entry" exists "$HOME/.local/share/applications/frame-cord.desktop"
+  expect "autostart entry" exists "$HOME/.config/autostart/frame-cord.desktop"
+  expect "script copy for updates" test -x "$BASE/install.sh"
+  expect "token saved mode 600" eq "$(stat -c %a "$BASE/token" 2>/dev/null)" 600
+  expect "token content" eq "$(cat "$BASE/token" 2>/dev/null)" "$TOKEN"
+  expect "no unpack leftovers" no_unpack
+  expect "no temp leftovers" empty_dir "$TMPDIR"
+  expect "token not printed" not_has "$OUT" "$TOKEN"
+  expect "API requests carried Bearer auth" not_has "$MOCK/requests.log" "noauth"
+  expect "asset requested as octet-stream" has "$MOCK/requests.log" "/assets/frame-cord-1.0.0-frame.1-arm64.tar.gz | application/octet-stream"
+}
+
+case_launcher_args() {
+  publish 1.0.0
+  installed
+  FRAME_CORD_UPDATE=0 FC_TEST_VAR=hello "$LAUNCHER" --foo "two words" -- bar
+  expect "launcher exits 0" eq "$?" 0
+  expect "app ran from current" eq "$(recorded version)" 1.0.0
+  expect "first arg is ozone x11" eq "$(sed -n 2p "$HOME/record/last")" "arg=--ozone-platform=x11"
+  expect "user args follow, intact" eq "$(sed -n '3,6p' "$HOME/record/last" | tr '\n' '|')" "arg=--foo|arg=two words|arg=--|arg=bar|"
+  expect "env passed through" eq "$(recorded env)" hello
+}
+
+case_no_token() {
+  publish 1.0.0
+  run_install
+  expect "exits non-zero" test "$RC" -ne 0
+  expect "message names FRAME_CORD_TOKEN" has "$OUT" FRAME_CORD_TOKEN
+  expect "nothing installed" absent "$APPS/current"
+  expect "no launcher" absent "$LAUNCHER"
+  expect "no unpack leftovers" no_unpack
+  expect "no temp leftovers" empty_dir "$TMPDIR"
+  FRAME_CORD_TOKEN=wrong run_install
+  expect "wrong token also fails" test "$RC" -ne 0
+}
+
+case_bad_checksum() {
+  publish 1.0.0
+  installed
+  publish 1.1.0 bad
+  before="$(ls -A "$APPS" | tr '\n' ' ')"
+  installed
+  expect "exits non-zero" test "$RC" -ne 0
+  expect "reports checksum mismatch" has "$OUT" "Checksum mismatch"
+  expect "current unchanged" eq "$(cur)" 1.0.0
+  expect "previous unchanged (none)" absent "$APPS/previous"
+  expect "app dir listing unchanged" eq "$(ls -A "$APPS" | tr '\n' ' ')" "$before"
+  expect "bad version not unpacked" absent "$APPS/1.1.0"
+  expect "no unpack leftovers" no_unpack
+  expect "no temp leftovers" empty_dir "$TMPDIR"
+  # Fresh machine + bad checksum: still nothing left behind.
+  rm -rf "$HOME/.local" "$HOME/.config"
+  installed
+  expect "fresh: exits non-zero" test "$RC" -ne 0
+  expect "fresh: no current" absent "$APPS/current"
+  expect "fresh: no launcher" absent "$LAUNCHER"
+  expect "fresh: no unpack leftovers" no_unpack
+  expect "fresh: no temp leftovers" empty_dir "$TMPDIR"
+  # Tarball given with --from and a wrong sidecar checksum.
+  mktar 2.0.0 "$T/dl"
+  printf '%064d\n' 0 >"$T/dl/frame-cord-2.0.0-arm64.tar.gz.sha256"
+  run_install --from "$T/dl/frame-cord-2.0.0-arm64.tar.gz"
+  expect "--from bad sum fails" test "$RC" -ne 0
+  expect "--from bad sum installs nothing" absent "$APPS/2.0.0"
+  expect "--from: no unpack leftovers" no_unpack
+}
+
+case_background_update_ordering() {
+  publish 1.7.2-frame.1
+  installed
+  publish 1.7.2-frame.10
+  publish 1.7.2-frame.2
+  set_latest 1.7.2-frame.10
+  "$LAUNCHER"
+  expect "launcher started the old version immediately" eq "$(recorded version)" 1.7.2-frame.1
+  expect "background update reaches frame.10" wait_for 15 cur_is 1.7.2-frame.10
+  settle
+  expect "previous is frame.1" eq "$(prev)" 1.7.2-frame.1
+  expect "no unpack leftovers" no_unpack
+  "$LAUNCHER"
+  expect "next start runs frame.10" eq "$(recorded version)" 1.7.2-frame.10
+  settle
+  # Latest release now older than what we run: never downgrade.
+  set_latest 1.7.2-frame.2
+  "$LAUNCHER"
+  settle
+  expect "no downgrade" eq "$(cur)" 1.7.2-frame.10
+  run_install
+  expect "manual install says up to date" has "$OUT" "Already up to date"
+  expect "manual install did not downgrade" eq "$(cur)" 1.7.2-frame.10
+  expect "launcher log written" has "$BASE/launcher.log" "now on version 1.7.2-frame.10"
+}
+
+case_offline_fast() {
+  publish 1.0.0
+  installed
+  # (a) connection refused
+  FRAME_CORD_API="http://127.0.0.1:1" bash -c '
+    s=$(date +%s%N); "$0"; e=$(date +%s%N); echo $(( (e - s) / 1000000 )) >"$1"' "$LAUNCHER" "$T/ms1"
+  expect "refused: app started" eq "$(recorded version)" 1.0.0
+  expect "refused: launcher took < 2s" test "$(cat "$T/ms1")" -lt 2000
+  settle
+  expect "refused: still on 1.0.0" eq "$(cur)" 1.0.0
+  expect "refused: logged, no crash" has "$BASE/launcher.log" "no release information"
+  # (b) server accepts but never answers in time
+  echo 30 >"$MOCK/delay"
+  bash -c 's=$(date +%s%N); "$0"; e=$(date +%s%N); echo $(( (e - s) / 1000000 )) >"$1"' "$LAUNCHER" "$T/ms2"
+  expect "hung: launcher took < 2s" test "$(cat "$T/ms2")" -lt 2000
+  expect "hung: app started again" eq "$(runs)" 2
+  expect "hung: background check gives up (~5s)" wait_for 15 bg_done
+  expect "hung: still on 1.0.0" eq "$(cur)" 1.0.0
+  expect "no unpack leftovers" no_unpack
+  echo 0 >"$MOCK/delay"
+}
+
+case_rollback() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed
+  expect "on 1.1.0" eq "$(cur)" 1.1.0
+  expect "previous 1.0.0" eq "$(prev)" 1.0.0
+  run_install --rollback
+  expect "rollback exits 0" eq "$RC" 0
+  expect "current 1.0.0" eq "$(cur)" 1.0.0
+  expect "previous 1.1.0" eq "$(prev)" 1.1.0
+  # The next start must not immediately update back to the version just left.
+  "$LAUNCHER"
+  settle
+  expect "launcher ran 1.0.0" eq "$(recorded version)" 1.0.0
+  expect "no reinstall after rollback" eq "$(cur)" 1.0.0
+  expect "skip is logged" has "$BASE/launcher.log" "rolled back from"
+  "$LAUNCHER"; settle
+  expect "still 1.0.0 on a second start" eq "$(cur)" 1.0.0
+  # An explicit install.sh still updates (and clears the skip marker).
+  installed
+  expect "explicit install goes to 1.1.0" eq "$(cur)" 1.1.0
+  expect "skip marker cleared" absent "$BASE/skip-version"
+  expect "previous is 1.0.0" eq "$(prev)" 1.0.0
+  # A newer release than the one we left is picked up again.
+  publish 1.2.0
+  "$LAUNCHER"
+  expect "newer release installs" wait_for 15 cur_is 1.2.0
+  settle
+  # Rollback without a previous version.
+  newenv
+  publish 1.0.0
+  installed
+  run_install --rollback
+  expect "rollback without previous fails" test "$RC" -ne 0
+  expect "says why" has "$OUT" "no previous version"
+  expect "still on 1.0.0" eq "$(cur)" 1.0.0
+}
+
+case_reinstall_from() {
+  mktar 3.0.0 "$T/dl" first
+  (cd "$T/dl" && sha256sum frame-cord-3.0.0-arm64.tar.gz >frame-cord-3.0.0-arm64.tar.gz.sha256)
+  run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
+  expect "first --from exits 0" eq "$RC" 0
+  expect "current 3.0.0" eq "$(cur)" 3.0.0
+  expect "marker first" eq "$(cat "$APPS/3.0.0/marker")" first
+  expect "launcher written without a token" test -x "$LAUNCHER"
+  mktar 3.0.0 "$T/dl" second
+  (cd "$T/dl" && sha256sum frame-cord-3.0.0-arm64.tar.gz >frame-cord-3.0.0-arm64.tar.gz.sha256)
+  run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
+  expect "reinstall exits 0" eq "$RC" 0
+  expect "reinstalled content" eq "$(cat "$APPS/3.0.0/marker")" second
+  expect "current still 3.0.0" eq "$(cur)" 3.0.0
+  expect "previous not pointing at itself" absent "$APPS/previous"
+  expect "no .old leftovers" absent "$APPS/3.0.0.old"
+  expect "no unpack leftovers" no_unpack
+  expect "no temp leftovers" empty_dir "$TMPDIR"
+  expect "dir holds only the version and current" eq "$(ls -A "$APPS" | tr '\n' ' ')" "3.0.0 current "
+  # Reinstall without a sidecar checksum (warns, still works).
+  rm -f "$T/dl/frame-cord-3.0.0-arm64.tar.gz.sha256"
+  run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
+  expect "no sidecar: ok" eq "$RC" 0
+  expect "no sidecar: warns" has "$OUT" "no checksum"
+  # Different version keeps the old one as previous.
+  mktar 3.1.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-3.1.0-arm64.tar.gz"
+  expect "now 3.1.0" eq "$(cur)" 3.1.0
+  expect "previous 3.0.0" eq "$(prev)" 3.0.0
+  # Unsafe version names are refused.
+  cp "$T/dl/frame-cord-3.1.0-arm64.tar.gz" "$T/dl/frame-cord-..-arm64.tar.gz"
+  run_install --from "$T/dl/frame-cord-..-arm64.tar.gz"
+  expect "unsafe version refused" test "$RC" -ne 0
+}
+
+case_no_autostart() {
+  publish 1.0.0
+  installed --no-autostart
+  expect "exits 0" eq "$RC" 0
+  expect "no autostart entry" absent "$HOME/.config/autostart/frame-cord.desktop"
+  expect "menu entry still there" exists "$HOME/.local/share/applications/frame-cord.desktop"
+  expect "launcher still there" test -x "$LAUNCHER"
+  # Turning autostart on, then off again.
+  installed
+  expect "autostart on by default" exists "$HOME/.config/autostart/frame-cord.desktop"
+  installed --no-autostart
+  expect "--no-autostart removes it again" absent "$HOME/.config/autostart/frame-cord.desktop"
+  # --no-autostart must not touch Vesktop's own autostart.
+  mkdir -p "$HOME/.config/autostart"
+  echo "[Desktop Entry]" >"$HOME/.config/autostart/vesktop.desktop"
+  installed --no-autostart
+  expect "vesktop autostart untouched" exists "$HOME/.config/autostart/vesktop.desktop"
+}
+
+case_vesktop_autostart() {
+  publish 1.0.0
+  mkdir -p "$HOME/.config/autostart"
+  printf '[Desktop Entry]\nName=Vesktop\nExec=vesktop\n' >"$HOME/.config/autostart/vesktop.desktop"
+  cp "$HOME/.config/autostart/vesktop.desktop" "$T/vesktop.orig"
+  installed
+  expect "vesktop autostart disabled" absent "$HOME/.config/autostart/vesktop.desktop"
+  expect "backup exists" exists "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  expect "frame-cord autostart present" exists "$HOME/.config/autostart/frame-cord.desktop"
+  installed
+  expect "second install keeps the backup" exists "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  run_install --remove
+  expect "remove exits 0" eq "$RC" 0
+  expect "vesktop autostart restored" exists "$HOME/.config/autostart/vesktop.desktop"
+  expect "restored unchanged" cmp -s "$HOME/.config/autostart/vesktop.desktop" "$T/vesktop.orig"
+  expect "backup gone" absent "$HOME/.config/autostart/vesktop.desktop.frame-cord-disabled"
+  expect "frame-cord autostart gone" absent "$HOME/.config/autostart/frame-cord.desktop"
+}
+
+case_remove_keeps_vesktop_config() {
+  publish 1.0.0
+  mkdir -p "$HOME/.config/vesktop/sessionData"
+  echo secret >"$HOME/.config/vesktop/sessionData/login"
+  echo '{}' >"$HOME/.config/vesktop/settings.json"
+  installed
+  run_install --remove
+  expect "remove exits 0" eq "$RC" 0
+  expect "login data kept" eq "$(cat "$HOME/.config/vesktop/sessionData/login" 2>/dev/null)" secret
+  expect "settings kept" exists "$HOME/.config/vesktop/settings.json"
+  expect "install dir gone" absent "$BASE"
+  expect "launcher gone" absent "$LAUNCHER"
+  expect "menu entry gone" absent "$HOME/.local/share/applications/frame-cord.desktop"
+  expect "autostart gone" absent "$HOME/.config/autostart/frame-cord.desktop"
+  run_install --remove
+  expect "remove is idempotent" eq "$RC" 0
+}
+
+# Spawn a sleeping fake process whose command line contains script path $1.
+spawn_sleeper() {
+  mkdir -p "$(dirname "$1")"
+  # No exec: bash must stay the process so its command line holds the path.
+  printf '#!/usr/bin/env bash\nsleep 300\n' >"$1"
+  chmod +x "$1"
+  setsid bash "$1" </dev/null >/dev/null 2>&1 &
+  SPAWNED=$!
+}
+alive() { kill -0 "$1" 2>/dev/null; }
+dead() { ! alive "$1"; }
+
+case_launcher_kill_scope() {
+  publish 1.0.0
+  installed
+  spawn_sleeper "$APPS/current/sleeper.sh"; running="$SPAWNED"
+  spawn_sleeper "$APPS/.unpack.ABC123/vesktop-9.9.9-arm64/sleeper.sh"; unpacking="$SPAWNED"
+  spawn_sleeper "$T/elsewhere/app/current/sleeper.sh"; other="$SPAWNED"
+  sleep 0.5
+  expect "fixtures running" alive "$running"
+  FRAME_CORD_UPDATE=0 "$LAUNCHER"
+  expect "launcher exits 0" eq "$?" 0
+  expect "running app was stopped" dead "$running"
+  expect "process in .unpack dir untouched" alive "$unpacking"
+  expect "unrelated process untouched" alive "$other"
+  expect "app started afterwards" eq "$(recorded version)" 1.0.0
+  # Previous version's processes are also "the app".
+  publish 1.1.0
+  installed
+  spawn_sleeper "$APPS/1.0.0/sleeper.sh"; old="$SPAWNED"
+  sleep 0.5
+  FRAME_CORD_UPDATE=0 "$LAUNCHER"
+  expect "process of the previous version stopped" dead "$old"
+  expect ".unpack process still untouched" alive "$unpacking"
+  kill "$unpacking" "$other" 2>/dev/null
+}
+
+# ---- runner ------------------------------------------------------------------------
+
+CASES=(
+  fresh_install launcher_args no_token bad_checksum background_update_ordering
+  offline_fast rollback reinstall_from no_autostart vesktop_autostart
+  remove_keeps_vesktop_config launcher_kill_scope
+)
+
+FAILED=0 RAN=0
+for c in "${CASES[@]}"; do
+  if [ $# -gt 0 ]; then
+    m=0; for p in "$@"; do case "$c" in *"$p"*) m=1 ;; esac; done
+    [ "$m" = 1 ] || continue
+  fi
+  RAN=$((RAN + 1))
+  CASE_OUT="$ROOT/case-$c.log"
+  (
+    newenv
+    F=0
+    "case_$c"
+    exit "$F"
+  ) >"$CASE_OUT" 2>&1
+  if [ $? -eq 0 ]; then
+    echo "PASS $c"
+  else
+    echo "FAIL $c"
+    sed 's/^/  /' "$CASE_OUT"
+    FAILED=$((FAILED + 1))
+  fi
+done
+
+echo "----"
+echo "$((RAN - FAILED))/$RAN passed"
+[ "$RAN" -gt 0 ] && [ "$FAILED" -eq 0 ]

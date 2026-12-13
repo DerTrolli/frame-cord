@@ -2,8 +2,11 @@
 # Builds the Frame Cord app: upstream Vesktop at the pinned tag + our patch queue.
 #
 #   app/build.sh                 build the ARM64 tarball into app/out/
-#   app/build.sh --check         apply patches and run upstream's tests only (no package)
+#   app/build.sh --check         apply patches, run upstream checks and our tests (no package)
 #   app/build.sh --keep DIR      leave the patched source tree in DIR (for working on patches)
+#   FC_SMOKE=1 app/build.sh      also launch the built app (needs an ARM64 host and xvfb-run)
+#
+# Tests in app/tests/run.sh need Playwright's Chromium (require('playwright') must resolve).
 #
 # Needs: git, node >= 22, pnpm (corepack enable). Works on x64 and arm64 hosts:
 # electron-builder downloads the ARM64 Electron and Vesktop ships ARM64 prebuilt addons.
@@ -19,7 +22,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) mode=check ;;
         --keep) src="$2"; shift ;;
-        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -57,11 +60,19 @@ pnpm install --frozen-lockfile --reporter=silent
 echo "==> Upstream checks (lint, format, types)"
 pnpm test
 
+echo "==> Frame Cord tests (headset view in Chromium with a fake camera)"
+"$here/tests/run.sh" "$src"
+
 [ "$mode" = check ] && { echo "==> Patches apply and pass checks"; exit 0; }
 
 echo "==> Building"
 pnpm build
 pnpm electron-builder --linux tar.gz --arm64 --publish never
+
+if [ -n "${FC_SMOKE:-}" ]; then
+    echo "==> Launch test of the built app"
+    "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
+fi
 
 version=$(node -p 'require("./package.json").version')
 mkdir -p "$here/out"

@@ -22,6 +22,11 @@ jobs:
         with:
           node-version: 24
       - run: corepack enable
+      - name: Playwright Chromium for our tests
+        run: |
+          npm install -g playwright@1
+          npx playwright install --with-deps chromium
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
       - run: app/build.sh --check
   build:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -34,7 +39,15 @@ jobs:
         with:
           node-version: 24
       - run: corepack enable
-      - run: app/build.sh
+      - name: Playwright Chromium for our tests
+        run: |
+          npm install -g playwright@1
+          npx playwright install --with-deps chromium
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+      - name: Install xvfb for the launch test
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+      - name: Build, test and launch-test the ARM64 app
+        run: FC_SMOKE=1 app/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: frame-cord-app
