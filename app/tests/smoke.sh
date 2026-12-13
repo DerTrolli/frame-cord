@@ -16,9 +16,15 @@ exe="$appdir/frame-cord"
 work=$(mktemp -d)
 pid=""
 cleanup() {
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null && sleep 1 && kill -9 "$pid" 2>/dev/null
-    pkill -f -- "--user-data-dir-smoke=$work" 2>/dev/null || true
-    rm -rf "$work"
+    local rc=$?
+    if [ -n "$pid" ]; then
+        # The app runs in its own process group (setsid), so this ends Xvfb, Electron and its helpers
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        sleep 2
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+    rm -rf "$work" || true
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -34,10 +40,9 @@ sandbox=()
 [ -n "${CI:-}" ] && sandbox=(--no-sandbox)
 
 HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_CURRENT_DESKTOP=gamescope \
-    xvfb-run -a -s "-screen 0 1920x1080x24" \
+    setsid xvfb-run -a -s "-screen 0 1920x1080x24" \
     "$exe" "${sandbox[@]}" --ozone-platform=x11 --disable-gpu \
-    --remote-debugging-port="$port" --remote-debugging-address=127.0.0.1 \
-    "--user-data-dir-smoke=$work" >"$log" 2>&1 &
+    --remote-debugging-port="$port" --remote-debugging-address=127.0.0.1 >"$log" 2>&1 &
 pid=$!
 
 fail=0
