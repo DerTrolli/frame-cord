@@ -22,6 +22,7 @@
 
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
+- 20:19 test: with WAYLAND_DISPLAY=gamescope-0 no crash; Vesktop's PipeWire stream connected to the gamescope node (both running). The picker shows only "Discord": the gamescope node is the flat 2D output, not the VR view. The SteamVR virtual camera (v4l2loopback, steamvr-v4l2cam "headset view overlay") does carry the headset view; next is reading its format to fix colours and using it as the Go Live source.
 - Confirm what the game share and the camera show (flat view, one eye, both eyes) and stream quality.
 - Phase 1: standalone launch without the desktop (non-Steam app entry or SteamVR driver), mic set to echo_cancel_source.
 - Then choose the window route and the game capture route; write the Phase 1 spec.
