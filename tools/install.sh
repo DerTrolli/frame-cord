@@ -209,7 +209,9 @@ gh_get() {
 # Download tools/install.sh from the repo into SELF_COPY (used when piped into bash).
 fetch_self() {
   local max="${1:-30}" tmp
-  tmp="$(mktemp)" || return 1
+  # Same directory as SELF_COPY so the mv is an atomic rename (/tmp is another filesystem
+  # on SteamOS, where mv would rewrite the running script in place).
+  mkdir -p "$BASE" && tmp="$(mktemp "$BASE/.install.sh.XXXXXX")" || return 1
   if gh_get "$API/repos/$REPO/contents/tools/install.sh" "$tmp" "application/vnd.github.raw" "$max" \
     && head -n 1 "$tmp" | grep -q '^#!' && bash -n "$tmp" \
     && bash "$tmp" --help </dev/null >/dev/null 2>&1; then
@@ -341,12 +343,23 @@ note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
 # uses it and leaves this marker. The app starts it again when it quits normally; this is the
 # backstop for crashes and kills. Runs on every way out of the launcher, once the app is gone.
 CAM_MARKER="$BASE/camera-stopped"
+# A main app process (not one of a dying instance's --type= helper processes).
+other_main_running() {
+  local p c
+  for p in $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null); do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    [ -n "$c" ] || continue
+    case "$c" in *--type=*) ;; *) return 0 ;; esac
+  done
+  return 1
+}
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 20"   # never hang holding launch.lock
 restore_camera() {
   [ -e "$CAM_MARKER" ] || return 0
   # a newer instance is running and manages the camera itself
   pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 && return 0
   if command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
+    if $TO systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
       note "camera: started steamvr-v4l2cam again"
     else
       # keep the marker so the next launch (or exit) tries again
@@ -388,7 +401,6 @@ if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x veskt
   if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
     note "old instance ignored TERM, killing it"
     pkill -KILL -u "$(id -u)" -f "$PAT" 2>/dev/null
-    pkill -KILL -u "$(id -u)" -x vesktop 2>/dev/null
     sleep 0.5
   fi
 fi
@@ -449,6 +461,8 @@ while :; do
     129|130|143) note "app was asked to stop (status $rc)"; exit 0 ;;
   esac
   if [ "$rc" -gt 128 ]; then why="signal $((rc - 128))"; else why="exit status $rc"; fi
+  # Killed by a newer launch (it escalates to KILL): that instance owns app.log now.
+  if other_main_running; then note "app ended ($why); another instance took over"; exit 0; fi
   [ -f "$BASE/app.log" ] && cp -f "$BASE/app.log" "$BASE/app.crash.log" 2>/dev/null
   [ $(( $(date +%s) - t0 )) -ge 600 ] && tries=0
   tries=$((tries + 1))

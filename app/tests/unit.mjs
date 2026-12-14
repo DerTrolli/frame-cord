@@ -917,7 +917,9 @@ test("log: launcher's --log-file is used as is and never renamed, with or withou
     const h = logHarness({ gamescope: true });
     h.switches["log-file"] = "/x/app.log"; h.files.add("/x/app.log");
     eq(h.log.setup(), true, "setup"); eq(h.log.file, "/x/app.log", "file");
-    h.log.line("log", "hello"); h.log.start();
+    h.log.line("log", "hello");
+    eq(h.appends.length, 1, "written at once, without waiting for start() (an early crash keeps its lines)");
+    h.log.start();
     eq(h.renames, [], "never renamed (the launcher owns rotation)");
     eq(h.appends.length, 1, "line written");
 });

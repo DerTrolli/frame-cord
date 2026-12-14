@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 01:52:22 +0000
+Subject: [PATCH 17/17] Frame Cord: log lines go straight to the launcher's
+ file; stall fallback after 5 s
+
+Second bug-hunt pass: with the launcher's --log-file nothing is rotated, so
+buffering only lost lines when init never ran. The stall window (3 s) was
+shorter than poll + report interval and could misfire as a viewer leaves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frameLogCore.ts       | 1 +
+ src/renderer/frame/hwStream.ts | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/main/frameLogCore.ts b/src/main/frameLogCore.ts
+index 9629f10..f81d832 100644
+--- a/src/main/frameLogCore.ts
++++ b/src/main/frameLogCore.ts
+@@ -50,6 +50,7 @@ export class FrameLog {
+         try {
+             if (d.hasSwitch("log-file")) {
+                 this.file = d.switchValue("log-file") || null;
++                this.buffer = null; // the launcher's file: nothing to rotate, write right away
+             } else if (d.gamescope || d.env.FRAME_CORD_LOG === "1") {
+                 const file = defaultLogFile(d.env, d.home);
+                 d.mkdirp(join(file, ".."));
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 6028d00..9dde4cd 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -136,7 +136,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     const id = `hw${Date.now().toString(36)}-${++streamCounter}`;
+     const find = o.find ?? findOutbound;
+     const pollMs = o.pollMs ?? 2000;
+-    const stallMs = o.stallMs ?? 3000;
++    const stallMs = o.stallMs ?? 5000; // > poll (2 s) + worker report interval (1 s) + margin
+     const generator = new MediaStreamTrackGenerator({ kind: "video" });
+     const writer = generator.writable.getWriter();
+     // the track's real stop(), kept before it is replaced below

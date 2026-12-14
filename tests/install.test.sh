@@ -911,13 +911,44 @@ case_remove_full() {
   expect "launcher gone" absent "$LAUNCHER"
 }
 
+case_replaced_keeps_crash_log() {
+  # A newer launch KILLs an app that ignored TERM: the old launcher must not call that a
+  # crash (no restart, no copying the new instance's log over app.crash.log).
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  mkdir -p "$HOME/record"; touch "$HOME/record/hang"
+  echo "real crash log" >"$BASE/app.crash.log"
+  "$LAUNCHER" >/dev/null 2>&1 & old=$!
+  wait_for 5 test -s "$HOME/record/pid"; first="$(cat "$HOME/record/pid")"
+  rm -f "$HOME/record/pid"
+  # Simulate the newer instance: a process under app/current that is not a --type= helper,
+  # then KILL the first app like the escalation does.
+  spawn_sleeper "$APPS/current/other-main.sh"; other="$SPAWNED"
+  sleep 0.3
+  kill -KILL "$first"
+  wait "$old"; rc=$?
+  expect "old launcher exits 0" eq "$rc" 0
+  expect "logged as taken over" has "$BASE/launcher.log" "another instance took over"
+  expect "crash log untouched" eq "$(cat "$BASE/app.crash.log")" "real crash log"
+  kill "$other" 2>/dev/null
+  # Crash with only a dying instance's helper left (--type=renderer): still restarts.
+  rm -f "$HOME/record/hang"; : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  ( exec -a "$APPS/current/frame-cord --type=renderer" sleep 3 ) & helper=$!
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "helper process does not block the crash restart" eq "$(runs)" 2
+  kill "$helper" 2>/dev/null
+  rm -f "$HOME/record/hang"
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
-  public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update
+  public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
 )

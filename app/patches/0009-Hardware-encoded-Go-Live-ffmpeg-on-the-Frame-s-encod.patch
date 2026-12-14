@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Sun, 13 Dec 2026 23:36:57 +0000
-Subject: [PATCH 09/16] Hardware-encoded Go Live: ffmpeg on the Frame's
+Subject: [PATCH 09/17] Hardware-encoded Go Live: ffmpeg on the Frame's
  encoder, frames swapped into Discord's stream
 
 ---
