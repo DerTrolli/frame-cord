@@ -952,8 +952,8 @@ case_replaced_keeps_crash_log() {
 LAUNCHER_VERSION_EXPECTED=2
 LAUNCHER_SHA_EXPECTED=4f3d6361cfe84cf085d8b44bbfd6338f49441c30722c60506847d62716666f86
 
-heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "${1:-$INSTALL}" | sha256sum | cut -d' ' -f1; }
-heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "${1:-$INSTALL}" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
+heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
+heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
 
 case_launcher_version_bumped() {
   got_v="$(heredoc_version)"; got_h="$(heredoc_sha)"
