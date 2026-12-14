@@ -504,7 +504,7 @@ int main(int argc, char **argv) {
     bar::State bstate;
     bar::Canvas canvas;
     int bar_hover = -1, bar_pressed = -1;
-    bool bar_dirty = true, bar_shown = false, bar_fallback = false;
+    bool bar_dirty = true, bar_shown = false, bar_pose_warned = false;
     long bar_uploads = 0;
     float bar_last_pose[12] = {};
     bool bar_have_pose = false;
@@ -552,8 +552,10 @@ int main(int argc, char **argv) {
                  bar_pressed, px(0), px(1), px(2), px(3));
         }
     };
-    auto place_bar = [&]() {
-        if (!bar_ok) return;
+    // Returns false when the bar can't sit under the dashboard; then it stays hidden. It must
+    // never be head-locked (user: stuck in peripheral vision, useless when the menu closes).
+    auto place_bar = [&]() -> bool {
+        if (!bar_ok) return false;
         auto sample = [&](float x, float y, V3 &o) {
             vr::HmdVector2_t c = {{x, y}};
             vr::HmdMatrix34_t t;
@@ -563,30 +565,32 @@ int main(int argc, char **argv) {
         };
         V3 b, t, l, r;
         vr::HmdMatrix34_t m;
-        if (!bar_fallback && sample(W / 2.0f, 0, b) && sample(W / 2.0f, (float)H, t) && sample(0, H / 2.0f, l) && sample((float)W, H / 2.0f, r) &&
+        if (sample(W / 2.0f, 0, b) && sample(W / 2.0f, (float)H, t) && sample(0, H / 2.0f, l) && sample((float)W, H / 2.0f, r) &&
             bar_pose(b, t, l, r, width_m, dash_h_m, bar_w_m, bar_h_m, bar_gap_m, m)) {
             float flat[12];
             for (int i = 0; i < 12; i++) flat[i] = m.m[i / 4][i % 4];
             bool same = bar_have_pose;
             for (int i = 0; i < 12 && same; i++) same = std::fabs(flat[i] - bar_last_pose[i]) < 5e-4f;
-            if (same) return;
+            if (same) return true;
             memcpy(bar_last_pose, flat, sizeof flat);
             bar_have_pose = true;
             ov->SetOverlayTransformAbsolute(barh, vr::TrackingUniverseStanding, &m);
-            return;
+            return true;
         }
-        if (!bar_fallback) {
-            bar_fallback = true;  // once: a bar hanging in front of the headset beats no bar
-            logf("call bar: cannot derive the dashboard pose, placing the bar relative to the headset");
-            vr::HmdMatrix34_t h = {{{1, 0, 0, 0}, {0, 1, 0, -0.35f}, {0, 0, 1, -0.8f}}};
-            ov->SetOverlayTransformTrackedDeviceRelative(barh, vr::k_unTrackedDeviceIndex_Hmd, &h);
+        if (!bar_pose_warned) {
+            bar_pose_warned = true;
+            logf("call bar: cannot derive the dashboard pose, bar stays hidden");
         }
+        return false;
     };
     auto show_bar = [&](bool on) {
         if (!bar_ok || on == bar_shown) return;
         bar_shown = on;
         if (on) {
-            place_bar();
+            if (!place_bar()) {
+                bar_shown = false;
+                return;
+            }
             if (bar_dirty || !bar_up.has_texture) render_bar();
             ov->ShowOverlay(barh);
         } else {

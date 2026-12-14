@@ -27,6 +27,7 @@
 - frame.7: hardware-stream placeholder is 128x72 (Chromium no longer encodes/draws 720p blank frames); GPU feature status logged at start.
 - frame.8: ffmpeg dies with the app (setpriv --pdeathsig + own process group); headset camera feed on demand (stops steamvr-v4l2cam when unused, ~14% CPU; restores on quit, launcher backstop). Device-unverified: systemctl in the session, /dev/video99 while stopped.
 - frame.10: app.log always written (also when started without the launcher; main-process lines included); installer test for an update interrupted by power-off (curl no longer holds the update lock).
+- frame.21: the window is always called "Frame Cord" (plus the unread count), not after the open Discord page; the overlay call bar is never head-locked (stays hidden when the dashboard pose is unknown); launcher v5 also fills in XDG_CURRENT_DESKTOP when started from SSH. Next: fist-to-face mute gesture and an optional controller radial menu instead of the bar.
 
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.

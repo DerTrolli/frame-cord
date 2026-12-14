@@ -195,7 +195,7 @@ newenv() {
   unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR
   export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
   export PATH="$ROOT/shims:$REAL_PATH"
-  export DISPLAY=:99; unset WAYLAND_DISPLAY XDG_CURRENT_DESKTOP FRAME_CORD_STOP_AFTER
+  export DISPLAY=:99 XDG_CURRENT_DESKTOP=test-desktop; unset WAYLAND_DISPLAY FRAME_CORD_STOP_AFTER
   BASE="$HOME/.local/share/frame-cord"
   APPS="$BASE/app"
   LAUNCHER="$HOME/.local/bin/frame-cord"
@@ -957,8 +957,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=4
-LAUNCHER_SHA_EXPECTED=6f9ae573b273f00085f8f03181edc763745cf57f3ad8d28f67c5523afc506f32
+LAUNCHER_VERSION_EXPECTED=5
+LAUNCHER_SHA_EXPECTED=2ec4926a734f2d7e731ad3b75e804c32f4a7e2c6c031ff992e5a979f9614ab53
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1044,7 +1044,7 @@ case_remove_term_main_before_helpers() {
 case_session_env_and_time_box() {
   publish 1.0.0
   installed
-  export FRAME_CORD_UPDATE=0
+  export FRAME_CORD_UPDATE=0; unset XDG_CURRENT_DESKTOP
   mkdir -p "$HOME/shim" "$HOME/record"
   cat >"$HOME/shim/systemctl" <<'SHIM'
 #!/usr/bin/env bash
@@ -1063,9 +1063,11 @@ SHIM
   expect "app got the session DISPLAY" eq "$(recorded display)" ":0"
   expect "app knows it runs in gamescope" eq "$(recorded desktop)" gamescope
   expect "HOME is not taken from the session" eq "$(recorded version)" 1.0.0
-  expect "borrowing is logged" has "$BASE/launcher.log" "using the desktop session's (DISPLAY=:0 XDG_CURRENT_DESKTOP=gamescope)"
-  # Our own DISPLAY wins over the session's.
+  expect "borrowing is logged" has "$BASE/launcher.log" "filled in its variables (DISPLAY=:0 XDG_CURRENT_DESKTOP=gamescope)"
+  # Our own DISPLAY wins; a missing XDG_CURRENT_DESKTOP alone is still filled in (SSH with DISPLAY=:0).
   "$LAUNCHER"; expect "own DISPLAY kept" eq "$(recorded display)" ":99"
+  expect "desktop filled in although DISPLAY was set" eq "$(recorded desktop)" gamescope
+  XDG_CURRENT_DESKTOP=KDE "$LAUNCHER"; expect "own desktop kept" eq "$(recorded desktop)" KDE
   # No display anywhere: a clear error instead of a crash loop.
   touch "$HOME/record/no-session"; : >"$HOME/record/count"
   ( unset DISPLAY; "$LAUNCHER" ) 2>"$T/err"; rc=$?

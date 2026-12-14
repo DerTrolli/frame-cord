@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 13:01:15 +0000
+Subject: [PATCH 28/28] Window is called Frame Cord, not after the Discord page
+
+---
+ src/main/frameTitle.ts | 16 ++++++++++++++++
+ src/main/mainWindow.ts | 23 ++++++++++-------------
+ 2 files changed, 26 insertions(+), 13 deletions(-)
+ create mode 100644 src/main/frameTitle.ts
+
+diff --git a/src/main/frameTitle.ts b/src/main/frameTitle.ts
+new file mode 100644
+index 0000000..f8ea96e
+--- /dev/null
++++ b/src/main/frameTitle.ts
+@@ -0,0 +1,16 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Discord's page titles ("(28) Discord | Friends", "• Discord | #general") become
++// "Frame Cord" plus the unread count, so the Steam menu and the desktop show the
++// app's own name instead of the page Discord has open.
++export const FRAME_CORD_TITLE = "Frame Cord";
++
++export function frameWindowTitle(pageTitle: string | null | undefined, staticTitle = false): string {
++    if (staticTitle) return FRAME_CORD_TITLE;
++    const count = /^\s*\((\d+\+?)\)/.exec(pageTitle ?? "");
++    return count ? `${FRAME_CORD_TITLE} (${count[1]})` : FRAME_CORD_TITLE;
++}
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 500840f..46a58fd 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -33,6 +33,7 @@ import { AppEvents } from "./events";
+ import { IS_GAMESCOPE, LEAN, OVERLAY } from "./frame";
+ import { startFrameOverlay } from "./frameOverlay";
+ import { applyOverlayWindowOptions } from "./frameOverlayCore";
++import { FRAME_CORD_TITLE, frameWindowTitle } from "./frameTitle";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { darwinURL } from "./main";
+ import { Settings, State, VencordSettings } from "./settings";
+@@ -290,17 +291,16 @@ function initDevtoolsListeners(win: BrowserWindow) {
+ }
+ 
+ function initStaticTitle(win: BrowserWindow) {
+-    const listener = (e: { preventDefault: Function }) => e.preventDefault();
+-
+-    if (Settings.store.staticTitle) win.on("page-title-updated", listener);
++    // Frame Cord: the window is always called Frame Cord (plus the unread count unless the
++    // title is static), never after the Discord page that is open.
++    win.on("page-title-updated", (e, title) => {
++        e.preventDefault();
++        const next = frameWindowTitle(title, Settings.store.staticTitle);
++        if (win.getTitle() !== next) win.setTitle(next);
++    });
+ 
+     addSettingsListener("staticTitle", enabled => {
+-        if (enabled) {
+-            win.setTitle("Frame Cord");
+-            win.on("page-title-updated", listener);
+-        } else {
+-            win.off("page-title-updated", listener);
+-        }
++        win.setTitle(frameWindowTitle(win.webContents.getTitle(), enabled));
+     });
+ }
+ 
+@@ -351,7 +351,6 @@ function getWindowBoundsOptions(): BrowserWindowConstructorOptions {
+ 
+ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+     const {
+-        staticTitle,
+         transparencyOption,
+         enableMenu,
+         enableShadow,
+@@ -403,9 +402,7 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+         }
+     }
+ 
+-    if (staticTitle) {
+-        options.title = "Frame Cord";
+-    }
++    options.title = FRAME_CORD_TITLE;
+ 
+     // Frame Cord: the SteamVR overlay shows the page, there is no flat window
+     if (OVERLAY) applyOverlayWindowOptions(options);

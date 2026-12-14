@@ -1174,6 +1174,17 @@ test("gpu diagnostics: summary keeps devices and GL/ANGLE lines, trims", () => {
     eq(JSON.parse(c.describeChildGone({ type: "GPU", reason: "crashed", exitCode: 5 })), { type: "GPU", reason: "crashed", exitCode: 5 }, "child gone");
 });
 
+// window title (frameTitle)
+test("title: the window is called Frame Cord, never after the Discord page", () => {
+    const c = load(), T = c.frameWindowTitle;
+    eq(T("Discord"), "Frame Cord", "plain");
+    eq(T("(28) Discord | Friends"), "Frame Cord (28)", "unread count kept");
+    eq(T("(99+) Discord | #general"), "Frame Cord (99+)", "99+");
+    eq(T("• Discord | Friends"), "Frame Cord", "dot prefix dropped");
+    eq(T("(28) Discord | Friends", true), "Frame Cord", "static title");
+    eq(T(""), "Frame Cord", "empty"); eq(T(undefined), "Frame Cord", "missing");
+});
+
 // ---- run ---------------------------------------------------------------------------------
 let failed = 0;
 for (const [name, fn] of cases) {

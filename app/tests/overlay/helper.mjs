@@ -318,16 +318,17 @@ test("call bar: second overlay with a 512x96 texture, mouse scale, flags; hidden
     } finally { await s.close(); }
 });
 
-test("call bar: pose falls back to the headset when the dashboard transform fails or makes no sense (wrong units)", async () => {
+test("call bar: never head-locked - when the dashboard pose can't be derived (fails / wrong units) the bar stays hidden", async () => {
     for (const [name, env] of [["xfail", { OPENVR_MOCK_XFORM_FAIL: "1" }], ["xunits", { OPENVR_MOCK_XFORM_UNITS: "norm" }]]) {
         const s = await dashSession("bar" + name, { env });
         try {
             await s.msg(m => m.t === "hello", "hello");
             s.event("shown");
-            await waitFor(() => /^SetOverlayTransformTrackedDeviceRelative handle=4098 device=0 /m.test(s.mocklog()), 5000, name + ": headset relative");
-            assert(/placing the bar relative to the headset/.test(s.out), name + ": logged");
+            await waitFor(() => /cannot derive the dashboard pose, bar stays hidden/.test(s.out), 5000, name + ": logged");
+            await sleep(500);
+            assert(!/^SetOverlayTransformTrackedDeviceRelative handle=4098/m.test(s.mocklog()), name + ": never attached to the headset");
             assert(!/^SetOverlayTransformAbsolute handle=4098/m.test(s.mocklog()), name + ": no absolute pose from nonsense samples");
-            assert(/^ShowOverlay handle=4098/m.test(s.mocklog()), name + ": bar still shown");
+            assert(!/^ShowOverlay handle=4098/m.test(s.mocklog()), name + ": bar not shown");
         } finally { await s.close(); }
     }
 });

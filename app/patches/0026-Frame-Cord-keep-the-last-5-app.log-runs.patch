@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 12:21:29 +0000
-Subject: [PATCH 26/27] Frame Cord: keep the last 5 app.log runs
+Subject: [PATCH 26/28] Frame Cord: keep the last 5 app.log runs
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

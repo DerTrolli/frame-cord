@@ -323,7 +323,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 4
+# frame-cord-launcher-version: 5
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -376,14 +376,16 @@ trap on_exit EXIT
 
 # Started outside the desktop session (e.g. over SSH): borrow the session's display variables
 # from the systemd user manager, so the app finds the screen and knows it runs in gamescope.
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && command -v systemctl >/dev/null 2>&1; then
+# (Also when only XDG_CURRENT_DESKTOP is missing: without it the app doesn't know it runs in
+# gamescope and turns its Frame features off.)
+if { { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; } || [ -z "${XDG_CURRENT_DESKTOP:-}" ]; } && command -v systemctl >/dev/null 2>&1; then
   while IFS='=' read -r k v; do
     case "$k" in
       DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)
         [ -n "$(printenv "$k")" ] || export "$k=$v" ;;
     esac
   done < <($TO systemctl --user show-environment 2>/dev/null)
-  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && note "no display in this shell: using the desktop session's (DISPLAY=${DISPLAY:-} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-})"
+  note "outside the desktop session: filled in its variables (DISPLAY=${DISPLAY:-} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-})"
 fi
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   note "no display found, not starting"
