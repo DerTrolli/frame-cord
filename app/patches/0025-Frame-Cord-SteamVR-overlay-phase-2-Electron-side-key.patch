@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 12:19:15 +0000
-Subject: [PATCH 25/28] Frame Cord: SteamVR overlay phase 2, Electron side
+Subject: [PATCH 25/29] Frame Cord: SteamVR overlay phase 2, Electron side
  (keyboard, call bar, restart; page focus for the offscreen window)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

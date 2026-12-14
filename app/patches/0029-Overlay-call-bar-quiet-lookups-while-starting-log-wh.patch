@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 13:24:21 +0000
+Subject: [PATCH 29/29] Overlay call bar: quiet lookups while starting, log
+ which store and action path worked
+
+---
+ src/renderer/frame/overlayCallBar.ts | 70 +++++++++++++++++++++-------
+ 1 file changed, 54 insertions(+), 16 deletions(-)
+
+diff --git a/src/renderer/frame/overlayCallBar.ts b/src/renderer/frame/overlayCallBar.ts
+index 0c8f23e..b54c407 100644
+--- a/src/renderer/frame/overlayCallBar.ts
++++ b/src/renderer/frame/overlayCallBar.ts
+@@ -7,8 +7,10 @@
+ // SteamVR overlay (overlay mode only): the call bar's two halves in the page. It reports the voice state
+ // (muted, deafened, in a call) to the main process and runs the bar's Mute, Deafen and Leave buttons with
+ // Discord's own actions. Discord's internals move around, so everything is looked up by name through
+-// Vencord.Webpack, with fallbacks, once at start and again at click time; what cannot be found is logged
+-// once and the button then does nothing. Nothing in here may throw into the page.
++// Vencord.Webpack, with fallbacks, at start (again and again until Vencord's webpack is ready) and again at
++// click time. Misses stay quiet while the page is still starting; after that, and at every click, what cannot
++// be found is logged once and the button then does nothing. Which lookup and which action path worked is
++// logged once each, so a device log shows how mute really ran. Nothing in here may throw into the page.
+ 
+ export interface CallState {
+     muted: boolean;
+@@ -31,6 +33,9 @@ function attempt<T>(f: () => T): T | undefined {
+ 
+ export class DiscordCall {
+     private warned = new Set<string>();
++    private told = new Set<string>();
++    /** While true (page still starting), misses are not logged: Vencord's webpack may simply not be ready yet. */
++    quiet = false;
+     private stores: Any[] = [];
+     private subscribed = new Set<Any>();
+ 
+@@ -41,11 +46,17 @@ export class DiscordCall {
+     ) {}
+ 
+     private miss(what: string) {
+-        if (this.warned.has(what)) return;
++        if (this.quiet || this.warned.has(what)) return;
+         this.warned.add(what);
+         this.log(`${TAG} ${what} not found`);
+     }
+ 
++    private once(msg: string) {
++        if (this.told.has(msg)) return;
++        this.told.add(msg);
++        this.log(`${TAG} ${msg}`);
++    }
++
+     private webpack(): Any {
+         return this.V()?.Webpack;
+     }
+@@ -54,11 +65,19 @@ export class DiscordCall {
+     }
+     private store(name: string, ...methods: string[]): Any {
+         const W = this.webpack();
+-        return (
+-            attempt(() => W?.Common?.[name]) ??
+-            attempt(() => W?.findStore?.(name)) ??
+-            (methods.length ? this.findProps(...methods) : undefined)
+-        );
++        const tries: [string, () => Any][] = [
++            ["Webpack.Common", () => W?.Common?.[name]],
++            ["findStore", () => W?.findStore?.(name)],
++            ["its methods", () => (methods.length ? W?.findByProps?.(...methods) : undefined)]
++        ];
++        for (const [via, f] of tries) {
++            const v = attempt(f);
++            if (v) {
++                this.once(`${name} found via ${via}`);
++                return v;
++            }
++        }
++        return undefined;
+     }
+     private dispatcher(): Any {
+         const W = this.webpack();
+@@ -89,6 +108,11 @@ export class DiscordCall {
+         return this.subscribed.size >= 2;
+     }
+ 
++    private via(action: string, path: string) {
++        this.once(`${action} runs via ${path}`);
++        return true;
++    }
++
+     private flux(type: string, extra: Record<string, unknown> = {}) {
+         const d = this.dispatcher();
+         if (!d?.dispatch) return false;
+@@ -97,16 +121,18 @@ export class DiscordCall {
+ 
+     toggleMute(): boolean {
+         const a = this.findProps("toggleSelfMute", "toggleSelfDeaf");
+-        if (a?.toggleSelfMute && attempt(() => (a.toggleSelfMute(), true))) return true;
+-        if (this.flux("AUDIO_TOGGLE_SELF_MUTE", { context: "default", syncRemote: true })) return true;
++        if (a?.toggleSelfMute && attempt(() => (a.toggleSelfMute(), true))) return this.via("mute", "toggleSelfMute");
++        if (this.flux("AUDIO_TOGGLE_SELF_MUTE", { context: "default", syncRemote: true }))
++            return this.via("mute", "the AUDIO_TOGGLE_SELF_MUTE action");
+         this.miss("toggleSelfMute (MediaEngineActions) and the AUDIO_TOGGLE_SELF_MUTE action");
+         return false;
+     }
+ 
+     toggleDeafen(): boolean {
+         const a = this.findProps("toggleSelfMute", "toggleSelfDeaf");
+-        if (a?.toggleSelfDeaf && attempt(() => (a.toggleSelfDeaf(), true))) return true;
+-        if (this.flux("AUDIO_TOGGLE_SELF_DEAF", { context: "default", syncRemote: true })) return true;
++        if (a?.toggleSelfDeaf && attempt(() => (a.toggleSelfDeaf(), true))) return this.via("deafen", "toggleSelfDeaf");
++        if (this.flux("AUDIO_TOGGLE_SELF_DEAF", { context: "default", syncRemote: true }))
++            return this.via("deafen", "the AUDIO_TOGGLE_SELF_DEAF action");
+         this.miss("toggleSelfDeaf (MediaEngineActions) and the AUDIO_TOGGLE_SELF_DEAF action");
+         return false;
+     }
+@@ -115,9 +141,11 @@ export class DiscordCall {
+         const sel = this.store("SelectedChannelStore", "getVoiceChannelId");
+         if (sel && !attempt(() => sel.getVoiceChannelId())) return true; // not in a call: nothing to do
+         const a = this.findProps("selectVoiceChannel", "disconnect") ?? this.findProps("selectVoiceChannel");
+-        if (a?.disconnect && attempt(() => (a.disconnect(), true))) return true;
+-        if (a?.selectVoiceChannel && attempt(() => (a.selectVoiceChannel(null), true))) return true;
+-        if (this.flux("VOICE_CHANNEL_SELECT", { channelId: null, guildId: null })) return true;
++        if (a?.disconnect && attempt(() => (a.disconnect(), true))) return this.via("leave", "disconnect");
++        if (a?.selectVoiceChannel && attempt(() => (a.selectVoiceChannel(null), true)))
++            return this.via("leave", "selectVoiceChannel(null)");
++        if (this.flux("VOICE_CHANNEL_SELECT", { channelId: null, guildId: null }))
++            return this.via("leave", "the VOICE_CHANNEL_SELECT action");
+         this.miss("selectVoiceChannel / disconnect (voice actions)");
+         return false;
+     }
+@@ -132,6 +160,8 @@ export function installOverlayCallBar(
+     let last = "";
+     let pending: ReturnType<typeof setTimeout> | undefined;
+     const call = new DiscordCall(V, () => push(), log);
++    call.quiet = true; // Vencord's webpack is not ready at first: no "not found" lines for that
++    const QUIET_TRIES = 8; // about 25 s of retries
+     function push() {
+         try {
+             const s = call.state();
+@@ -149,6 +179,8 @@ export function installOverlayCallBar(
+         pending = setTimeout(push, 120); // the stores change a moment after the action
+     };
+     native.onCallAction(action => {
++        const wasQuiet = call.quiet;
++        call.quiet = false; // a click that does nothing must always say why
+         try {
+             const ok =
+                 action === "mute"
+@@ -162,13 +194,19 @@ export function installOverlayCallBar(
+         } catch (e) {
+             log(`${TAG} ${action} failed: ${String(e)}`);
+         }
++        call.quiet = wasQuiet;
+         soon();
+     });
+     // Vencord's webpack is ready some time after our script: look again a few times, then slowly
+     let tries = 0;
+     const retry = () => {
++        if (tries >= QUIET_TRIES) call.quiet = false; // still missing after the start: now it is worth a line
+         push();
+-        if (call.subscribedAll || ++tries > 40) return;
++        if (call.subscribedAll) {
++            call.quiet = false;
++            return;
++        }
++        if (++tries > 40) return;
+         setTimeout(retry, tries < 5 ? 1000 : 5000);
+     };
+     retry();

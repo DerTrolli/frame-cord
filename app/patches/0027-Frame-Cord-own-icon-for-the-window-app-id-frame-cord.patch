@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 12:36:08 +0000
-Subject: [PATCH 27/28] Frame Cord: own icon for the window, app id frame-cord
+Subject: [PATCH 27/29] Frame Cord: own icon for the window, app id frame-cord
 
 The window had no icon (question mark in Steam's app list) and libvesktop
 registered the app id 'vesktop', which has no .desktop file here.

@@ -124,7 +124,8 @@ test("discord call: state from the stores, deafened implies muted, change listen
     c.state(); c.state();
     eq(st.listeners.length, 2, "one listener per store");
     assert(c.subscribedAll, "subscribed");
-    eq(logs, [], "nothing missing");
+    eq(logs.filter(l => /not found/.test(l)), [], "nothing missing");
+    eq(logs, ["[FrameCord] overlay call bar: MediaEngineStore found via findStore", "[FrameCord] overlay call bar: SelectedChannelStore found via Webpack.Common"], "where each store came from, logged once");
 });
 
 test("discord call: actions use Discord's own functions; fallbacks to flux actions; leave outside a call is a no-op", () => {
@@ -182,6 +183,25 @@ test("install call bar: state is reported (deduplicated), actions run and the ne
     const bad = cb.installOverlayCallBar({ reportCall() { throw new Error("ipc down"); }, onCallAction() {} }, V, m => logs.push(m));
     bad.push();
     assert(logs.some(l => /state report failed/.test(l)), "logged");
+});
+
+test("install call bar: no 'not found' while Vencord is still starting, but a click always says why; the action path is logged once", async () => {
+    const f = fakeDiscord();
+    let ready = false;
+    const logs = [];
+    let handler;
+    const native = { reportCall() {}, onCallAction: h => { handler = h; } };
+    cb.installOverlayCallBar(native, () => (ready ? f.V() : undefined), m => logs.push(m));
+    eq(logs, [], "quiet while webpack is not there yet");
+    handler("mute");
+    assert(logs.some(l => /toggleSelfMute .* not found/.test(l)) && logs.some(l => /mute did nothing/.test(l)), "a click while missing is explained: " + JSON.stringify(logs));
+    const n = logs.length;
+    ready = true;
+    await sleep(1200); // the 1 s retry finds the stores
+    assert(logs.slice(n).every(l => !/not found/.test(l)), "no misses logged once found: " + JSON.stringify(logs.slice(n)));
+    assert(logs.some(l => /MediaEngineStore found via findStore/.test(l)), "found line");
+    handler("mute"); handler("mute");
+    eq(logs.filter(l => /mute runs via toggleSelfMute/.test(l)).length, 1, "action path logged once");
 });
 
 let failed = 0;

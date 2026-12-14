@@ -29,6 +29,7 @@
 - frame.10: app.log always written (also when started without the launcher; main-process lines included); installer test for an update interrupted by power-off (curl no longer holds the update lock).
 - frame.21: the window is always called "Frame Cord" (plus the unread count), not after the open Discord page; the overlay call bar is never head-locked (stays hidden when the dashboard pose is unknown); launcher v5 also fills in XDG_CURRENT_DESKTOP when started from SSH. Next: fist-to-face mute gesture and an optional controller radial menu instead of the bar.
 - frame.22: ships `fc-input-probe` next to `vr-probe`: lists tracked devices, reads IVRInput finger curls through skeleton actions, legacy controller buttons and hand-to-head positions, to decide how to build the fist-to-face mute and the controller menu.
+- frame.23: overlay call bar lookups stay quiet while Vencord starts (no misleading "MediaEngineStore not found"), a click that does nothing always says why, and the log names which store lookup and which mute/deafen/leave path worked.
 
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.

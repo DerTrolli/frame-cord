@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 13:01:15 +0000
-Subject: [PATCH 28/28] Window is called Frame Cord, not after the Discord page
+Subject: [PATCH 28/29] Window is called Frame Cord, not after the Discord page
 
 ---
  src/main/frameTitle.ts | 16 ++++++++++++++++
