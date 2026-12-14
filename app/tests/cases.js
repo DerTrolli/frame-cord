@@ -336,3 +336,25 @@ test("isFrame() follows VesktopNative.frame.isGamescope; clampQuality's default 
         eq(src.isFrame(), false, "no flag at all (older preload) counts as not the Frame");
     } finally { window.VesktopNative = saved; }
 });
+test("lite style: setLite inserts one #frame-cord-lite style, kills animations and hides typing dots, Full removes it", () => {
+    const pw = window.pw;
+    const host = document.createElement("div");
+    host.innerHTML = '<div class="typing_abc"><div class="typingDots_x" id="dots" style="animation:spin 2s infinite;transition:all 5s">...</div></div>';
+    document.body.append(host);
+    try {
+        const dots = document.getElementById("dots");
+        eq(getComputedStyle(dots).display !== "none", true, "dots visible before");
+        pw.setLite(true); pw.setLite(true);
+        eq(document.querySelectorAll("#frame-cord-lite").length, 1, "one style, however often it is set");
+        eq(getComputedStyle(dots).display, "none", "typing dots hidden");
+        const el = document.createElement("div"); el.style.transition = "all 5s"; host.append(el);
+        eq(getComputedStyle(el).transitionDuration, "0s", "transitions off");
+        pw.setLite(false);
+        eq(document.getElementById("frame-cord-lite"), null, "style removed in Full");
+        eq(getComputedStyle(dots).display !== "none", true, "dots visible again");
+        pw.setLite(false);
+    } finally { pw.setLite(false); host.remove(); }
+});
+test("lite style: nothing is injected off the Frame at import (no listeners, no style)", () => {
+    eq(document.getElementById("frame-cord-lite"), null, "no style");
+});

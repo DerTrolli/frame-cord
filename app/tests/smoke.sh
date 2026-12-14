@@ -39,7 +39,9 @@ sandbox=()
 # CI runners can't use the setuid sandbox helper either
 [ -n "${CI:-}" ] && sandbox=(--no-sandbox)
 
-HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_CURRENT_DESKTOP=gamescope \
+# No battery on CI runners and dev machines: point the power detector at an empty tree
+mkdir -p "$work/sysfs"
+HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_CURRENT_DESKTOP=gamescope FRAME_CORD_SYSFS="$work/sysfs" \
     setsid xvfb-run -a -s "-screen 0 1920x1080x24" \
     "$exe" "${sandbox[@]}" --ozone-platform=x11 --disable-gpu \
     --remote-debugging-port="$port" --remote-debugging-address=127.0.0.1 >"$log" 2>&1 &
@@ -69,6 +71,7 @@ applog="$work/home/.local/share/frame-cord/app.log"
 check "app.log written without the launcher" '[ -s "$applog" ]'
 check "app.log has main-process lines" 'grep -q "\] Frame Cord v" "$applog"'
 check "GPU feature status is logged to app.log" 'grep -q "\[FrameCord\] gpu {" "$applog"'
+check "power profile is logged (no battery -> full)" 'grep -q "\[FrameCord\] power electron=.* battery=none cap=n/a profile=full" "$applog"'
 check "own data folder (~/.config/frame-cord), not Vesktop's" '[ -d "$work/home/.config/frame-cord/settings" ] && [ ! -e "$work/home/.config/vesktop" ]'
 check "Discord window opened" '[ -n "$page_ws" ]'
 
@@ -136,6 +139,51 @@ if [ -n "$page_ws" ] && kill -0 "$pid" 2>/dev/null; then
     python3 "$work/cdp.py" "$page_ws" "setTimeout(() => window.close(), 200); 'closing'" >/dev/null 2>&1 || true
     for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     check "closing the window quits the app" '! kill -0 "$pid" 2>/dev/null'
+fi
+
+# ---- second run: FRAME_CORD_PROFILE=lite must log profile=lite, inject the Lite style and still open Discord
+if [ "${FC_SMOKE_SKIP_LITE:-}" != 1 ]; then
+    kill -TERM -- "-$pid" 2>/dev/null || true; sleep 2; kill -KILL -- "-$pid" 2>/dev/null || true
+    lhome="$work/home-lite"; mkdir -p "$lhome/.config/frame-cord"
+    echo '{"firstLaunch": false}' > "$lhome/.config/frame-cord/state.json"
+    lport=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+    llog="$work/lite.log"
+    HOME="$lhome" XDG_CONFIG_HOME="$lhome/.config" XDG_CURRENT_DESKTOP=gamescope FRAME_CORD_SYSFS="$work/sysfs" \
+        FRAME_CORD_PROFILE=lite setsid xvfb-run -a -s "-screen 0 1920x1080x24" \
+        "$exe" "${sandbox[@]}" --ozone-platform=x11 --disable-gpu \
+        --remote-debugging-port="$lport" --remote-debugging-address=127.0.0.1 >"$llog" 2>&1 &
+    pid=$!
+    lite_ws=""
+    for _ in $(seq 60); do
+        lite_ws=$(curl -s "http://127.0.0.1:$lport/json" 2>/dev/null | python3 -c '
+import json,sys
+try: pages=json.load(sys.stdin)
+except Exception: sys.exit()
+for p in pages:
+    if p.get("type")=="page" and "discord" in p.get("url",""): print(p["webSocketDebuggerUrl"]); break
+' || true)
+        [ -n "$lite_ws" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    # shellcheck disable=SC2034 # used inside the check strings (eval)
+    lapplog="$lhome/.local/share/frame-cord/app.log"
+    check "lite run: Discord window opened" '[ -n "$lite_ws" ]'
+    check "lite run: power log says profile=lite" 'grep -q "\[FrameCord\] power electron=.* profile=lite" "$lapplog"'
+    if [ -n "$lite_ws" ]; then
+        LITE_EXPR="JSON.stringify({style: !!document.getElementById('frame-cord-lite'), rm: matchMedia('(prefers-reduced-motion: reduce)').matches})"
+        lstate=""
+        for _ in $(seq 30); do
+            lstate=$(python3 "$work/cdp.py" "$lite_ws" "$LITE_EXPR" || true)
+            echo "$lstate" | grep -q '"style":true' && break
+            sleep 2
+        done
+        echo "      lite page state: ${lstate:-<none>}"
+        check "lite run: Lite style injected into the page" 'echo "$lstate" | grep -q "\"style\":true"'
+        check "lite run: prefers-reduced-motion emulated" 'echo "$lstate" | grep -q "\"rm\":true"'
+    fi
+    check "lite run: app still running" 'kill -0 "$pid" 2>/dev/null'
+    [ "$fail" != 0 ] && { echo "---- lite app log (last 40 lines) ----"; tail -40 "$llog"; }
 fi
 
 if [ "$fail" != 0 ]; then

@@ -93,7 +93,7 @@ rm -rf "$probe_out"
 if [ -n "${FC_SMOKE:-}" ]; then
     echo "==> Launch test of the built app"
     # Run it without and with lean mode to see what lean mode saves
-    FRAME_CORD_LEAN=0 FC_MEM_OUT="$src/mem-full" "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
+    FC_SMOKE_SKIP_LITE=1 FRAME_CORD_LEAN=0 FC_MEM_OUT="$src/mem-full" "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
     FC_MEM_OUT="$src/mem-lean" FC_MEM_BUDGET_MB="${FC_MEM_BUDGET_MB:-1200}" \
         "$here/tests/smoke.sh" "$src/dist/linux-arm64-unpacked"
     read -r full_mb full_n <"$src/mem-full"

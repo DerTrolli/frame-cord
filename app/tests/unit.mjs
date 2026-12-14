@@ -946,6 +946,85 @@ test("log: lines held back are capped", () => {
     h.log.start(); eq(h.appends.length, 500, "cap");
 });
 
+// framePowerCore
+const fakeSys = supplies => {
+    const files = new Map(), dirs = new Map();
+    for (const [name, attrs] of Object.entries(supplies)) {
+        dirs.set("/sys", [...(dirs.get("/sys") ?? []), name]);
+        for (const [k, v] of Object.entries(attrs)) files.set(`/sys/${name}/${k}`, v + "\n");
+    }
+    return { list: d => dirs.get(d) ?? [], read: f => files.get(f) ?? null, files };
+};
+const BAT = (status, capacity = 43) => ({ BAT0: { type: "Battery", status, capacity } });
+const ACLINE = online => ({ ucsi: { type: "USB", online: online ? 1 : 0 } });
+const powerHarness = (supplies, over = {}) => {
+    const c = load(); const fs = fakeSys(supplies); const t = { now: 1000 };
+    let setting = over.setting ?? "auto";
+    const p = new c.PowerProfile({ fs, root: "/sys", now: () => t.now, getSetting: () => setting, env: over.env });
+    return { c, fs, t, p, set: v => (setting = v), poll: () => p.poll(), adv: ms => (t.now += ms) };
+};
+test("power: Discharging battery -> readBattery says on battery; Charging / Full / Not charging do not", () => {
+    const c = load();
+    for (const [status, dis] of [["Discharging", true], ["Charging", false], ["Full", false], ["Not charging", false], ["Unknown", false]]) {
+        const b = c.readBattery(fakeSys(BAT(status, 77)), "/sys");
+        eq([b.present, b.status, b.capacity, b.discharging], [true, status, 77, dis], status);
+    }
+});
+test("power: no battery (desktop / dev kit) -> never on battery, always Full", () => {
+    const h = powerHarness({ ...ACLINE(true) });
+    eq(h.c.readBattery(h.fs, "/sys").present, false, "present");
+    for (let i = 0; i < 5; i++) { h.adv(15000); eq(h.poll().state.profile, "full", "profile"); }
+    eq(h.p.state.battery.status, null, "status");
+    assert(/No battery/.test(h.c.describe(h.p.state)), "status line");
+    eq(h.c.readBattery(fakeSys({}), "/nonexistent").present, false, "missing root");
+});
+test("power: weak charger online but battery Discharging still counts as on battery", () => {
+    const h = powerHarness({ ...ACLINE(true), ...BAT("Discharging", 20) });
+    eq(h.poll().state.battery.discharging, true, "discharging");
+    h.adv(30000); eq(h.poll().state.profile, "lite", "lite after 30 s");
+});
+test("power: Device-scope batteries (controllers) are ignored", () => {
+    const h = powerHarness({ hid: { type: "Battery", scope: "Device", status: "Discharging", capacity: 50 }, ...BAT("Charging") });
+    eq(h.poll().state.battery.status, "Charging", "system battery is the one that counts");
+    eq(h.p.state.battery.discharging, false, "device battery ignored");
+});
+test("power: hysteresis - Lite only after 30 s of discharging, Full at once on charge, a blip resets the timer", () => {
+    const h = powerHarness(BAT("Discharging"));
+    let r = h.poll(); eq([r.state.profile, r.changed], ["full", true], "first poll logs, still Full");
+    h.adv(15000); r = h.poll(); eq([r.state.profile, r.changed], ["full", false], "15 s: Full, no change");
+    h.adv(14999); eq(h.poll().state.profile, "full", "29.999 s: still Full");
+    h.adv(1); r = h.poll(); eq([r.state.profile, r.changed], ["lite", true], "30 s: Lite");
+    h.adv(15000); r = h.poll(); eq([r.state.profile, r.changed], ["lite", false], "stays Lite quietly");
+    h.fs.files.set("/sys/BAT0/status", "Charging\n");
+    h.adv(1); r = h.poll(); eq([r.state.profile, r.changed], ["full", true], "plugged in: Full at once");
+    h.fs.files.set("/sys/BAT0/status", "Discharging\n");
+    h.adv(15000); eq(h.poll().state.profile, "full", "unplugged again: timer restarts");
+    h.adv(20000); h.fs.files.set("/sys/BAT0/status", "Full\n"); eq(h.poll().state.profile, "full", "blip");
+    h.fs.files.set("/sys/BAT0/status", "Discharging\n"); h.adv(15000); h.poll(); h.adv(15000);
+    eq(h.poll().state.profile, "full", "only 15 s since the blip");
+    h.adv(15000); eq(h.poll().state.profile, "lite", "30 s after the blip");
+});
+test("power: setting full/lite overrides auto at once; env FRAME_CORD_PROFILE beats the setting; junk means auto", () => {
+    const h = powerHarness(BAT("Charging"), { setting: "lite" });
+    let r = h.poll(); eq([r.state.profile, r.state.forced], ["lite", false], "setting lite while charging");
+    h.set("full"); h.fs.files.set("/sys/BAT0/status", "Discharging\n"); h.adv(60000); h.poll(); h.adv(60000);
+    r = h.poll(); eq(r.state.profile, "full", "always Full even on battery for minutes");
+    h.set("auto"); r = h.poll(); eq([r.state.profile, r.changed], ["lite", true], "back to auto: already discharging long enough");
+    h.set("nonsense"); eq(h.poll().state.setting, "auto", "junk setting is auto");
+    const e = powerHarness(BAT("Charging"), { setting: "full", env: "lite" });
+    r = e.poll(); eq([r.state.profile, r.state.forced], ["lite", true], "env wins");
+    eq(powerHarness(BAT("Charging"), { env: "LITE " }).poll().state.profile, "lite", "env is trimmed, case-insensitive");
+    eq(powerHarness(BAT("Discharging"), { env: "bogus" }).poll().state.profile, "full", "bogus env ignored");
+    eq(powerHarness(BAT("Charging"), { setting: "lite", env: "auto" }).poll().state.profile, "lite", "env auto does not override");
+    assert(/forced/.test(e.c.describe(r.state)), "status line mentions forced");
+});
+test("power: describe() status lines", () => {
+    const h = powerHarness(BAT("Discharging", 43)); h.poll(); h.adv(30000); h.poll();
+    eq(h.c.describe(h.p.state), "On battery, 43 %, Lite", "on battery");
+    h.fs.files.set("/sys/BAT0/status", "Charging\n"); h.poll();
+    eq(h.c.describe(h.p.state), "Charging, 43 %, Full", "charging");
+});
+
 // stream id router (preload)
 test("StreamRouter: listeners per stream id; an older stream's cleanup leaves the newer one alone", () => {
     const c = load();

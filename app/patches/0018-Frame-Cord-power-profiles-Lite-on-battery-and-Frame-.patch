@@ -1,0 +1,751 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 02:08:01 +0000
+Subject: [PATCH 18/18] Frame Cord: power profiles (Lite on battery) and Frame
+ Cord branding
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- framePowerCore/framePower: battery state from /sys/class/power_supply
+  (Discharging for 30 s -> Lite, charging -> Full at once), setting
+  auto/full/lite, FRAME_CORD_PROFILE override, [FrameCord] power log lines,
+  IPC to the renderer. Frame only.
+- Lite: no animations/transitions, hidden typing dots, reduced motion via
+  Emulation.setEmulatedMedia. Settings section 'Frame Cord · Power'.
+- User-visible names read Frame Cord (window, menus, tray, updater, settings
+  tab, About: based on Discord, built on Vesktop and Vencord, not affiliated
+  with Discord or Valve). Code identifiers unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/framePower.ts                        | 118 ++++++++++++++++
+ src/main/framePowerCore.ts                    | 127 ++++++++++++++++++
+ src/main/main.ts                              |   2 +
+ src/main/mainWindow.ts                        |  20 +--
+ src/main/tray.ts                              |   6 +-
+ src/main/updater.ts                           |   2 +-
+ src/preload/VesktopNative.ts                  |   9 ++
+ .../components/settings/FramePower.tsx        |  46 +++++++
+ src/renderer/components/settings/Settings.tsx |  60 +++++----
+ src/renderer/frame/power.ts                   |  55 ++++++++
+ src/renderer/index.ts                         |   5 +-
+ src/shared/IpcEvents.ts                       |   2 +
+ src/shared/defaultSettings.ts                 |   3 +-
+ src/shared/settings.d.ts                      |   3 +
+ static/views/about.html                       |   5 +-
+ 15 files changed, 417 insertions(+), 46 deletions(-)
+ create mode 100644 src/main/framePower.ts
+ create mode 100644 src/main/framePowerCore.ts
+ create mode 100644 src/renderer/components/settings/FramePower.tsx
+ create mode 100644 src/renderer/frame/power.ts
+
+diff --git a/src/main/framePower.ts b/src/main/framePower.ts
+new file mode 100644
+index 0000000..fc7c395
+--- /dev/null
++++ b/src/main/framePower.ts
+@@ -0,0 +1,118 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Power-aware Full/Lite profile on the Steam Frame (real wiring for framePowerCore.ts).
++// Lite: the renderer stops animations (see renderer/frame/power.ts) and we emulate
++// prefers-reduced-motion through the DevTools protocol. Nothing here touches calls or streams.
++
++import { readdirSync, readFileSync } from "fs";
++
++import { powerMonitor } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { IS_GAMESCOPE } from "./frame";
++import { describe, POLL_MS, PowerProfile, type PowerState } from "./framePowerCore";
++import { mainWin } from "./mainWindow";
++import { Settings } from "./settings";
++import { handle } from "./utils/ipcWrappers";
++
++const ROOT = process.env.FRAME_CORD_SYSFS || "/sys/class/power_supply";
++
++let power: PowerProfile | null = null;
++let attached = false;
++
++function electronOnBattery() {
++    try {
++        return powerMonitor.isOnBatteryPower();
++    } catch {
++        return "n/a";
++    }
++}
++
++function webContents() {
++    return mainWin && !mainWin.isDestroyed() ? mainWin.webContents : null;
++}
++
++/** Reduced motion on in Lite, off (debugger detached) in Full. Never conflicts with --remote-debugging-port. */
++function applyEmulation(lite: boolean) {
++    const wc = webContents();
++    if (!wc) return;
++    try {
++        if (lite) {
++            if (!wc.debugger.isAttached()) {
++                wc.debugger.attach("1.3");
++                attached = true;
++            }
++            if (attached) {
++                void wc.debugger
++                    .sendCommand("Emulation.setEmulatedMedia", {
++                        features: [{ name: "prefers-reduced-motion", value: "reduce" }]
++                    })
++                    .catch(e => console.log("[FrameCord] power emulation failed", String(e)));
++            }
++        } else if (attached) {
++            attached = false;
++            if (wc.debugger.isAttached()) wc.debugger.detach();
++        }
++    } catch (e) {
++        attached = false;
++        console.log("[FrameCord] power emulation unavailable", String(e));
++    }
++}
++
++function publish(state: PowerState, changed: boolean) {
++    if (!changed) return;
++    console.log(
++        `[FrameCord] power electron=${electronOnBattery()} battery=${state.battery.status ?? "none"} cap=${state.battery.capacity ?? "n/a"} profile=${state.profile}`
++    );
++    applyEmulation(state.profile === "lite");
++    webContents()?.send(IpcEvents.FRAME_POWER_CHANGED, toRenderer(state));
++}
++
++const toRenderer = (s: PowerState) => ({
++    profile: s.profile,
++    text: describe(s)
++});
++
++export function registerFramePower() {
++    if (!IS_GAMESCOPE) return;
++    power = new PowerProfile({
++        fs: {
++            list: d => {
++                try {
++                    return readdirSync(d);
++                } catch {
++                    return [];
++                }
++            },
++            read: f => {
++                try {
++                    return readFileSync(f, "utf8");
++                } catch {
++                    return null;
++                }
++            }
++        },
++        root: ROOT,
++        now: () => Date.now(),
++        getSetting: () => Settings.store.frameProfile,
++        env: process.env.FRAME_CORD_PROFILE
++    });
++    const tick = () => {
++        const { state, changed } = power!.poll();
++        publish(state, changed);
++    };
++    tick();
++    setInterval(tick, POLL_MS).unref();
++    // a changed setting applies at once, not at the next poll
++    Settings.addChangeListener("frameProfile", tick);
++    // the window may be created after the first poll, or recreated: bring it up to date
++    handle(IpcEvents.FRAME_POWER_GET, () => {
++        const s = power!.state;
++        if (s) applyEmulation(s.profile === "lite");
++        return s ? toRenderer(s) : null;
++    });
++}
+diff --git a/src/main/framePowerCore.ts b/src/main/framePowerCore.ts
+new file mode 100644
+index 0000000..6e274c4
+--- /dev/null
++++ b/src/main/framePowerCore.ts
+@@ -0,0 +1,127 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Power-aware profile (pure logic, no Electron; see framePower.ts for the wiring).
++// "On battery" = a Battery-type supply in /sys/class/power_supply reports Discharging
++// (a weak USB-C charger can be online while the battery still drains, so the charger's
++// "online" flag is ignored). Lite starts after the battery has discharged for 30 s in a
++// row; Full comes back at once when it stops discharging.
++
++export type Profile = "full" | "lite";
++export type ProfileSetting = "auto" | "full" | "lite";
++
++export const POLL_MS = 15_000;
++export const LITE_AFTER_MS = 30_000;
++
++export interface PowerFs {
++    /** Entry names of a directory; [] when it can't be read. */
++    list(dir: string): string[];
++    /** File contents or null. */
++    read(file: string): string | null;
++}
++
++export interface BatteryReading {
++    present: boolean;
++    /** "Discharging", "Charging", "Full", "Not charging", ... of the first battery; null without one. */
++    status: string | null;
++    /** Percent of the first battery that reports one. */
++    capacity: number | null;
++    discharging: boolean;
++}
++
++export function readBattery(fs: PowerFs, root: string): BatteryReading {
++    const res: BatteryReading = {
++        present: false,
++        status: null,
++        capacity: null,
++        discharging: false
++    };
++    for (const name of fs.list(root).sort()) {
++        const dir = `${root}/${name}`;
++        if ((fs.read(`${dir}/type`) ?? "").trim() !== "Battery") continue;
++        // Bluetooth peripherals etc. show up with scope "Device"; only the system battery counts
++        if ((fs.read(`${dir}/scope`) ?? "").trim() === "Device") continue;
++        const status = (fs.read(`${dir}/status`) ?? "").trim() || null;
++        const cap = parseInt(fs.read(`${dir}/capacity`) ?? "", 10);
++        if (!res.present) {
++            res.present = true;
++            res.status = status;
++        }
++        if (res.capacity === null && Number.isFinite(cap)) res.capacity = cap;
++        if (status === "Discharging") res.discharging = true;
++    }
++    return res;
++}
++
++/** The setting from settings.json, overridden by FRAME_CORD_PROFILE. Anything unknown is auto. */
++export function resolveSetting(
++    setting: unknown,
++    env: string | undefined
++): { setting: ProfileSetting; forced: boolean } {
++    const ok = (v: unknown): v is ProfileSetting => v === "auto" || v === "full" || v === "lite";
++    const e = env?.trim().toLowerCase();
++    if (ok(e) && e !== "auto") return { setting: e, forced: true };
++    return { setting: ok(setting) ? setting : "auto", forced: false };
++}
++
++export interface PowerState {
++    profile: Profile;
++    setting: ProfileSetting;
++    /** The profile is forced by FRAME_CORD_PROFILE. */
++    forced: boolean;
++    battery: BatteryReading;
++}
++
++export interface PowerOptions {
++    fs: PowerFs;
++    root: string;
++    now(): number;
++    /** Current value of the profile setting. */
++    getSetting(): unknown;
++    env?: string;
++    liteAfterMs?: number;
++}
++
++export class PowerProfile {
++    private dischargingSince: number | null = null;
++    private last: PowerState | null = null;
++    private lastKey = "";
++
++    constructor(private o: PowerOptions) {}
++
++    get state(): PowerState | null {
++        return this.last;
++    }
++
++    /** Reads the supplies; returns the state and whether profile/status changed since the last poll. */
++    poll(): { state: PowerState; changed: boolean } {
++        const { o } = this;
++        const battery = readBattery(o.fs, o.root);
++        const now = o.now();
++        if (battery.discharging) this.dischargingSince ??= now;
++        else this.dischargingSince = null;
++        const autoLite =
++            this.dischargingSince !== null && now - this.dischargingSince >= (o.liteAfterMs ?? LITE_AFTER_MS);
++        const { setting, forced } = resolveSetting(o.getSetting(), o.env);
++        const profile: Profile = setting === "auto" ? (autoLite ? "lite" : "full") : setting;
++        const state: PowerState = { profile, setting, forced, battery };
++        const key = `${profile}|${battery.status}|${setting}`;
++        const changed = key !== this.lastKey;
++        this.lastKey = key;
++        this.last = state;
++        return { state, changed };
++    }
++}
++
++export function describe(s: PowerState): string {
++    const b = s.battery;
++    const cap = b.capacity !== null ? `, ${b.capacity} %` : "";
++    const p = s.profile === "lite" ? "Lite" : "Full";
++    const how = s.forced ? " (forced by FRAME_CORD_PROFILE)" : s.setting === "auto" ? "" : " (set manually)";
++    if (!b.present) return `No battery found, ${p}${how}`;
++    const where = b.discharging ? "On battery" : b.status === "Charging" ? "Charging" : "Plugged in";
++    return `${where}${cap}, ${p}${how}`;
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 76405d3..8db75ff 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -20,6 +20,7 @@ import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerFrameInfo, register
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { startFrameLog } from "./frameLog";
++import { registerFramePower } from "./framePower";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, mainWin, openDeepLink } from "./mainWindow";
+@@ -137,6 +138,7 @@ function init() {
+         registerScreenShareHandler();
+         registerFrameCamera();
+         registerFrameEncoder();
++        registerFramePower();
+         registerMediaPermissionsHandler();
+         initKeybinds();
+         initSocket();
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 9a123f7..c4df706 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -84,7 +84,7 @@ function initMenuBar(win: BrowserWindow) {
+ 
+     const subMenu = [
+         {
+-            label: "About Vesktop",
++            label: "About Frame Cord",
+             click: createAboutWindow
+         },
+         {
+@@ -93,14 +93,14 @@ function initMenuBar(win: BrowserWindow) {
+                 await downloadVencordFiles();
+                 relaunch();
+             },
+-            toolTip: "Vesktop will automatically restart after this operation"
++            toolTip: "Frame Cord will automatically restart after this operation"
+         },
+         {
+-            label: "Reset Vesktop",
++            label: "Reset Frame Cord",
+             async click() {
+                 await clearData(win);
+             },
+-            toolTip: "Vesktop will automatically restart after this operation"
++            toolTip: "Frame Cord will automatically restart after this operation"
+         },
+         {
+             label: "Relaunch",
+@@ -183,7 +183,7 @@ function initMenuBar(win: BrowserWindow) {
+ 
+     const menuItems = [
+         {
+-            label: "Vesktop",
++            label: "Frame Cord",
+             role: "appMenu",
+             submenu: subMenu.filter(isTruthy)
+         },
+@@ -293,7 +293,7 @@ function initStaticTitle(win: BrowserWindow) {
+ 
+     addSettingsListener("staticTitle", enabled => {
+         if (enabled) {
+-            win.setTitle("Vesktop");
++            win.setTitle("Frame Cord");
+             win.on("page-title-updated", listener);
+         } else {
+             win.off("page-title-updated", listener);
+@@ -399,7 +399,7 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+     }
+ 
+     if (staticTitle) {
+-        options.title = "Vesktop";
++        options.title = "Frame Cord";
+     }
+ 
+     if (process.platform === "darwin") {
+@@ -508,7 +508,7 @@ const enum StartupErrorChoice {
+ }
+ 
+ export async function showStartupError(error: unknown) {
+-    console.error("Failed to start Vesktop:", error);
++    console.error("Failed to start Frame Cord:", error);
+ 
+     const splash = getSplashWindow();
+     const hasMainWindow = mainWin && !mainWin.isDestroyed();
+@@ -520,8 +520,8 @@ export async function showStartupError(error: unknown) {
+ 
+     const options: MessageBoxOptions = {
+         type: "error",
+-        message: "Vesktop failed to start",
+-        detail: `${error}\n\nRepair will re-download Vencord and restart Vesktop.`,
++        message: "Frame Cord failed to start",
++        detail: `${error}\n\nRepair will re-download Vencord and restart Frame Cord.`,
+         buttons: hasMainWindow ? ["Repair", "Quit", "Dismiss"] : ["Repair", "Quit"],
+         defaultId: StartupErrorChoice.Repair,
+         cancelId: hasMainWindow ? StartupErrorChoice.Dismiss : StartupErrorChoice.Quit
+diff --git a/src/main/tray.ts b/src/main/tray.ts
+index c7a3b13..83a0a7f 100644
+--- a/src/main/tray.ts
++++ b/src/main/tray.ts
+@@ -53,7 +53,7 @@ async function waitForStatusNotifierHost() {
+     }
+ 
+     console.warn(
+-        "StatusNotifierHost not registered after 30 seconds. Vesktop's Tray will likely not function correctly.\n" +
++        "StatusNotifierHost not registered after 30 seconds. Frame Cord's Tray will likely not function correctly.\n" +
+             "If you are on GNOME, make sure you installed & enabled the AppIndicator and KStatusNotifierItem Support extension:\n" +
+             "https://extensions.gnome.org/extension/615/appindicator-support/"
+     );
+@@ -84,7 +84,7 @@ export async function initTray(win: BrowserWindow, setIsQuitting: (val: boolean)
+             }
+         },
+         {
+-            label: "Reset Vesktop",
++            label: "Reset Frame Cord",
+             async click() {
+                 await clearData(win);
+             }
+@@ -109,7 +109,7 @@ export async function initTray(win: BrowserWindow, setIsQuitting: (val: boolean)
+     if (Settings.store.tray === false) return;
+ 
+     tray = new Tray(await resolveAssetPath(trayVariant));
+-    tray.setToolTip("Vesktop");
++    tray.setToolTip("Frame Cord");
+     tray.setContextMenu(trayMenu);
+     tray.on("click", onTrayClick);
+ }
+diff --git a/src/main/updater.ts b/src/main/updater.ts
+index 944f77c..aefe6f6 100644
+--- a/src/main/updater.ts
++++ b/src/main/updater.ts
+@@ -52,7 +52,7 @@ function openUpdater(update: UpdateInfo) {
+     }
+ 
+     updaterWindow = new BrowserWindow({
+-        title: "Vesktop Updater",
++        title: "Frame Cord Updater",
+         autoHideMenuBar: true,
+         webPreferences: {
+             preload: join(__dirname, "updaterPreload.js")
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 04e9735..b5fcf86 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -110,6 +110,15 @@ export const VesktopNative = {
+     frame: {
+         isGamescope: sendSync<boolean>(IpcEvents.FRAME_IS_GAMESCOPE)
+     },
++    /** Frame Cord: power-aware Full/Lite profile (Steam Frame only). */
++    framePower: {
++        get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
++        onChange: (cb: (s: { profile: "full" | "lite"; text: string }) => void) => {
++            const l = (_: unknown, s: { profile: "full" | "lite"; text: string }) => cb(s);
++            ipcRenderer.on(IpcEvents.FRAME_POWER_CHANGED, l);
++            return () => void ipcRenderer.off(IpcEvents.FRAME_POWER_CHANGED, l);
++        }
++    },
+     /** Frame Cord: hardware-encoded Go Live (Steam Frame). */
+     frameEncoder: {
+         probe: () => invoke<{ ok: boolean; reason?: string }>(IpcEvents.FRAME_HWENC_PROBE),
+diff --git a/src/renderer/components/settings/FramePower.tsx b/src/renderer/components/settings/FramePower.tsx
+new file mode 100644
+index 0000000..1f35ae9
+--- /dev/null
++++ b/src/renderer/components/settings/FramePower.tsx
+@@ -0,0 +1,46 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { Text } from "@vencord/types/components";
++import { Select, useEffect, useState } from "@vencord/types/webpack/common";
++
++import { SimpleErrorBoundary } from "../SimpleErrorBoundary";
++import { SettingsComponent } from "./Settings";
++
++type Status = { profile: "full" | "lite"; text: string } | null;
++
++export const FramePowerSection: SettingsComponent = ({ settings }) => {
++    const [status, setStatus] = useState<Status>(null);
++    useEffect(() => {
++        let alive = true;
++        VesktopNative.framePower.get().then(s => alive && setStatus(s));
++        const off = VesktopNative.framePower.onChange(s => setStatus(s));
++        return () => {
++            alive = false;
++            off();
++        };
++    }, []);
++
++    return (
++        <SimpleErrorBoundary>
++            <Select
++                placeholder="Auto"
++                options={[
++                    { label: "Auto (Lite on battery)", value: "auto", default: true },
++                    { label: "Always Full", value: "full" },
++                    { label: "Always Lite", value: "lite" }
++                ]}
++                closeOnSelect={true}
++                select={v => (settings.frameProfile = v)}
++                isSelected={v => v === (settings.frameProfile ?? "auto")}
++                serialize={s => s}
++            />
++            <Text size="sm" style={{ marginTop: 8 }}>
++                {status ? status.text : "Power status not available yet"}
++            </Text>
++        </SimpleErrorBoundary>
++    );
++};
+diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
+index d32e738..6e7d34e 100644
+--- a/src/renderer/components/settings/Settings.tsx
++++ b/src/renderer/components/settings/Settings.tsx
+@@ -9,6 +9,7 @@ import { classNameFactory } from "@vencord/types/api/Styles";
+ import { Divider, ErrorBoundary, Text } from "@vencord/types/components";
+ import { ComponentType } from "react";
+ import { WebRTCIPHandlingPolicyPicker } from "renderer/components/settings/WebRTCIPHandlingPolicyPicker";
++import { isFrame } from "renderer/frame/sources";
+ import { KeybindsButton } from "renderer/globalShortcuts/ShortcutSettings";
+ import { getValueAndOnChange, Settings, useSettings } from "renderer/settings";
+ import { isMac } from "renderer/utils";
+@@ -16,6 +17,7 @@ import { isMac } from "renderer/utils";
+ import { AutoStartToggle } from "./AutoStartToggle";
+ import { DeveloperOptionsButton } from "./DeveloperOptions";
+ import { DiscordBranchPicker } from "./DiscordBranchPicker";
++import { FramePowerSection } from "./FramePower";
+ import { NotificationBadgeToggle } from "./NotificationBadgeToggle";
+ import { OutdatedVesktopWarning } from "./OutdatedVesktopWarning";
+ import { UserAssetsButton } from "./UserAssets";
+@@ -156,40 +158,44 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         WebRTCIPHandlingPolicyPicker
+     ],
+ 
++    "Frame Cord · Power": [FramePowerSection],
++
+     "Developer Options": [DeveloperOptionsButton]
+ };
+ 
+ function SettingsSections() {
+     const Settings = useSettings();
+ 
+-    const sections = Object.entries(SettingsOptions).map(([title, settings], i, arr) => (
+-        <div key={title} className={cl("category")}>
+-            <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
+-                {title}
+-            </Text>
+-
+-            <div className={cl("category-content")}>
+-                {settings.map((Setting, i) => {
+-                    if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
+-
+-                    const { title, description, key, disabled, invisible } = Setting;
+-                    if (invisible?.()) return null;
+-
+-                    return (
+-                        <VesktopSettingsSwitch
+-                            title={title}
+-                            description={description}
+-                            disabled={disabled?.()}
+-                            {...getValueAndOnChange(key)}
+-                            key={key}
+-                        />
+-                    );
+-                })}
++    const sections = Object.entries(SettingsOptions)
++        .filter(([title]) => isFrame() || !title.startsWith("Frame Cord"))
++        .map(([title, settings], i, arr) => (
++            <div key={title} className={cl("category")}>
++                <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
++                    {title}
++                </Text>
++
++                <div className={cl("category-content")}>
++                    {settings.map((Setting, i) => {
++                        if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
++
++                        const { title, description, key, disabled, invisible } = Setting;
++                        if (invisible?.()) return null;
++
++                        return (
++                            <VesktopSettingsSwitch
++                                title={title}
++                                description={description}
++                                disabled={disabled?.()}
++                                {...getValueAndOnChange(key)}
++                                key={key}
++                            />
++                        );
++                    })}
++                </div>
++
++                {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
+             </div>
+-
+-            {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
+-        </div>
+-    ));
++        ));
+ 
+     return <>{sections}</>;
+ }
+diff --git a/src/renderer/frame/power.ts b/src/renderer/frame/power.ts
+new file mode 100644
+index 0000000..17ff7f1
+--- /dev/null
++++ b/src/renderer/frame/power.ts
+@@ -0,0 +1,55 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Lite profile in the page (Steam Frame only): no animations or transitions, no typing dots.
++// The main process decides the profile (frame power core) and also emulates reduced motion.
++// This only adds a stylesheet; it never touches calls or streams.
++
++import { isFrame } from "./sources";
++
++export const LITE_STYLE_ID = "frame-cord-lite";
++
++export const LITE_CSS = `
++*, *::before, *::after {
++    animation-duration: 0s !important;
++    animation-delay: 0s !important;
++    animation-iteration-count: 1 !important;
++    transition-duration: 0s !important;
++    transition-delay: 0s !important;
++    scroll-behavior: auto !important;
++}
++[class*="typingDots"], [class*="typing_"] [class*="dots"] { display: none !important; }
++`;
++
++export function setLite(lite: boolean, doc: Document = document) {
++    const el = doc.getElementById(LITE_STYLE_ID);
++    if (!lite) return void el?.remove();
++    if (el) return;
++    const style = doc.createElement("style");
++    style.id = LITE_STYLE_ID;
++    style.textContent = LITE_CSS;
++    (doc.head ?? doc.documentElement).append(style);
++}
++
++let current: "full" | "lite" | null = null;
++
++function apply(profile: "full" | "lite", toast: boolean) {
++    const changed = profile !== current;
++    current = profile;
++    setLite(profile === "lite");
++    if (!changed || !toast) return;
++    try {
++        (globalThis as any).Vencord?.Webpack?.Common?.showToast?.(
++            profile === "lite" ? "Frame Cord: Lite mode (on battery)" : "Frame Cord: Full mode"
++        );
++    } catch {}
++}
++
++if (isFrame()) {
++    const native = (globalThis as any).VesktopNative?.framePower;
++    native?.onChange((s: { profile: "full" | "lite" }) => apply(s.profile, true));
++    native?.get().then((s: { profile: "full" | "lite" } | null) => s && apply(s.profile, false));
++}
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 5f31e9e..7167df1 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -9,6 +9,7 @@ import "./ipcCommands";
+ import "./appBadge";
+ import "./fixes";
+ import "./rpc";
++import "./frame/power";
+ import "__patches__"; // auto generated by the build script
+ 
+ export * as Components from "./components";
+@@ -28,8 +29,8 @@ const SettingsPlugin = Vencord.Plugins.plugins
+ 
+ SettingsPlugin.customEntries.push({
+     key: "vesktop",
+-    title: "Vesktop",
+-    panelTitle: "Vesktop Settings",
++    title: "Frame Cord",
++    panelTitle: "Frame Cord Settings",
+     Component: SettingsUi,
+     Icon: VesktopSettingsIcon
+ });
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 1d6dd8c..1ade77f 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -62,6 +62,8 @@ export const enum IpcEvents {
+     FRAME_CAMERA_ENSURE = "FC_CAMERA_ENSURE",
+     FRAME_CAMERA_RELEASE = "FC_CAMERA_RELEASE",
+     FRAME_IS_GAMESCOPE = "FC_IS_GAMESCOPE",
++    FRAME_POWER_GET = "FC_POWER_GET",
++    FRAME_POWER_CHANGED = "FC_POWER_CHANGED",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+diff --git a/src/shared/defaultSettings.ts b/src/shared/defaultSettings.ts
+index f6677c4..07f0bdd 100644
+--- a/src/shared/defaultSettings.ts
++++ b/src/shared/defaultSettings.ts
+@@ -30,5 +30,6 @@ export const DefaultVesktopSettings: Settings = {
+     splashPixelated: false,
+     webRTCIPHandlingPolicy: "default",
+     appBadge: true,
+-    transparencyOption: "none"
++    transparencyOption: "none",
++    frameProfile: "auto"
+ };
+diff --git a/src/shared/settings.d.ts b/src/shared/settings.d.ts
+index 964eee3..edcd8cf 100644
+--- a/src/shared/settings.d.ts
++++ b/src/shared/settings.d.ts
+@@ -58,6 +58,9 @@ export interface Settings {
+         onlyDefaultSpeakers?: boolean;
+     };
+ 
++    /** Frame Cord (Steam Frame only): power profile. FRAME_CORD_PROFILE overrides it. */
++    frameProfile?: "auto" | "full" | "lite";
++
+     keyBinds?: KeyBind[];
+     /** Wayland only. Whether to register our actions with the GlobalShortcuts portal */
+     globalShortcutsPortal?: boolean;
+diff --git a/static/views/about.html b/static/views/about.html
+index 561067e..4b8d2cd 100644
+--- a/static/views/about.html
++++ b/static/views/about.html
+@@ -2,7 +2,7 @@
+ <meta charset="utf-8" />
+ 
+ <head>
+-    <title>About Vesktop</title>
++    <title>About Frame Cord</title>
+ 
+     <link rel="stylesheet" href="./common.css" type="text/css" />
+ 
+@@ -24,7 +24,8 @@
+ </head>
+ 
+ <body>
+-    <h1 id="title">Vesktop v{{APP_VERSION}}</h1>
++    <h1 id="title">Frame Cord v{{APP_VERSION}}</h1>
++    <p>Frame Cord — Discord for the Steam Frame, built on Vesktop and Vencord. Not affiliated with Discord or Valve.</p>
+     <p>Vesktop is a cross platform Discord Desktop client, aiming to give you a better Discord experience</p>
+ 
+     <section>
