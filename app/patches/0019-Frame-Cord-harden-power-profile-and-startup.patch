@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 02:23:49 +0000
+Subject: [PATCH 19/19] Frame Cord: harden power profile and startup
+
+Poll errors are caught; Frame Cord setup steps can't keep the window from
+opening; renderer power IPC rejections are handled; a System-scope battery
+wins over peripheral batteries without a scope file (test added).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/framePower.ts                          |  8 ++++++--
+ src/main/framePowerCore.ts                      | 14 ++++++++++----
+ src/main/main.ts                                | 15 ++++++++++++---
+ src/renderer/components/settings/FramePower.tsx |  5 ++++-
+ src/renderer/frame/power.ts                     |  5 ++++-
+ 5 files changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/src/main/framePower.ts b/src/main/framePower.ts
+index fc7c395..f296c2e 100644
+--- a/src/main/framePower.ts
++++ b/src/main/framePower.ts
+@@ -102,8 +102,12 @@ export function registerFramePower() {
+         env: process.env.FRAME_CORD_PROFILE
+     });
+     const tick = () => {
+-        const { state, changed } = power!.poll();
+-        publish(state, changed);
++        try {
++            const { state, changed } = power!.poll();
++            publish(state, changed);
++        } catch (e) {
++            console.error("[FrameCord] power: poll failed", e); // never an uncaught error in main
++        }
+     };
+     tick();
+     setInterval(tick, POLL_MS).unref();
+diff --git a/src/main/framePowerCore.ts b/src/main/framePowerCore.ts
+index 6e274c4..ba3aa9c 100644
+--- a/src/main/framePowerCore.ts
++++ b/src/main/framePowerCore.ts
+@@ -39,11 +39,17 @@ export function readBattery(fs: PowerFs, root: string): BatteryReading {
+         capacity: null,
+         discharging: false
+     };
+-    for (const name of fs.list(root).sort()) {
+-        const dir = `${root}/${name}`;
+-        if ((fs.read(`${dir}/type`) ?? "").trim() !== "Battery") continue;
++    const batteries = fs
++        .list(root)
++        .sort()
++        .map(name => `${root}/${name}`)
++        .filter(dir => (fs.read(`${dir}/type`) ?? "").trim() === "Battery")
++        .map(dir => ({ dir, scope: (fs.read(`${dir}/scope`) ?? "").trim() }))
+         // Bluetooth peripherals etc. show up with scope "Device"; only the system battery counts
+-        if ((fs.read(`${dir}/scope`) ?? "").trim() === "Device") continue;
++        .filter(b => b.scope !== "Device");
++    // If a battery says it is the system's, ignore the others (a peripheral without a scope file)
++    const system = batteries.filter(b => b.scope === "System");
++    for (const { dir } of system.length ? system : batteries) {
+         const status = (fs.read(`${dir}/status`) ?? "").trim() || null;
+         const cap = parseInt(fs.read(`${dir}/capacity`) ?? "", 10);
+         if (!res.present) {
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 8db75ff..17b5ad5 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -136,9 +136,18 @@ function init() {
+ 
+         logGpuStatus();
+         registerScreenShareHandler();
+-        registerFrameCamera();
+-        registerFrameEncoder();
+-        registerFramePower();
++        // Frame Cord extras must never keep the window from opening
++        for (const [name, register] of [
++            ["camera", registerFrameCamera],
++            ["encoder", registerFrameEncoder],
++            ["power", registerFramePower]
++        ] as const) {
++            try {
++                register();
++            } catch (e) {
++                console.error(`[FrameCord] ${name}: setup failed`, e);
++            }
++        }
+         registerMediaPermissionsHandler();
+         initKeybinds();
+         initSocket();
+diff --git a/src/renderer/components/settings/FramePower.tsx b/src/renderer/components/settings/FramePower.tsx
+index 1f35ae9..1241add 100644
+--- a/src/renderer/components/settings/FramePower.tsx
++++ b/src/renderer/components/settings/FramePower.tsx
+@@ -16,7 +16,10 @@ export const FramePowerSection: SettingsComponent = ({ settings }) => {
+     const [status, setStatus] = useState<Status>(null);
+     useEffect(() => {
+         let alive = true;
+-        VesktopNative.framePower.get().then(s => alive && setStatus(s));
++        VesktopNative.framePower
++            .get()
++            .then(s => alive && setStatus(s))
++            .catch(() => {});
+         const off = VesktopNative.framePower.onChange(s => setStatus(s));
+         return () => {
+             alive = false;
+diff --git a/src/renderer/frame/power.ts b/src/renderer/frame/power.ts
+index 6a74fb9..484f9ab 100644
+--- a/src/renderer/frame/power.ts
++++ b/src/renderer/frame/power.ts
+@@ -61,5 +61,8 @@ function apply(profile: "full" | "lite", toast: boolean) {
+ if (isFrame()) {
+     const native = (globalThis as any).VesktopNative?.framePower;
+     native?.onChange((s: { profile: "full" | "lite" }) => apply(s.profile, true));
+-    native?.get().then((s: { profile: "full" | "lite" } | null) => s && apply(s.profile, false));
++    native
++        ?.get()
++        .then((s: { profile: "full" | "lite" } | null) => s && apply(s.profile, false))
++        .catch(() => {});
+ }

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Sun, 13 Dec 2026 22:46:14 +0000
-Subject: [PATCH 07/18] Lean mode in gamescope: fewer Chromium extras, no spell
+Subject: [PATCH 07/19] Lean mode in gamescope: fewer Chromium extras, no spell
  check
 
 ---

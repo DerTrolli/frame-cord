@@ -988,6 +988,12 @@ test("power: Device-scope batteries (controllers) are ignored", () => {
     eq(h.poll().state.battery.status, "Charging", "system battery is the one that counts");
     eq(h.p.state.battery.discharging, false, "device battery ignored");
 });
+test("power: a System-scope battery wins over a peripheral battery without a scope file", () => {
+    const h = powerHarness({ AAA_pad: { type: "Battery", status: "Discharging", capacity: 10 }, BAT1: { type: "Battery", scope: "System", status: "Charging", capacity: 80 } });
+    const b = h.c.readBattery(h.fs, "/sys");
+    eq([b.status, b.capacity, b.discharging], ["Charging", 80, false], "only the system battery counts");
+    h.adv(60000); h.poll(); h.adv(60000); eq(h.poll().state.profile, "full", "plugged in stays Full");
+});
 test("power: hysteresis - Lite only after 30 s of discharging, Full at once on charge, a blip resets the timer", () => {
     const h = powerHarness(BAT("Discharging"));
     let r = h.poll(); eq([r.state.profile, r.changed], ["full", true], "first poll logs, still Full");

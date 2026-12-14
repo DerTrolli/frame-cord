@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Sun, 13 Dec 2026 23:50:53 +0000
-Subject: [PATCH 11/18] Fix hardware Go Live: ArrayBuffer for swapped frames,
+Subject: [PATCH 11/19] Fix hardware Go Live: ArrayBuffer for swapped frames,
  stale encoder exits, camera lookup order; repeat SPS/PPS on keyframes
 
 ---
