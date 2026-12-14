@@ -12,6 +12,7 @@ Frame Cord is Vesktop with a small patch queue, plus an installer and launcher f
 | `app/build.sh` | Builds the ARM64 app, or only checks (`--check`) |
 | `app/tests/` | Tests for our patches (see TESTING.md) |
 | `app/vr-probe/` | C++ SteamVR overlay probe, shipped in the app tarball |
+| `app/fc-overlay/` | C++ SteamVR overlay helper (dashboard overlay "Frame Cord"), shipped in the app tarball |
 | `tools/install.sh` | Installer, launcher, update, rollback, remove |
 | `tools/` (others) | Phase 0 probe, perf check, and the older Go Live bridge for plain Vesktop |
 | `tests/install.test.sh` | Installer tests against a fake GitHub |
@@ -126,12 +127,44 @@ In gamescope, lean mode trims Chromium to save RAM and CPU next to a VR game. It
 
 Also in gamescope, closing the window quits the app (there is no tray).
 
-## vr-probe and the planned SteamVR overlay
+## vr-probe
 
-`app/vr-probe` is phase 0 of an own SteamVR overlay. It is a standalone C++ program, built with the pinned OpenVR SDK (`app/vr-probe/OPENVR`), and shipped in the app tarball next to `frame-cord` with `libopenvr_api.so`. It:
+`app/vr-probe` is phase 0 of the SteamVR overlay. It is a standalone C++ program, built with the pinned OpenVR SDK (`app/vr-probe/OPENVR`), and shipped in the app tarball next to `frame-cord` with `libopenvr_api.so`. It:
 
 - registers as an overlay app and creates a dashboard overlay and a world overlay,
 - logs every input event (mouse, scroll, keyboard, shown/hidden, quit),
 - measures what re-uploading an image at 30 fps as a Vulkan texture (`SetOverlayTexture`) costs. `SetOverlayRaw` is never used: it crashed SteamVR's compositor on the Frame.
 
-It only measures. The overlay helper itself is planned, not built yet: a VR window of our own, instead of relying on Steam's detach of the window (see DECISIONS.md). The probe results decide how to build it.
+It only measures. Its results shaped the helper below.
+
+## SteamVR overlay (phase 1, opt-in)
+
+Own VR window instead of relying on Steam's detach of the flat window. Off unless `FRAME_CORD_OVERLAY=1` in gamescope **and** `fc-overlay` sits next to the app binary (`FRAME_CORD_OVERLAY_BIN` overrides the path). Off means no change at all.
+
+```
+Discord page (offscreen BrowserWindow, 1280x800, 30 fps)
+   | paint event: BGRA bitmap + dirty rectangle
+   v
+frameOverlay.ts --- /dev/shm/frame-cord-overlay-<uid> (header + 2 slots) ---> fc-overlay
+   |  JSON lines on a Unix socket ($XDG_RUNTIME_DIR/frame-cord-overlay-<uid>.sock)    | VkImage (B8G8R8A8, created once)
+   |  frame / quit        <---  hello, visible, mouse, scroll, error, bye             | SetOverlayTexture
+   v                                                                                  v
+webContents.sendInputEvent                                          dashboard overlay "Frame Cord" (SteamVR)
+```
+
+**Electron side** (`src/main/frameOverlay.ts`, pure parts in `frameOverlayCore.ts`, wiring in `frame.ts` as `OVERLAY` and in `mainWindow.ts`):
+
+- `OVERLAY` makes the main window offscreen, fixed 1280x800 (`applyOverlayWindowOptions`), without splash or flat window, and forces device scale factor 1 so that the page paints exactly 1280x800.
+- The app listens on the Unix socket and starts `fc-overlay` (restart with backoff 1, 2, 4, 8, 16, 30 s; a run longer than 60 s resets it; exit codes 2 and 5 are not retried). The shared memory file has a 4096 byte header (magic `FCOV`, version, width, height, stride, slots, frame counter, ready slot, dirty rectangle) and two slots of BGRA frames. Each paint is written into the slot the helper is not reading, then the header, then a `frame` line goes out.
+- Painting follows the helper: off until it says hello, on until the first frame is out, then only while the dashboard tab is visible (`startPainting` plus a few full repaints on show, `stopPainting` on hide). On helper death painting stops again.
+- Input: the helper's mouse (y already flipped to the top left origin), buttons and smooth scroll become `mouseMove`/`mouseDown`/`mouseUp` (with click counts, 500 ms / 5 px) and `mouseWheel` (100 px per scroll unit, `FRAME_CORD_OVERLAY_SCROLL`) for `sendInputEvent`.
+- On quit, `will-quit` tells the helper to leave (the helper then finishes its 350 ms exit sequence on its own).
+
+**Helper** (`app/fc-overlay`, one C++ file plus `vkup.hpp`, which is the probe's Vulkan code with partial uploads):
+
+- `VR_Init` as `VRApplication_Overlay` (never starts SteamVR), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
+- Per frame notice: copies the dirty rectangle from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check), and once at the start so that the overlay has a texture.
+- Event loop: 11 ms while visible, 100 ms while hidden. Mouse moves are coalesced per poll.
+- Exit order: `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SteamVR's quit event, or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
+
+Not in phase 1: keyboard input (the Steam keyboard), a world overlay, lower frame rates on battery, hand-tracking input.

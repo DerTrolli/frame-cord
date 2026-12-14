@@ -6,11 +6,12 @@
 # 3. e2e.mjs   hardware Go Live end to end in Electron's Chromium (H.264) under xvfb
 # Needs node >= 22, the tree's node_modules (esbuild, electron), ffmpeg with libx264, xvfb-run, playwright.
 # 4. vr-probe.sh  the SteamVR overlay probe (app/vr-probe) against a mock libopenvr_api.so; needs cmake, g++, python3
+# 5. overlay.sh  the SteamVR overlay helper (app/fc-overlay) + src/main/frameOverlay*.ts: unit, helper against the mock, Electron end to end
 # Only run one part with PARTS="unit e2e" etc.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: run.sh <patched vesktop source dir>}" && pwd)
-parts=${PARTS:-"headset unit e2e probe"}
+parts=${PARTS:-"headset unit e2e probe overlay"}
 # these confuse Electron / the Node test processes
 unset NODE_OPTIONS
 rc=0
@@ -21,6 +22,7 @@ for p in $parts; do
         unit) node "$here/unit.mjs" "$src" 2>&1 | grep -v '^\[FrameCord\]' ; [ "${PIPESTATUS[0]}" -eq 0 ] ;;
         e2e) node "$here/e2e.mjs" "$src" 2>&1 | grep -v -E 'dbus|ERROR:|agent-proxy|redirector.gvt1|Don.t test which|Use the Read tool|If a host that' ; [ "${PIPESTATUS[0]}" -eq 0 ] ;;
         probe) "$here/vr-probe.sh" ;;
+        overlay) "$here/overlay.sh" "$src" ;;
         *) echo "unknown part $p"; false ;;
     esac || rc=1
 done

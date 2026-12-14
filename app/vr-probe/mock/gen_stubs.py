@@ -12,7 +12,7 @@ SKIP = {
                    "SetOverlayWidthInMeters", "SetOverlayInputMethod", "SetOverlayMouseScale",
                    "SetOverlayRaw", "SetOverlayTexture", "ClearOverlayTexture", "SetOverlayTransformAbsolute",
                    "SetOverlayTransformTrackedDeviceRelative", "ShowOverlay", "PollNextOverlayEvent",
-                   "ShowKeyboardForOverlay", "HideKeyboard"},
+                   "ShowKeyboardForOverlay", "HideKeyboard", "HideOverlay", "IsOverlayVisible"},
     "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired"},
 }
 

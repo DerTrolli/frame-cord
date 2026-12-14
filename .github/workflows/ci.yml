@@ -8,9 +8,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Syntax check
-        run: for f in tools/*.sh tests/*.sh app/*.sh app/tests/*.sh; do bash -n "$f"; done
+        run: for f in tools/*.sh tests/*.sh app/*.sh app/tests/*.sh app/vr-probe/*.sh app/fc-overlay/*.sh; do bash -n "$f"; done
       - name: ShellCheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck && shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh app/vr-probe/*.sh app/fc-overlay/*.sh
       - name: Shared helpers in sync
         run: bash tools/check-sync.sh
       - name: Probe smoke test

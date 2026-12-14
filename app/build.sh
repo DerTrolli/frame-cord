@@ -5,7 +5,7 @@
 #   app/build.sh --check         apply patches, run upstream checks and our tests (no package)
 #   app/build.sh --keep DIR      leave the patched source tree in DIR (for working on patches)
 #   FC_SMOKE=1 app/build.sh      also launch the built app (needs an ARM64 host and xvfb-run)
-#   FC_REQUIRE_PROBE=1           fail instead of skipping vr-probe when it cannot be built here
+#   FC_REQUIRE_PROBE=1           fail instead of skipping vr-probe and fc-overlay when they cannot be built here
 #
 # Tests in app/tests/run.sh need Playwright's Chromium (require('playwright') must resolve).
 #
@@ -103,6 +103,20 @@ else
     exit 1
 fi
 rm -rf "$probe_out"
+
+echo "==> fc-overlay (SteamVR overlay helper)"
+overlay_out=$(mktemp -d)
+overlay_rc=0
+"$here/fc-overlay/build.sh" "$overlay_out" || overlay_rc=$?
+if [ "$overlay_rc" -eq 0 ]; then
+    "$here/fc-overlay/add-to-tarball.sh" dist/*-arm64.tar.gz "$overlay_out"
+elif [ "$overlay_rc" -eq 10 ] && [ -z "${FC_REQUIRE_PROBE:-}" ]; then
+    echo "WARNING: fc-overlay skipped; this tarball does not contain it" >&2
+else
+    echo "fc-overlay build failed" >&2
+    exit 1
+fi
+rm -rf "$overlay_out"
 
 if [ -n "${FC_SMOKE:-}" ]; then
     echo "==> Launch test of the built app"

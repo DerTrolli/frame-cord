@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  html { background: #0a64c8; }
+  body { margin: 0; height: 6000px; background: #0a64c8; font: 24px monospace; color: #fff; }
+  #btn { position: fixed; left: 280px; top: 180px; width: 120px; height: 60px; background: #fa0; }
+  #tick { position: fixed; left: 20px; top: 20px; }
+</style></head><body>
+<div id="btn">click me</div><div id="tick"></div>
+<script>
+  window.__ev = [];
+  const rec = (e, extra) => window.__ev.push(Object.assign({ type: e.type, x: e.clientX, y: e.clientY, button: e.button, detail: e.detail, buttons: e.buttons }, extra));
+  for (const t of ["mousemove", "mousedown", "mouseup", "click", "dblclick"]) addEventListener(t, e => rec(e), true);
+  addEventListener("wheel", e => rec(e, { deltaX: e.deltaX, deltaY: e.deltaY }), { capture: true, passive: true });
+  // something that keeps changing in a small rectangle, so that paints (with dirty rectangles) keep coming
+  let n = 0;
+  setInterval(() => { document.getElementById("tick").textContent = "tick " + (++n); }, 40);
+</script></body></html>

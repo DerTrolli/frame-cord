@@ -11,6 +11,12 @@
 // SetOverlayTexture records type, handle, format and size; $OPENVR_MOCK_TEXTURE_ERROR=<code> makes it return
 // that EVROverlayError. A "TOTAL ..." line with the call counts is written at VR_ShutdownInternal.
 // $OPENVR_MOCK_INITFAIL=1 makes VR_InitInternal2 fail with VRInitError_Init_NoServerForBackgroundApp.
+//
+// Scripted input for fc-overlay ($OPENVR_MOCK_EVENTS=<file>): the dashboard overlay then gets no canned
+// script. Instead every line appended to that file (after VR_Init) is replayed as an event for it:
+//   shown | hidden | move X Y | down X Y [button] | up X Y [button] | scroll DX DY | quit
+// X Y are raw OpenVR mouse coordinates (GL space, origin bottom left). IsOverlayVisible follows
+// shown/hidden. $OPENVR_MOCK_TEXLOG=1 logs every SetOverlayTexture call ("TEX handle=.. n=.. WxH").
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
 #include <openvr.h>
 
@@ -19,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -58,6 +65,61 @@ std::deque<VREvent_t> g_global;
 int g_tex_calls = 0, g_tex_errors = 0, g_clear_calls = 0, g_raw_calls = 0;
 int g_quit_delay = -1;  // PollNextEvent calls left before Quit is delivered (-1: not scheduled)
 
+// ---- scripted events from a file ($OPENVR_MOCK_EVENTS)
+VROverlayHandle_t g_fc_dash = 0;  // the dashboard overlay that receives them
+bool g_fc_visible = false;
+long g_events_pos = 0;
+
+long file_size(const char *p) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    return f ? (long)f.tellg() : 0;
+}
+
+VREvent_t ev(EVREventType t);
+VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
+
+void pump_events() {
+    const char *path = getenv("OPENVR_MOCK_EVENTS");
+    if (!path || !g_fc_dash) return;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return;
+    f.seekg(g_events_pos);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (f.eof()) break;  // incomplete last line: read it again next time
+        g_events_pos = (long)f.tellg();
+        char cmd[16] = {};
+        float a = 0, b = 0;
+        unsigned btn = 1;
+        int n = sscanf(line.c_str(), "%15s %f %f %u", cmd, &a, &b, &btn);
+        if (n < 1) continue;
+        std::string c = cmd;
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        auto &q = g_ov[g_fc_dash].events;
+        if (c == "shown") {
+            g_fc_visible = true;
+            q.push_back(ev(VREvent_OverlayShown));
+        } else if (c == "hidden") {
+            g_fc_visible = false;
+            q.push_back(ev(VREvent_OverlayHidden));
+        } else if (c == "move") {
+            q.push_back(mouse(VREvent_MouseMove, a, b, 0));
+        } else if (c == "down") {
+            q.push_back(mouse(VREvent_MouseButtonDown, a, b, n >= 4 ? btn : 1));
+        } else if (c == "up") {
+            q.push_back(mouse(VREvent_MouseButtonUp, a, b, n >= 4 ? btn : 1));
+        } else if (c == "scroll") {
+            VREvent_t s = ev(VREvent_ScrollSmooth);
+            s.data.scroll.xdelta = a;
+            s.data.scroll.ydelta = b;
+            q.push_back(s);
+        } else if (c == "quit") {
+            g_global.push_back(ev(VREvent_Quit));
+        }
+        rec("EVENTS script: %s", line.c_str());
+    }
+}
+
 VREvent_t ev(EVREventType t) {
     VREvent_t e;
     memset(&e, 0, sizeof e);
@@ -94,6 +156,7 @@ public:
         p[0].eTrackingResult = TrackingResult_Running_OK;
     }
     bool PollNextEvent(VREvent_t *e, uint32_t) override {
+        pump_events();
         std::lock_guard<std::recursive_mutex> l(g_mu);
         if (g_quit_delay > 0 && --g_quit_delay == 0) g_global.push_back(ev(VREvent_Quit));
         if (g_global.empty()) return false;
@@ -150,7 +213,11 @@ public:
         Ov &o = g_ov[*m];
         o.key = key;
         o.dashboard = true;
-        rec("CreateDashboardOverlay key=%s name=%s handle=%llu", key, name, (unsigned long long)*m);
+        rec("CreateDashboardOverlay key=%s name=%s handle=%llu thumbnail=%llu", key, name, (unsigned long long)*m, (unsigned long long)*t);
+        if (getenv("OPENVR_MOCK_EVENTS")) {
+            g_fc_dash = *m;
+            return VROverlayError_None;  // input comes from the events file
+        }
         o.events.push_back(ev(VREvent_OverlayShown));
         // KEYBOARD button is around image (640,350) = GL y 450 at 1280x800
         o.events.push_back(mouse(VREvent_MouseMove, 10, 10, 0));
@@ -210,6 +277,10 @@ public:
                     vk->m_pDevice != nullptr, vk->m_pInstance != nullptr, vk->m_pQueue != nullptr);
         }
         if (c % 10 == 0) rec("SetOverlayTexture handle=%llu count=%d", (unsigned long long)h, c);
+        if (getenv("OPENVR_MOCK_TEXLOG")) {
+            const VRVulkanTextureData_t *vk = t && t->eType == TextureType_Vulkan ? static_cast<const VRVulkanTextureData_t *>(t->handle) : nullptr;
+            rec("TEX handle=%llu n=%d %ux%u", (unsigned long long)h, c, vk ? vk->m_nWidth : 0, vk ? vk->m_nHeight : 0);
+        }
         if (const char *e = getenv("OPENVR_MOCK_TEXTURE_ERROR")) {
             g_tex_errors++;
             return (EVROverlayError)atoi(e);
@@ -235,7 +306,13 @@ public:
         rec("ShowOverlay handle=%llu", (unsigned long long)h);
         return VROverlayError_None;
     }
+    EVROverlayError HideOverlay(VROverlayHandle_t h) override {
+        rec("HideOverlay handle=%llu", (unsigned long long)h);
+        return VROverlayError_None;
+    }
+    bool IsOverlayVisible(VROverlayHandle_t h) override { return h == g_fc_dash && g_fc_visible; }
     bool PollNextOverlayEvent(VROverlayHandle_t h, VREvent_t *e, uint32_t) override {
+        if (h == g_fc_dash) pump_events();
         std::lock_guard<std::recursive_mutex> l(g_mu);
         auto it = g_ov.find(h);
         if (it == g_ov.end() || it->second.events.empty()) return false;
@@ -272,6 +349,9 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
         return 0;
     }
     g_inited = true;
+    g_fc_dash = 0;
+    g_fc_visible = false;
+    if (const char *ep = getenv("OPENVR_MOCK_EVENTS")) g_events_pos = file_size(ep);  // only events from now on
     *e = VRInitError_None;
     return 42;
 }

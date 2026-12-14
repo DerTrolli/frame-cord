@@ -6,14 +6,14 @@ Run everything for the app with `app/build.sh --check`. It clones Vesktop, appli
 
 - git, node >= 22, pnpm (`corepack enable`)
 - For `app/tests/run.sh`: Playwright with Chromium (`require("playwright")` must resolve, for example `npm install -g playwright@1`, `npx playwright install --with-deps chromium`, and `NODE_PATH=$(npm root -g)`), ffmpeg with libx264, xvfb (`xvfb-run`), and Electron in the tree (`app/build.sh` installs it)
-- For the vr-probe part: cmake, g++, python3, curl
+- For the vr-probe and overlay parts: cmake, g++, python3, curl, libvulkan-dev and, to run Vulkan without a GPU, Mesa lavapipe (`mesa-vulkan-drivers`)
 - For `tests/install.test.sh`: bash, python3, curl, tar, sha256sum
 
 ## Suites
 
 ### `app/tests/run.sh <patched-source-dir>`
 
-Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Four parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
+Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Five parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
 
 | Part | File | What it checks |
 | --- | --- | --- |
@@ -21,6 +21,7 @@ Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. 
 | `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, encoder retry and watchdog, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
 | `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder |
 | `probe` | `app/tests/vr-probe.sh` | `app/vr-probe` against a mock `libopenvr_api.so`: overlay creation, events, keyboard, clean exit, `--seconds`, init failure. No headset needed |
+| `overlay` | `app/tests/overlay.sh`, `app/tests/overlay/` | The SteamVR overlay phase 1. `core.mjs`: pure logic of `frameOverlayCore.ts` (shared memory layout, protocol, backoff, input mapping, opt-in gating). `helper.mjs`: `fc-overlay` against the mock libopenvr and lavapipe with a script playing Electron (frames, dirty rectangles, hidden/shown, input with flipped y, exit order, failure exit codes). `e2e.mjs`: real Electron (offscreen window, xvfb) + real helper + mock: textures of 1280x800 reach the helper, a scripted click (also double click) and scroll reach the page, hidden stops painting and submits, helper death restarts it, stop leaves SteamVR in the safe order. Select with `PARTS="core helper e2e" app/tests/overlay.sh <dir>`; `E2E_SCREEN=1280x800x24` tries an X screen that clamps the page to 1279x799 |
 
 `e2e` skips with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
 
@@ -68,6 +69,7 @@ CI has no Steam Frame. These need a person with a headset:
 - Launcher restart after a real SteamVR restart.
 - Updates and rollback from a real GitHub release.
 - The overlay measurements from `vr-probe` on the real runtime.
+- The Frame Cord overlay itself (`FRAME_CORD_OVERLAY=1`): dashboard tab, picture, pointer position, click, scroll, frame rate and CPU, SteamVR restart. Steps are in STATUS.md.
 
 Before merging a Vesktop bump or a change to these areas, test them on the Frame and write the result in [STATUS.md](STATUS.md).
 
