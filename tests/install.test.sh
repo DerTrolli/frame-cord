@@ -528,7 +528,8 @@ spawn_sleeper() {
   setsid bash "$1" </dev/null >/dev/null 2>&1 &
   SPAWNED=$!
 }
-alive() { kill -0 "$1" 2>/dev/null; }
+# A zombie (killed, not yet reaped by a lazy init) counts as dead.
+alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != Z ]; }
 dead() { ! alive "$1"; }
 
 case_launcher_kill_scope() {
@@ -942,6 +943,96 @@ case_replaced_keeps_crash_log() {
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
+# ---- launcher versioning and instance replacement ---------------------------------------
+
+# The launcher template and its version. Changing the template without bumping the version
+# means old installs never pick the change up (the app refreshes a launcher only when the
+# bundled installer's version is higher). Edit the template: bump the version line in it,
+# then update both values here (the failure message prints the new hash).
+LAUNCHER_VERSION_EXPECTED=2
+LAUNCHER_SHA_EXPECTED=4f3d6361cfe84cf085d8b44bbfd6338f49441c30722c60506847d62716666f86
+
+heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "${1:-$INSTALL}" | sha256sum | cut -d' ' -f1; }
+heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "${1:-$INSTALL}" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
+
+case_launcher_version_bumped() {
+  got_v="$(heredoc_version)"; got_h="$(heredoc_sha)"
+  expect "template has a '# frame-cord-launcher-version: N' line" test -n "$got_v"
+  if [ "$got_h" != "$LAUNCHER_SHA_EXPECTED" ]; then
+    echo "    the launcher heredoc changed (sha256 $got_h): bump '# frame-cord-launcher-version' in it"
+    echo "    (now $got_v) and set LAUNCHER_VERSION_EXPECTED / LAUNCHER_SHA_EXPECTED in this test"
+    F=1
+  fi
+  expect "recorded version matches the template (bump it together with the hash)" eq "$got_v" "$LAUNCHER_VERSION_EXPECTED"
+}
+
+case_refresh_old_exec_launcher() {
+  mktar 1.0.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-1.0.0-arm64.tar.gz"
+  # The 13 Dec launcher: a plain exec, no version line.
+  printf '#!/usr/bin/env bash\n# Frame Cord launcher (written by install.sh).\nexec "$HOME/.local/share/frame-cord/app/current/frame-cord" "$@"\n' >"$LAUNCHER"
+  chmod +x "$LAUNCHER"
+  bash "$INSTALL" --refresh-launcher >"$OUT" 2>&1; RC=$?
+  expect "refresh exits 0" eq "$RC" 0
+  expect "launcher now has the version line" eq "$(sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' "$LAUNCHER")" "$LAUNCHER_VERSION_EXPECTED"
+  expect "new launcher has the single-instance logic" has "$LAUNCHER" "closing a running instance"
+  expect "old launcher kept as .prev" has "$LAUNCHER.prev" 'exec "$HOME/.local/share/frame-cord/app/current/frame-cord"'
+  FRAME_CORD_UPDATE=0 "$LAUNCHER" >/dev/null 2>&1
+  expect "refreshed launcher starts the app" eq "$(recorded version)" 1.0.0
+}
+
+# Fake instance: a main process (no --type=) that starts a helper (--type=renderer). On TERM the
+# main takes a second to shut down and then KILLs its helper, like Chromium. Everything is logged
+# to $T/order in the order it happens.
+spawn_instance() {
+  mkdir -p "$APPS/current"
+  cat >"$APPS/current/helper.sh" <<EOF
+#!/usr/bin/env bash
+trap 'echo helper-term >>"$T/order"; exit 0' TERM
+while :; do sleep 0.2; done
+EOF
+  cat >"$APPS/current/main.sh" <<EOF
+#!/usr/bin/env bash
+bash "$APPS/current/helper.sh" --type=renderer </dev/null >/dev/null 2>&1 & H=\$!
+echo \$H >"$T/helper.pid"
+trap 'echo main-term >>"$T/order"; sleep 1; kill -KILL \$H 2>/dev/null; echo main-exit >>"$T/order"; exit 0' TERM
+while :; do sleep 0.2; done
+EOF
+  chmod +x "$APPS/current/helper.sh" "$APPS/current/main.sh"
+  : >"$T/order"
+  setsid bash "$APPS/current/main.sh" </dev/null >/dev/null 2>&1 &
+  MAIN_PID=$!
+  wait_for 5 test -s "$T/helper.pid"; HELPER_PID="$(cat "$T/helper.pid")"
+  sleep 0.5
+}
+
+case_term_main_before_helpers() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  spawn_instance
+  expect "fixtures running" alive "$HELPER_PID"
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "launcher exits 0" eq "$?" 0
+  expect "main got TERM and exited; nothing else was logged" eq "$(tr '\n' ' ' <"$T/order")" "main-term main-exit "
+  expect "helper never got TERM" not_has "$T/order" helper-term
+  expect "main stopped" dead "$MAIN_PID"
+  expect "helper stopped" dead "$HELPER_PID"
+  expect "app started afterwards" eq "$(recorded version)" 1.0.0
+}
+
+case_remove_term_main_before_helpers() {
+  publish 1.0.0
+  installed
+  spawn_instance
+  run_install --remove
+  expect "remove exits 0" eq "$RC" 0
+  expect "main got TERM and exited; nothing else was logged" eq "$(tr '\n' ' ' <"$T/order")" "main-term main-exit "
+  expect "helper never got TERM" not_has "$T/order" helper-term
+  expect "main stopped" dead "$MAIN_PID"
+  expect "helper stopped" dead "$HELPER_PID"
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -951,6 +1042,7 @@ CASES=(
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
+  launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers
 )
 
 FAILED=0 RAN=0

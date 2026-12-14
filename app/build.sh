@@ -76,6 +76,20 @@ echo "==> Building"
 pnpm build
 pnpm electron-builder --linux tar.gz --arm64 --publish never
 
+echo "==> Bundling the installer (the app refreshes an old launcher from it)"
+# Next to the frame-cord binary, as frame-cord-install.sh; see src/main/frameLauncher.ts.
+bundle_tmp=$(mktemp -d)
+for tb in dist/*-arm64.tar.gz; do
+    tar -xzpf "$tb" -C "$bundle_tmp"
+    top=$(find "$bundle_tmp" -mindepth 1 -maxdepth 1 -type d)
+    [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -e "$top/frame-cord" ] || { echo "unexpected tarball layout" >&2; exit 1; }
+    install -m 755 "$here/../tools/install.sh" "$top/frame-cord-install.sh"
+    tar -C "$bundle_tmp" --owner=0 --group=0 -czf "$bundle_tmp/new.tar.gz" "$(basename "$top")"
+    mv "$bundle_tmp/new.tar.gz" "$tb"
+    tar -tzf "$tb" | grep -qx "$(basename "$top")/frame-cord-install.sh" || { echo "installer missing from $tb" >&2; exit 1; }
+done
+rm -rf "$bundle_tmp"
+
 echo "==> vr-probe (SteamVR overlay probe)"
 probe_out=$(mktemp -d)
 probe_rc=0

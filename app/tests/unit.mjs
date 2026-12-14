@@ -1096,6 +1096,77 @@ test("worker: confirm and codec messages carry the stream id; swap progress is r
     eq(w.posted.filter(m => m.frameCordCodec).map(m => m.id), ["B"], "codec message carries the id");
 });
 
+// launcher refresh (frameLauncherCore) and GPU diagnostics summaries
+const LV = n => `#!/usr/bin/env bash\n# frame-cord-launcher-version: ${n}\n# Frame Cord launcher\n`;
+const OLD_EXEC = '#!/usr/bin/env bash\n# Frame Cord launcher (written by install.sh)\nexec "$APP" "$@"\n';
+test("launcher: version line parsing", () => {
+    const c = load();
+    eq(c.parseLauncherVersion(LV(7)), 7, "plain");
+    eq(c.parseLauncherVersion(OLD_EXEC), null, "old launcher has none");
+    eq(c.parseLauncherVersion("echo '# frame-cord-launcher-version: 3'"), null, "must be its own line");
+    eq(c.parseLauncherVersion("# frame-cord-launcher-version: x"), null, "not a number");
+});
+test("launcher: plan - old/missing version is refreshed, current or foreign is left alone", () => {
+    const c = load(), P = c.planLauncherRefresh;
+    eq(P(OLD_EXEC, LV(2), LV(2)).refreshLauncher, { from: 0, to: 2 }, "missing -> 0 -> 2");
+    eq(P(LV(1), LV(2), LV(2)).refreshLauncher, { from: 1, to: 2 }, "lower");
+    eq(P(LV(2), LV(2), LV(2)), { refreshLauncher: null, replaceCopy: false }, "equal: nothing");
+    eq(P(LV(3), LV(2), LV(2)).refreshLauncher, null, "newer launcher kept");
+    eq(P("#!/bin/sh\necho mine\n", LV(2), null), { refreshLauncher: null, replaceCopy: false }, "someone else's file untouched, copy too");
+    eq(P(null, LV(2), LV(1)), { refreshLauncher: null, replaceCopy: false }, "no launcher: nothing");
+    eq(P(LV(2), "no version", null), { refreshLauncher: null, replaceCopy: false }, "bundled without version: nothing");
+    eq(P(LV(2), LV(2), OLD_EXEC).replaceCopy, true, "copy without version line replaced");
+    eq(P(LV(2), LV(2), LV(1)).replaceCopy, true, "lower copy replaced");
+    eq(P(LV(2), LV(2), null).replaceCopy, true, "missing copy created");
+    eq(P(LV(2), LV(2), LV(2)).replaceCopy, false, "current copy kept");
+});
+function launcherHarness(files, over = {}) {
+    const logs = [], wrote = [], ran = [];
+    const c = load();
+    const deps = {
+        platform: "linux", launcherFile: "/l", copyFile: "/c", bundledFile: "/b",
+        read: f => (f in files ? files[f] : null), writeCopy: t => wrote.push(t),
+        runRefresh: done => { ran.push(1); deps.finish = done; }, log: m => logs.push(m), ...over
+    };
+    return { c, deps, logs, wrote, ran, run: () => c.refreshLauncherIfOld(deps) };
+}
+test("launcher: refresh runs detached, logs on completion, copy replaced", () => {
+    const h = launcherHarness({ "/l": OLD_EXEC, "/b": LV(2), "/c": OLD_EXEC });
+    h.run();
+    eq([h.ran.length, h.wrote.length], [1, 1], "ran once, copy written");
+    eq(h.wrote[0], LV(2), "copy is the bundled installer");
+    eq(h.logs.some(l => /launcher refreshed/.test(l)), false, "not logged before it finished (startup is not blocked)");
+    h.deps.finish(0);
+    assert(h.logs.includes("[FrameCord] launcher refreshed v0 -> v2"), "success line: " + h.logs);
+});
+test("launcher: failures are logged, never thrown; other platforms and current installs do nothing", () => {
+    let h = launcherHarness({ "/l": LV(1), "/b": LV(2), "/c": LV(2) });
+    h.run(); h.deps.finish(3);
+    assert(h.logs.some(l => /launcher refresh failed \(v1 -> v2\): exit 3/.test(l)), "exit code logged: " + h.logs);
+    h = launcherHarness({ "/l": LV(1), "/b": LV(2), "/c": LV(2) }, { runRefresh: () => { throw new Error("spawn boom"); } });
+    h.run();
+    assert(h.logs.some(l => /spawn boom/.test(l)), "throwing spawn logged");
+    h = launcherHarness({ "/l": LV(1), "/b": LV(2), "/c": LV(1) }, { writeCopy: () => { throw new Error("disk full"); }, platform: "linux" });
+    h.run(); assert(h.logs.some(l => /disk full/.test(l)) && h.ran.length === 1, "copy failure does not stop the launcher refresh");
+    h = launcherHarness({ "/l": LV(1), "/b": LV(2) }, { platform: "win32" });
+    h.run(); eq([h.ran.length, h.wrote.length, h.logs.length], [0, 0, 0], "win32 untouched");
+    h = launcherHarness({ "/l": LV(2), "/b": LV(2), "/c": LV(2) });
+    h.run(); eq([h.ran.length, h.wrote.length, h.logs.length], [0, 0, 0], "current: untouched");
+});
+test("gpu diagnostics: summary keeps devices and GL/ANGLE lines, trims", () => {
+    const c = load();
+    const info = {
+        gpuDevice: [{ vendorId: 4318, deviceId: 7, vendorString: "Qualcomm", driverVersion: "1.2", active: true, junk: 1 }],
+        auxAttributes: { glImplementationParts: "(gl=egl-angle,angle=vulkan)", glRenderer: "Adreno", unrelated: "x" }
+    };
+    const o = JSON.parse(c.summarizeGpuInfo(info));
+    eq(o.gpuDevice[0], { vendorId: 4318, deviceId: 7, vendorString: "Qualcomm", driverVersion: "1.2", active: true }, "device fields");
+    eq(o.aux, { glImplementationParts: "(gl=egl-angle,angle=vulkan)", glRenderer: "Adreno" }, "aux fields");
+    assert(c.summarizeGpuInfo({ gpuDevice: [{ vendorString: "x".repeat(2000) }] }).length <= 603, "trimmed");
+    eq(JSON.parse(c.summarizeGpuInfo(undefined)), { gpuDevice: [], aux: {} }, "no info");
+    eq(JSON.parse(c.describeChildGone({ type: "GPU", reason: "crashed", exitCode: 5 })), { type: "GPU", reason: "crashed", exitCode: 5 }, "child gone");
+});
+
 // ---- run ---------------------------------------------------------------------------------
 let failed = 0;
 for (const [name, fn] of cases) {

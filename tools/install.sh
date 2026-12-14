@@ -323,6 +323,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
+# frame-cord-launcher-version: 2
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -388,20 +389,46 @@ if command -v flock >/dev/null 2>&1; then
   fi
 fi
 
-# One instance only: a running copy would swallow this launch.
-if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
-  note "closing a running instance"
-  pkill -TERM -u "$(id -u)" -f "$PAT" 2>/dev/null
-  pkill -TERM -u "$(id -u)" -x vesktop 2>/dev/null
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1 || break
+# One instance only: a running copy would swallow this launch. TERM goes to main
+# processes only: Chromium helpers (--type=renderer/gpu/zygote/utility) exit with their
+# main, and killing them first makes the browser process hit a CHECK (SIGTRAP core dump).
+inst_pids() { # inst_pids main|all
+  local p c
+  for p in $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null) $(pgrep -u "$(id -u)" -x vesktop 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    if [ "$1" = main ]; then
+      c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+      [ -n "$c" ] || continue
+      case "$c" in *--type=*) continue ;; esac
+    fi
+    echo "$p"
+  done
+}
+wait_gone() { # wait_gone HALF_SECONDS
+  local i
+  for ((i = 0; i < $1; i++)); do
+    [ -z "$(inst_pids all)" ] && return 0
     sleep 0.5
   done
-  # Still there after ~10 s (ignoring TERM): force it.
-  if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
-    note "old instance ignored TERM, killing it"
-    pkill -KILL -u "$(id -u)" -f "$PAT" 2>/dev/null
-    sleep 0.5
+  return 1
+}
+if [ -n "$(inst_pids all)" ]; then
+  note "closing a running instance"
+  mains="$(inst_pids main)"
+  # shellcheck disable=SC2086
+  [ -z "$mains" ] || kill -TERM $mains 2>/dev/null
+  if ! wait_gone 20; then
+    # Still there after ~10 s: TERM what is left (helpers of a main that died, or a main ignoring TERM).
+    left="$(inst_pids all)"
+    # shellcheck disable=SC2086
+    [ -z "$left" ] || kill -TERM $left 2>/dev/null
+    if ! wait_gone 6; then
+      # Still there: force it.
+      note "old instance ignored TERM, killing it"
+      pkill -KILL -u "$(id -u)" -f "$PAT" 2>/dev/null
+      pkill -KILL -u "$(id -u)" -x vesktop 2>/dev/null
+      sleep 0.5
+    fi
   fi
 fi
 # Nobody is running now: bring the camera back if a dead launcher left the marker.
@@ -565,7 +592,7 @@ entry_target_exists() {
 # Stop the launcher and any running copy of the app, so nothing restarts it or keeps
 # its files open while they are deleted.
 stop_everything() {
-  local pat l r
+  local pat l r mains p c
   rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
   pat="$(rx "$APPS/current/")"
   for l in current previous; do
@@ -579,8 +606,21 @@ stop_everything() {
     sleep 0.5
   done
   pkill -KILL -u "$(id -u)" -f "(^|/)bash $(rx "$BIN")( |\$)" 2>/dev/null
-  pkill -TERM -u "$(id -u)" -f "$pat" 2>/dev/null
+  # Main processes first: Chromium helpers die with their main; TERMing them first makes
+  # the browser process crash (SIGTRAP).
+  mains=""
+  for p in $(pgrep -u "$(id -u)" -f "$pat" 2>/dev/null); do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in ''|*--type=*) ;; *) mains="$mains $p" ;; esac
+  done
+  # shellcheck disable=SC2086
+  [ -z "$mains" ] || kill -TERM $mains 2>/dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    pgrep -u "$(id -u)" -f "$pat" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  pkill -TERM -u "$(id -u)" -f "$pat" 2>/dev/null
+  for _ in 1 2 3 4 5 6; do
     pgrep -u "$(id -u)" -f "$pat" >/dev/null 2>&1 || break
     sleep 0.5
   done

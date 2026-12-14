@@ -71,6 +71,7 @@ applog="$work/home/.local/share/frame-cord/app.log"
 check "app.log written without the launcher" '[ -s "$applog" ]'
 check "app.log has main-process lines" 'grep -q "\] Frame Cord v" "$applog"'
 check "GPU feature status is logged to app.log" 'grep -q "\[FrameCord\] gpu {" "$applog"'
+check "GPU info is logged to app.log" 'grep -q "\[FrameCord\] gpu-info" "$applog"'
 check "power profile is logged (no battery -> full)" 'grep -q "\[FrameCord\] power electron=.* battery=none cap=n/a profile=full" "$applog"'
 check "own data folder (~/.config/frame-cord), not Vesktop's" '[ -d "$work/home/.config/frame-cord/settings" ] && [ ! -e "$work/home/.config/vesktop" ]'
 check "Discord window opened" '[ -n "$page_ws" ]'
