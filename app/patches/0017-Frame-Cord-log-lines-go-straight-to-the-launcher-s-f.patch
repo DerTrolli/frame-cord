@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 01:52:22 +0000
-Subject: [PATCH 17/20] Frame Cord: log lines go straight to the launcher's
+Subject: [PATCH 17/21] Frame Cord: log lines go straight to the launcher's
  file; stall fallback after 5 s
 
 Second bug-hunt pass: with the launcher's --log-file nothing is rotated, so

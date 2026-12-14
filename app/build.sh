@@ -86,7 +86,7 @@ for tb in dist/*-arm64.tar.gz; do
     install -m 755 "$here/../tools/install.sh" "$top/frame-cord-install.sh"
     tar -C "$bundle_tmp" --owner=0 --group=0 -czf "$bundle_tmp/new.tar.gz" "$(basename "$top")"
     mv "$bundle_tmp/new.tar.gz" "$tb"
-    tar -tzf "$tb" | grep -qx "$(basename "$top")/frame-cord-install.sh" || { echo "installer missing from $tb" >&2; exit 1; }
+    tar -tzf "$tb" | grep -x "$(basename "$top")/frame-cord-install.sh" >/dev/null || { echo "installer missing from $tb" >&2; exit 1; }
 done
 rm -rf "$bundle_tmp"
 

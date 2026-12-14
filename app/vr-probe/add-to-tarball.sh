@@ -20,6 +20,6 @@ mv "$work/new.tar.gz" "$tarball"
 
 listing=$(tar -tzf "$tarball")
 for f in $files; do
-    echo "$listing" | grep -qx "$(basename "$top")/$f" || { echo "$f missing from $tarball" >&2; exit 1; }
+    echo "$listing" | grep -x "$(basename "$top")/$f" >/dev/null || { echo "$f missing from $tarball" >&2; exit 1; }
 done
 echo "vr-probe files are in $(basename "$tarball")"

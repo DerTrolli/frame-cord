@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 10:47:06 +0000
+Subject: [PATCH 21/21] Frame Cord: log whether hardware acceleration is
+ enabled and which GPU switches are set
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 63f7be6..a6227e8 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -49,6 +49,17 @@ export function registerFrameInfo() {
+ export function logGpuStatus() {
+     try {
+         console.log("[FrameCord] gpu", JSON.stringify(app.getGPUFeatureStatus()));
++        // why it may be off: our setting/--disable-gpu, or Chromium's own decision
++        console.log(
++            "[FrameCord] gpu-accel",
++            JSON.stringify({
++                enabled: app.isHardwareAccelerationEnabled(),
++                disableGpuArg: process.argv.includes("--disable-gpu"),
++                switches: ["disable-gpu", "use-gl", "use-angle", "ozone-platform", "disable-gpu-compositing"].filter(
++                    s => app.commandLine.hasSwitch(s)
++                )
++            })
++        );
+     } catch (e) {
+         console.log("[FrameCord] gpu status unavailable", String(e));
+     }
