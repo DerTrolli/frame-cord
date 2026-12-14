@@ -150,6 +150,17 @@ mktar() {
 mkdir -p "\$HOME/record"
 { echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
+# Crash on demand: each line of record/crash is used up by one run.
+# A signal name (TRAP, SEGV, TERM) kills the app with it; a number is its exit status.
+if [ -s "\$HOME/record/crash" ]; then
+  how="\$(head -n1 "\$HOME/record/crash")"; sed -i 1d "\$HOME/record/crash"
+  case "\$how" in
+    [0-9]*) exit "\$how" ;;
+    *) trap - "\$how"; kill -s "\$how" \$\$; sleep 5 ;;
+  esac
+fi
+[ -f "\$HOME/record/hang" ] && { echo \$\$ >"\$HOME/record/pid"; exec sleep 30; }
+exit 0
 APP
   chmod +x "$st/vesktop-$ver-arm64/frame-cord"
   [ -z "$marker" ] || echo "$marker" >"$st/vesktop-$ver-arm64/marker"
@@ -558,9 +569,12 @@ case_piped_install() {
   expect "no 'updates are off' note" not_has "$OUT" "automatic updates are off"
   publish 1.1.0
   { cat "$INSTALL"; echo "# newer installer"; } >"$MOCK/install.sh"
+  echo "# stale launcher marker" >>"$LAUNCHER"
   "$LAUNCHER" >/dev/null 2>&1
   settle
   expect "launcher update works after piped install" eq "$(cur)" 1.1.0
+  expect "background update rewrote the launcher" not_has "$LAUNCHER" "stale launcher marker"
+  expect "refreshed launcher has crash recovery" has "$LAUNCHER" "FRAME_CORD_RESTARTS"
   expect "background update refreshed the installer copy" cmp -s "$BASE/install.sh" "$MOCK/install.sh"
 }
 
@@ -578,13 +592,57 @@ case_public_no_token() {
   expect "requests sent without auth" not_has "$MOCK/requests.log" "| auth"
 }
 
+case_crash_restart() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  # Two crashes (SIGTRAP as seen when SteamVR restarts, then exit 1), then a normal exit.
+  mkdir -p "$HOME/record"; printf 'TRAP\n1\n' >"$HOME/record/crash"
+  : >"$HOME/record/count"
+  "$LAUNCHER"; rc=$?
+  expect "launcher exits 0 after recovering" eq "$rc" 0
+  expect "app started three times" eq "$(runs)" 3
+  expect "args kept on restart" eq "$(recorded arg | head -n1)" "--ozone-platform=x11"
+  expect "signal crash logged" has "$BASE/launcher.log" "app died (signal 5); restart 1 of 5"
+  expect "exit-status crash logged" has "$BASE/launcher.log" "app died (exit status 1); restart 2 of 5"
+  expect "normal exit logged" has "$BASE/launcher.log" "app exited normally"
+  # Normal close: no restart.
+  : >"$HOME/record/count"
+  "$LAUNCHER"
+  expect "window close: started once" eq "$(runs)" 1
+  # Killed with TERM (new launch, logout): no restart.
+  : >"$HOME/record/count"; echo TERM >"$HOME/record/crash"
+  "$LAUNCHER"; rc=$?
+  expect "TERM: launcher exits 0" eq "$rc" 0
+  expect "TERM: started once" eq "$(runs)" 1
+  # Crash loop: gives up after FRAME_CORD_RESTARTS restarts with the crash status.
+  : >"$HOME/record/count"; printf 'SEGV\nSEGV\nSEGV\nSEGV\n' >"$HOME/record/crash"
+  FRAME_CORD_RESTARTS=2 "$LAUNCHER"; rc=$?
+  expect "crash loop: 1 start + 2 restarts" eq "$(runs)" 3
+  expect "crash loop: exit status is the crash" eq "$rc" 139
+  expect "crash loop: gave up logged" has "$BASE/launcher.log" "gave up after 2 restarts"
+  # Stopping the launcher stops the app and does not restart it.
+  rm -f "$HOME/record/crash"; : >"$HOME/record/count"; touch "$HOME/record/hang"
+  "$LAUNCHER" & lp=$!
+  started() { [ "$(runs)" -ge 1 ]; }
+  wait_for 5 started; sleep 0.3
+  kill -TERM "$lp"; wait "$lp"; rc=$?
+  expect "stopped launcher exits 0" eq "$rc" 0
+  app_pid="$(cat "$HOME/record/pid")"
+  app_gone() { ! kill -0 "$app_pid" 2>/dev/null; }
+  expect "app was stopped with it" wait_for 5 app_gone
+  expect "stop: started once" eq "$(runs)" 1
+  rm -f "$HOME/record/hang"
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
-  public_no_token stale_vesktop_autostart
+  public_no_token stale_vesktop_autostart crash_restart
 )
 
 FAILED=0 RAN=0

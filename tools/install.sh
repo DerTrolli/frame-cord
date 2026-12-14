@@ -356,16 +356,64 @@ if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
   ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 & ) 2>/dev/null
 fi
 
-note "starting $(basename "$(readlink "$BASE/app/current")")"
-# Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
-[ -f "$BASE/app.log" ] && mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
 # Lower priority (default nice 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
 NICE="${FRAME_CORD_NICE:-5}"
 case "$NICE" in ''|*[!0-9]*) NICE=5 ;; esac
-if [ "$NICE" != 0 ] && command -v nice >/dev/null 2>&1; then
-  exec nice -n "$NICE" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
-fi
-exec "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+run_app() {
+  if [ "$NICE" != 0 ] && command -v nice >/dev/null 2>&1; then
+    exec nice -n "$NICE" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+  else
+    exec "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+  fi
+}
+
+# Crash recovery: if the app dies on its own (a crash such as the SIGTRAP seen
+# when SteamVR restarts), start it again after a short wait. A normal exit
+# (window closed) or a stop request (TERM/INT/HUP, e.g. a new launch or logout)
+# ends the launcher. At most FRAME_CORD_RESTARTS restarts (default 5) in a row;
+# a run that lasted 10 minutes resets the count.
+MAX="${FRAME_CORD_RESTARTS:-5}"
+case "$MAX" in ''|*[!0-9]*) MAX=5 ;; esac
+DELAY="${FRAME_CORD_RESTART_DELAY:-3}"
+case "$DELAY" in ''|*[!0-9.]*) DELAY=3 ;; esac
+STOP=0 CHILD=""
+on_stop() { STOP=1; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null; }
+trap on_stop TERM INT HUP
+tries=0
+while :; do
+  note "starting $(basename "$(readlink "$BASE/app/current")")"
+  # Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
+  [ -f "$BASE/app.log" ] && mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
+  t0="$(date +%s)"
+  # run_app execs, so CHILD is the app itself (via nice) and TERM reaches it.
+  ( run_app "$@" ) &
+  CHILD=$!
+  wait "$CHILD"; rc=$?
+  # wait returns early when a trapped signal arrives; collect the real status.
+  while kill -0 "$CHILD" 2>/dev/null; do wait "$CHILD"; rc=$?; done
+  CHILD=""
+  if [ "$STOP" = 1 ]; then note "stopped"; exit 0; fi
+  case "$rc" in
+    0) note "app exited normally"; exit 0 ;;
+    129|130|143) note "app was asked to stop (status $rc)"; exit 0 ;;
+  esac
+  if [ "$rc" -gt 128 ]; then why="signal $((rc - 128))"; else why="exit status $rc"; fi
+  [ -f "$BASE/app.log" ] && cp -f "$BASE/app.log" "$BASE/app.crash.log" 2>/dev/null
+  [ $(( $(date +%s) - t0 )) -ge 600 ] && tries=0
+  tries=$((tries + 1))
+  if [ "$tries" -gt "$MAX" ]; then
+    note "app died ($why); gave up after $MAX restarts"
+    exit "$rc"
+  fi
+  note "app died ($why); restart $tries of $MAX"
+  # Back off a little more each time (3, 6, 9 ... s) so SteamVR can come back.
+  w="$(awk -v d="$DELAY" -v n="$tries" 'BEGIN { print d * n }')"
+  sleep "$w" & CHILD=$!; wait "$CHILD"; CHILD=""
+  [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
+  # A new launch may have replaced us meanwhile; then leave it be.
+  if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1; then note "another instance is running"; exit 0; fi
+  [ -x "$APP" ] || { note "no installed version at $APP"; exit 1; }
+done
 LAUNCHER
   chmod +x "$BIN.new" && mv -f "$BIN.new" "$BIN"
   say "Wrote launcher $BIN"
@@ -490,6 +538,7 @@ main() {
       --remove) mode=remove ;;
       --no-autostart) autostart=0 ;;
       --background-update) mode=background; QUIET=1 ;;
+      --refresh-launcher) mode=refresh; QUIET=1 ;;
       -h|--help) usage; exit 0 ;;
       *) die "Unknown option: $1 (try --help)" ;;
     esac
@@ -501,6 +550,12 @@ main() {
   [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || say "Warning: this is not an ARM64 system; the release is the ARM64 build."
 
   if [ "$mode" = remove ]; then do_remove; exit 0; fi
+  # Rewrite only the launcher (used after the installer copy was refreshed, so
+  # launcher fixes reach existing installs). Keeps the user's autostart choice.
+  if [ "$mode" = refresh ]; then
+    [ -x "$BIN" ] && write_launcher
+    exit 0
+  fi
 
   mkdir -p "$BASE" "$APPS"
   if have flock; then
@@ -517,7 +572,12 @@ main() {
       log "update check started"
       install_latest 5 background
       # Keep the installer itself current too (fixes reach existing installs)
-      fetch_self 5 && log "installer copy refreshed" || log "installer copy not refreshed"
+      if fetch_self 5; then
+        log "installer copy refreshed"
+        "$SELF_COPY" --refresh-launcher </dev/null >/dev/null 2>&1 && log "launcher refreshed"
+      else
+        log "installer copy not refreshed"
+      fi
       exit 0
       ;;
     rollback) do_rollback; exit 0 ;;

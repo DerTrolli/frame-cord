@@ -20,6 +20,10 @@
 - The gamescope PipeWire node stayed suspended in all snapshots, so game share likely used Chromium's X11 capture, not the portal. To confirm.
 - Vesktop showed a "severely outdated" warning: 1.6.7 was pinned from a stale page; newest is 1.7.2 (27 Nov 2026). Pin bumped; weekly `vesktop-bump` workflow now opens PRs for new releases.
 
+## Frame Cord releases (Dec 14)
+- frame.6 hardware Go Live verified on device: full Beat Saber song at 720p30, streaming ~0.7 core instead of 1.1; renderer still ~53 % of a core (next to slim down).
+- Launcher crash recovery: restarts the app after a crash (e.g. SIGTRAP when SteamVR restarts), with backoff, up to FRAME_CORD_RESTARTS (5) in a row; normal close or TERM ends it. The background update now also rewrites the launcher, so existing installs get launcher fixes.
+
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
 - 20:19 test: with WAYLAND_DISPLAY=gamescope-0 no crash; Vesktop's PipeWire stream connected to the gamescope node (both running). The picker shows only "Discord": the gamescope node is the flat 2D output, not the VR view. The SteamVR virtual camera (v4l2loopback, steamvr-v4l2cam "headset view overlay") does carry the headset view; next is reading its format to fix colours and using it as the Go Live source.

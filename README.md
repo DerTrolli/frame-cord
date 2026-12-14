@@ -15,7 +15,7 @@ Open Konsole in VR (or over remote desktop) and paste:
 curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/install.sh | bash
 ```
 
-This installs the latest release, adds Frame Cord to the menu and to autostart (in place of Vesktop's autostart), and sets up the launcher. The launcher checks for a new release every time it starts and installs it for the next start.
+This installs the latest release, adds Frame Cord to the menu and to autostart (in place of Vesktop's autostart), and sets up the launcher. The launcher checks for a new release every time it starts and installs it for the next start. If Frame Cord crashes (for example when SteamVR restarts), the launcher starts it again after a few seconds, up to 5 times in a row; closing the window still quits it. Set `FRAME_CORD_RESTARTS=0` to turn this off.
 
 - Go back one version: `~/.local/share/frame-cord/install.sh --rollback`
 - Remove everything and restore Vesktop's autostart: `~/.local/share/frame-cord/install.sh --remove`
