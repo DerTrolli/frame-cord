@@ -28,13 +28,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/preload/VesktopNative.ts                  |   9 ++
  .../components/settings/FramePower.tsx        |  46 +++++++
  src/renderer/components/settings/Settings.tsx |  60 +++++----
- src/renderer/frame/power.ts                   |  55 ++++++++
+ src/renderer/frame/power.ts                   |  65 +++++++++
  src/renderer/index.ts                         |   5 +-
  src/shared/IpcEvents.ts                       |   2 +
  src/shared/defaultSettings.ts                 |   3 +-
  src/shared/settings.d.ts                      |   3 +
  static/views/about.html                       |   5 +-
- 15 files changed, 417 insertions(+), 46 deletions(-)
+ 15 files changed, 427 insertions(+), 46 deletions(-)
  create mode 100644 src/main/framePower.ts
  create mode 100644 src/main/framePowerCore.ts
  create mode 100644 src/renderer/components/settings/FramePower.tsx
@@ -605,10 +605,10 @@ index d32e738..6e7d34e 100644
  }
 diff --git a/src/renderer/frame/power.ts b/src/renderer/frame/power.ts
 new file mode 100644
-index 0000000..17ff7f1
+index 0000000..6a74fb9
 --- /dev/null
 +++ b/src/renderer/frame/power.ts
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,65 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -639,10 +639,16 @@ index 0000000..17ff7f1
 +    const el = doc.getElementById(LITE_STYLE_ID);
 +    if (!lite) return void el?.remove();
 +    if (el) return;
++    const parent = doc.head ?? doc.documentElement;
++    if (!parent) {
++        // The renderer code runs before the page has a document element: try again once it does.
++        doc.addEventListener("DOMContentLoaded", () => setLite(current !== "full", doc), { once: true });
++        return;
++    }
 +    const style = doc.createElement("style");
 +    style.id = LITE_STYLE_ID;
 +    style.textContent = LITE_CSS;
-+    (doc.head ?? doc.documentElement).append(style);
++    parent.append(style);
 +}
 +
 +let current: "full" | "lite" | null = null;
@@ -650,7 +656,11 @@ index 0000000..17ff7f1
 +function apply(profile: "full" | "lite", toast: boolean) {
 +    const changed = profile !== current;
 +    current = profile;
-+    setLite(profile === "lite");
++    try {
++        setLite(profile === "lite");
++    } catch (e) {
++        console.error("[FrameCord] power: could not apply the Lite style", e); // never break startup
++    }
 +    if (!changed || !toast) return;
 +    try {
 +        (globalThis as any).Vencord?.Webpack?.Common?.showToast?.(

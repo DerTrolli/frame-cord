@@ -355,6 +355,16 @@ test("lite style: setLite inserts one #frame-cord-lite style, kills animations a
         pw.setLite(false);
     } finally { pw.setLite(false); host.remove(); }
 });
+test("lite style: a page with no document element yet does not throw; the style lands at DOMContentLoaded", () => {
+    const pw = window.pw;
+    const doc = document.implementation.createHTMLDocument("x");
+    doc.removeChild(doc.documentElement);
+    eq(doc.documentElement, null, "empty document like at renderer start");
+    pw.setLite(true, doc); // used to throw "Cannot read properties of null (reading 'append')"
+    doc.appendChild(doc.createElement("html")).appendChild(doc.createElement("head"));
+    doc.dispatchEvent(new Event("DOMContentLoaded"));
+    eq(doc.querySelectorAll("#frame-cord-lite").length, 1, "style added once the page exists");
+});
 test("lite style: nothing is injected off the Frame at import (no listeners, no style)", () => {
     eq(document.getElementById("frame-cord-lite"), null, "no style");
 });
