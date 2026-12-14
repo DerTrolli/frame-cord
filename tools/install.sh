@@ -323,7 +323,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 3
+# frame-cord-launcher-version: 4
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -370,7 +370,26 @@ restore_camera() {
   fi
   rm -f "$CAM_MARKER"
 }
-trap restore_camera EXIT
+TIMER=""
+on_exit() { [ -n "$TIMER" ] && kill "$TIMER" 2>/dev/null; restore_camera; }
+trap on_exit EXIT
+
+# Started outside the desktop session (e.g. over SSH): borrow the session's display variables
+# from the systemd user manager, so the app finds the screen and knows it runs in gamescope.
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && command -v systemctl >/dev/null 2>&1; then
+  while IFS='=' read -r k v; do
+    case "$k" in
+      DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)
+        [ -n "$(printenv "$k")" ] || export "$k=$v" ;;
+    esac
+  done < <($TO systemctl --user show-environment 2>/dev/null)
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && note "no display in this shell: using the desktop session's (DISPLAY=${DISPLAY:-} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-})"
+fi
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  note "no display found, not starting"
+  echo "Frame Cord needs a display: start it from the Frame's desktop or set DISPLAY." >&2
+  exit 1
+fi
 
 if [ ! -x "$APP" ]; then
   note "no installed version at $APP"
@@ -462,6 +481,16 @@ case "$DELAY" in ''|*[!0-9.]*) DELAY=3 ;; esac
 STOP=0 CHILD=""
 on_stop() { STOP=1; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null; }
 trap on_stop TERM INT HUP
+# Time box for tests (FRAME_CORD_STOP_AFTER=seconds): stop the app the normal way (TERM to the
+# main process only) once the time is up, so a test run always ends by itself.
+case "${FRAME_CORD_STOP_AFTER:-}" in
+  ''|*[!0-9]*) ;;
+  *)
+    note "time box: stopping after ${FRAME_CORD_STOP_AFTER} s"
+    ( sleep "$FRAME_CORD_STOP_AFTER"; kill -TERM $$ 2>/dev/null ) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+    TIMER=$!
+    ;;
+esac
 tries=0
 while :; do
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
@@ -535,9 +564,18 @@ desktop_exec() {
   printf '%s' "$s"
 }
 
+# The app ships frame-cord.png next to its binary; install it as a themed icon so menus,
+# Steam and gamescope can show it (Icon=frame-cord).
+install_icon() {
+  local src="$APPS/current/frame-cord.png" dir="$HOME/.local/share/icons/hicolor/256x256/apps"
+  [ -f "$src" ] || return 0
+  mkdir -p "$dir" && cp -f "$src" "$dir/frame-cord.png.new" && mv -f "$dir/frame-cord.png.new" "$dir/frame-cord.png"
+}
+
 write_entries() {
-  local autostart="$1" exec_line
+  local autostart="$1" exec_line icon=discord
   exec_line="$(desktop_exec "$BIN")"
+  install_icon && [ -f "$HOME/.local/share/icons/hicolor/256x256/apps/frame-cord.png" ] && icon=frame-cord
   mkdir -p "$(dirname "$MENU_FILE")"
   cat >"$MENU_FILE.new" <<DESK
 [Desktop Entry]
@@ -545,7 +583,8 @@ Type=Application
 Name=Frame Cord
 Comment=Discord for Steam Frame
 Exec=$exec_line
-Icon=discord
+Icon=$icon
+StartupWMClass=frame-cord
 Terminal=false
 Categories=Network;InstantMessaging;
 DESK
@@ -558,6 +597,8 @@ DESK
 Type=Application
 Name=Frame Cord
 Exec=$exec_line
+Icon=$icon
+StartupWMClass=frame-cord
 Terminal=false
 X-GNOME-Autostart-enabled=true
 DESK
@@ -642,7 +683,7 @@ do_remove() {
   if [ -e "$BASE/camera-stopped" ] && have systemctl; then
     systemctl --user start steamvr-v4l2cam >/dev/null 2>&1 || true
   fi
-  rm -f "$BIN" "$BIN.prev" "$BIN.new" "$MENU_FILE" "$MENU_FILE.new" "$AUTOSTART_FILE" "$AUTOSTART_FILE.new"
+  rm -f "$BIN" "$BIN.prev" "$BIN.new" "$MENU_FILE" "$MENU_FILE.new" "$AUTOSTART_FILE" "$AUTOSTART_FILE.new" "$HOME/.local/share/icons/hicolor/256x256/apps/frame-cord.png"
   rm -rf "$BASE"
   if [ -f "$OLD_AUTOSTART_BACKUP" ]; then
     if entry_target_exists "$OLD_AUTOSTART_BACKUP"; then
@@ -725,8 +766,12 @@ main() {
   # launcher fixes reach existing installs). Keeps the user's autostart choice.
   if [ "$mode" = refresh ]; then
     [ -x "$BIN" ] || exit 0
-    write_launcher
-    exit $?
+    write_launcher || exit $?
+    # Menu entry and icon too (keeps the autostart choice); old entries had no own icon.
+    if [ -f "$MENU_FILE" ]; then
+      if [ -f "$AUTOSTART_FILE" ]; then write_entries 1 >/dev/null; else write_entries 0 >/dev/null; fi
+    fi
+    exit 0
   fi
 
   mkdir -p "$BASE" "$APPS"

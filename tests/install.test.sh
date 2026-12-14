@@ -148,7 +148,7 @@ mktar() {
   cat >"$st/vesktop-$ver-arm64/frame-cord" <<APP
 #!/usr/bin/env bash
 mkdir -p "\$HOME/record"
-{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
+{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
 # Crash on demand: each line of record/crash is used up by one run.
 # A signal name (TRAP, SEGV, TERM) kills the app with it; a number is its exit status.
@@ -163,6 +163,7 @@ fi
 exit 0
 APP
   chmod +x "$st/vesktop-$ver-arm64/frame-cord"
+  printf 'PNGFAKE' >"$st/vesktop-$ver-arm64/frame-cord.png"
   [ -z "$marker" ] || echo "$marker" >"$st/vesktop-$ver-arm64/marker"
   tar -czf "$out/frame-cord-$ver-arm64.tar.gz" -C "$st" "vesktop-$ver-arm64"
   rm -rf "$st"
@@ -194,6 +195,7 @@ newenv() {
   unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR
   export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
   export PATH="$ROOT/shims:$REAL_PATH"
+  export DISPLAY=:99; unset WAYLAND_DISPLAY XDG_CURRENT_DESKTOP FRAME_CORD_STOP_AFTER
   BASE="$HOME/.local/share/frame-cord"
   APPS="$BASE/app"
   LAUNCHER="$HOME/.local/bin/frame-cord"
@@ -955,8 +957,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=3
-LAUNCHER_SHA_EXPECTED=42e831adb4eea0669ae2d188c0a8b5913eff3572cd9a27a0bdde855f9457ce04
+LAUNCHER_VERSION_EXPECTED=4
+LAUNCHER_SHA_EXPECTED=6f9ae573b273f00085f8f03181edc763745cf57f3ad8d28f67c5523afc506f32
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1039,6 +1041,74 @@ case_remove_term_main_before_helpers() {
   expect "helper stopped" dead "$HELPER_PID"
 }
 
+case_session_env_and_time_box() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  mkdir -p "$HOME/shim" "$HOME/record"
+  cat >"$HOME/shim/systemctl" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >>"$HOME/record/systemctl"
+if [ "$*" = "--user show-environment" ]; then
+  [ -f "$HOME/record/no-session" ] && exit 0
+  printf 'HOME=/elsewhere\nDISPLAY=:0\nXDG_CURRENT_DESKTOP=gamescope\nXAUTHORITY=/tmp/xauth\n'
+fi
+exit 0
+SHIM
+  chmod +x "$HOME/shim/systemctl"
+  export PATH="$HOME/shim:$PATH"
+  # From an SSH shell: no DISPLAY -> the session's variables are used (only the listed ones).
+  ( unset DISPLAY; "$LAUNCHER" ); rc=$?
+  expect "starts with the borrowed session env" eq "$rc" 0
+  expect "app got the session DISPLAY" eq "$(recorded display)" ":0"
+  expect "app knows it runs in gamescope" eq "$(recorded desktop)" gamescope
+  expect "HOME is not taken from the session" eq "$(recorded version)" 1.0.0
+  expect "borrowing is logged" has "$BASE/launcher.log" "using the desktop session's (DISPLAY=:0 XDG_CURRENT_DESKTOP=gamescope)"
+  # Our own DISPLAY wins over the session's.
+  "$LAUNCHER"; expect "own DISPLAY kept" eq "$(recorded display)" ":99"
+  # No display anywhere: a clear error instead of a crash loop.
+  touch "$HOME/record/no-session"; : >"$HOME/record/count"
+  ( unset DISPLAY; "$LAUNCHER" ) 2>"$T/err"; rc=$?
+  expect "no display: exit 1" eq "$rc" 1
+  expect "no display: app not started" eq "$(runs | tr -d ' ')" 0
+  expect "no display: says why" has "$T/err" "needs a display"
+  rm -f "$HOME/record/no-session"
+  # Time box: the app is stopped the normal way after N seconds, launcher exits 0.
+  touch "$HOME/record/hang"; rm -f "$HOME/record/pid"
+  s0=$(date +%s)
+  FRAME_CORD_STOP_AFTER=2 "$LAUNCHER"; rc=$?
+  took=$(( $(date +%s) - s0 ))
+  expect "time box: launcher exits 0" eq "$rc" 0
+  expect "time box: ended after ~2 s (took ${took}s)" test "$took" -ge 2 -a "$took" -le 6
+  app_pid="$(cat "$HOME/record/pid" 2>/dev/null)"
+  gone() { ! kill -0 "$app_pid" 2>/dev/null; }
+  expect "time box: app stopped" wait_for 3 gone
+  expect "time box: logged" has "$BASE/launcher.log" "time box: stopping after 2 s"
+  expect "time box: not treated as a crash" not_has "$BASE/launcher.log" "restart 1 of"
+  rm -f "$HOME/record/hang"
+  unset FRAME_CORD_UPDATE
+}
+
+case_icon_and_entries() {
+  publish 1.0.0
+  installed
+  local icon="$HOME/.local/share/icons/hicolor/256x256/apps/frame-cord.png"
+  expect "icon installed" eq "$(cat "$icon" 2>/dev/null)" PNGFAKE
+  expect "menu entry uses the own icon" has "$HOME/.local/share/applications/frame-cord.desktop" "Icon=frame-cord"
+  expect "menu entry has StartupWMClass" has "$HOME/.local/share/applications/frame-cord.desktop" "StartupWMClass=frame-cord"
+  expect "autostart entry uses the own icon" has "$HOME/.config/autostart/frame-cord.desktop" "Icon=frame-cord"
+  # An old install (Icon=discord, no icon file) is fixed by --refresh-launcher, autostart choice kept.
+  rm -f "$icon" "$HOME/.config/autostart/frame-cord.desktop"
+  sed -i 's/^Icon=.*/Icon=discord/; /^StartupWMClass=/d' "$HOME/.local/share/applications/frame-cord.desktop"
+  bash "$BASE/install.sh" --refresh-launcher >/dev/null 2>&1; rc=$?
+  expect "refresh exits 0" eq "$rc" 0
+  expect "refresh: icon installed" test -f "$icon"
+  expect "refresh: entry fixed" has "$HOME/.local/share/applications/frame-cord.desktop" "Icon=frame-cord"
+  expect "refresh: autostart stays off" absent "$HOME/.config/autostart/frame-cord.desktop"
+  bash "$INSTALL" --remove >/dev/null 2>&1
+  expect "remove deletes the icon" absent "$icon"
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1048,7 +1118,7 @@ CASES=(
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
-  launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers
+  launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )
 
 FAILED=0 RAN=0

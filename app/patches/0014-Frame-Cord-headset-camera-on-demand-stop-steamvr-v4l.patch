@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 00:40:40 +0000
-Subject: [PATCH 14/26] Frame Cord: headset camera on demand (stop
+Subject: [PATCH 14/27] Frame Cord: headset camera on demand (stop
  steamvr-v4l2cam while unused)
 
 Stops the SteamVR camera feed while nothing uses it (about 14% CPU), starts it for

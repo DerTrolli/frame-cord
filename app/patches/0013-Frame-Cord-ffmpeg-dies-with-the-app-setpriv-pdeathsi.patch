@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 00:40:39 +0000
-Subject: [PATCH 13/26] Frame Cord: ffmpeg dies with the app (setpriv
+Subject: [PATCH 13/27] Frame Cord: ffmpeg dies with the app (setpriv
  --pdeathsig, own process group, killed on quit)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
