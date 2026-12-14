@@ -1,0 +1,790 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 11:41:59 +0000
+Subject: [PATCH 24/24] Frame Cord: SteamVR overlay phase 1, Electron side
+ (offscreen page to shared memory, input from the overlay, helper supervision;
+ opt-in FRAME_CORD_OVERLAY=1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts            |  14 ++
+ src/main/frameOverlay.ts     | 425 +++++++++++++++++++++++++++++++++++
+ src/main/frameOverlayCore.ts | 235 +++++++++++++++++++
+ src/main/main.ts             |   3 +
+ src/main/mainWindow.ts       |  11 +-
+ 5 files changed, 686 insertions(+), 2 deletions(-)
+ create mode 100644 src/main/frameOverlay.ts
+ create mode 100644 src/main/frameOverlayCore.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 5d3fb70..24a921f 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -6,10 +6,13 @@
+ 
+ // Frame Cord main process bits that differ from upstream Vesktop.
+ 
++import { existsSync } from "fs";
++
+ import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { describeChildGone, summarizeGpuInfo } from "./frameLogCore";
++import { overlayEnabled, overlayHelperPath } from "./frameOverlayCore";
+ import { handle, handleSync } from "./utils/ipcWrappers";
+ 
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+@@ -21,6 +24,17 @@ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURR
+  */
+ export const LEAN = process.env.FRAME_CORD_LEAN ? process.env.FRAME_CORD_LEAN !== "0" : IS_GAMESCOPE;
+ 
++/**
++ * SteamVR overlay (phase 1, opt-in): Discord is rendered offscreen into a dashboard overlay by the
++ * fc-overlay helper. Needs gamescope, FRAME_CORD_OVERLAY=1 and the helper next to the app binary
++ * (FRAME_CORD_OVERLAY_BIN overrides the path). Without those nothing changes.
++ */
++export const OVERLAY = overlayEnabled(
++    IS_GAMESCOPE,
++    process.env,
++    existsSync(overlayHelperPath(process.env, process.execPath))
++);
++
+ export const LEAN_DISABLED_FEATURES = [
+     // keeps an idle renderer process around for faster navigation (~40-80 MB)
+     "SpareRendererForSitePerProcess",
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+new file mode 100644
+index 0000000..abcc6a0
+--- /dev/null
++++ b/src/main/frameOverlay.ts
+@@ -0,0 +1,425 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// SteamVR overlay (phase 1), the Electron side. Discord runs in an offscreen window; every paint is
++// copied into a shared memory file and announced over a Unix socket to the fc-overlay helper
++// (app/fc-overlay), which uploads it as the texture of a dashboard overlay and sends back the
++// overlay's mouse/scroll/visibility events. Opt-in: gamescope + FRAME_CORD_OVERLAY=1 + helper present.
++// This file has no dependency on the rest of the app, so the end-to-end test loads it on its own.
++
++import { ChildProcess, spawn } from "child_process";
++import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeSync } from "fs";
++import { createServer, Server, Socket } from "net";
++
++import { app, NativeImage, WebContents } from "electron";
++
++import {
++    backoffMs,
++    encodeFrameHeader,
++    encodeShmHeader,
++    FRAME_HEADER_OFFSET,
++    frameLine,
++    HEALTHY_RUN_MS,
++    HelperMessage,
++    InputMapper,
++    isPermanentFailure,
++    LineParser,
++    OVERLAY_FPS,
++    OVERLAY_HEIGHT,
++    OVERLAY_WIDTH,
++    overlayHelperPath,
++    overlayPaths,
++    QUIT_LINE,
++    shmSize,
++    slotOffset
++} from "./frameOverlayCore";
++
++export interface FrameOverlayOptions {
++    helper: string;
++    socketPath: string;
++    shmPath: string;
++    width?: number;
++    height?: number;
++    fps?: number;
++    /** Extra environment for the helper (tests point it at the mock). */
++    helperEnv?: NodeJS.ProcessEnv;
++    helperArgs?: string[];
++    /** Restart delays in ms, indexed by consecutive failures (tests use short ones). */
++    backoff?: number[];
++    scrollPx?: number;
++    log?: (msg: string) => void;
++}
++
++export interface OverlayStatus {
++    connected: boolean;
++    visible: boolean;
++    painting: boolean;
++    framesSent: number;
++    framesSkipped: number;
++    helperPid: number | null;
++    starts: number;
++    gaveUp: boolean;
++}
++
++export class FrameOverlay {
++    private readonly w: number;
++    private readonly h: number;
++    private readonly fps: number;
++    private readonly log: (msg: string) => void;
++    private readonly input: InputMapper;
++    private server: Server | null = null;
++    private conn: Socket | null = null;
++    private child: ChildProcess | null = null;
++    private shmFd = -1;
++    private stopping = false;
++    private restartTimer: NodeJS.Timeout | null = null;
++    private failures = 0;
++    private startedAt = 0;
++    private counter = 0;
++    private connected = false; // got "hello" from the current helper
++    private visible = false;
++    private painting = true; // OSR windows start out painting
++    private firstFrameSent = false;
++    private sizeWarned = false;
++    private repaintTimers: NodeJS.Timeout[] = [];
++    private starts = 0;
++    private framesSent = 0;
++    private framesSkipped = 0;
++    private gaveUp = false;
++    private readonly onPaint = (_e: unknown, dirty: Electron.Rectangle, image: NativeImage) => this.paint(dirty, image);
++
++    constructor(
++        private readonly wc: WebContents,
++        private readonly o: FrameOverlayOptions
++    ) {
++        this.w = o.width ?? OVERLAY_WIDTH;
++        this.h = o.height ?? OVERLAY_HEIGHT;
++        this.fps = o.fps ?? OVERLAY_FPS;
++        this.log = o.log ?? (m => console.log("[FrameCord] overlay:", m));
++        this.input = new InputMapper(Date.now, o.scrollPx);
++    }
++
++    status(): OverlayStatus {
++        return {
++            connected: this.connected,
++            visible: this.visible,
++            painting: this.painting,
++            framesSent: this.framesSent,
++            framesSkipped: this.framesSkipped,
++            helperPid: this.child?.pid ?? null,
++            starts: this.starts,
++            gaveUp: this.gaveUp
++        };
++    }
++
++    async start() {
++        this.stopping = false;
++        rmSync(this.o.shmPath, { force: true });
++        this.shmFd = openSync(this.o.shmPath, "w+", 0o600);
++        ftruncateSync(this.shmFd, shmSize(this.w, this.h));
++        writeSync(this.shmFd, encodeShmHeader(this.w, this.h), 0, 64, 0);
++
++        rmSync(this.o.socketPath, { force: true });
++        this.server = createServer(c => this.accept(c));
++        await new Promise<void>((resolve, reject) => {
++            this.server!.once("error", reject);
++            this.server!.listen(this.o.socketPath, () => resolve());
++        });
++        try {
++            chmodSync(this.o.socketPath, 0o600);
++        } catch {}
++
++        this.wc.on("paint", this.onPaint as any);
++        this.wc.setFrameRate(this.fps);
++        this.setPainting(false); // nobody to show it to until the helper says hello
++        this.spawnHelper();
++    }
++
++    /**
++     * Synchronous part of stop(): tells the helper to leave (it hides, clears, destroys and calls
++     * VR_Shutdown on its own, also if we exit right away) and removes the socket and shared memory.
++     */
++    stopNow() {
++        this.stopping = true;
++        if (this.restartTimer) clearTimeout(this.restartTimer);
++        this.restartTimer = null;
++        for (const t of this.repaintTimers) clearTimeout(t);
++        try {
++            this.wc.removeListener("paint", this.onPaint as any);
++        } catch {}
++        try {
++            this.conn?.write(QUIT_LINE);
++            this.conn?.end();
++        } catch {}
++        this.connected = false;
++        try {
++            this.server?.close();
++        } catch {}
++        this.server = null;
++        rmSync(this.o.socketPath, { force: true });
++        if (this.shmFd >= 0) closeSync(this.shmFd);
++        this.shmFd = -1;
++        rmSync(this.o.shmPath, { force: true });
++    }
++
++    /** stopNow() and wait for the helper to be gone (killed after timeoutMs). */
++    async stop(timeoutMs = 3000) {
++        const { child } = this;
++        const exited =
++            child && child.exitCode === null && child.signalCode === null
++                ? new Promise<void>(r => child.once("exit", () => r()))
++                : null;
++        this.stopNow();
++        if (child && exited) {
++            let t: NodeJS.Timeout | undefined;
++            const timeout = new Promise<void>(r => (t = setTimeout(r, timeoutMs)));
++            await Promise.race([exited, timeout]);
++            clearTimeout(t);
++            if (child.exitCode === null && child.signalCode === null) {
++                this.log("helper did not exit in time, killing it");
++                child.kill("SIGKILL");
++            }
++        }
++        try {
++            this.conn?.destroy();
++        } catch {}
++        // leave the page painting normally in case the window outlives us
++        this.setPainting(true);
++    }
++
++    // ---- helper process ----------------------------------------------------------------------
++
++    private spawnHelper() {
++        if (this.stopping || this.gaveUp) return;
++        this.starts++;
++        this.startedAt = Date.now();
++        const size = `${this.w}x${this.h}`;
++        const args = [
++            "--socket",
++            this.o.socketPath,
++            "--shm",
++            this.o.shmPath,
++            "--size",
++            size,
++            ...(this.o.helperArgs ?? [])
++        ];
++        let child: ChildProcess;
++        try {
++            child = spawn(this.o.helper, args, {
++                stdio: ["ignore", "pipe", "pipe"],
++                env: { ...process.env, ...this.o.helperEnv }
++            });
++        } catch (e) {
++            this.log(`cannot start ${this.o.helper}: ${String(e)}`);
++            this.scheduleRestart(null);
++            return;
++        }
++        this.child = child;
++        const lines = (d: Buffer) => {
++            for (const l of d.toString().split("\n")) if (l.trim()) this.log(`helper: ${l.trim()}`);
++        };
++        child.stdout?.on("data", lines);
++        child.stderr?.on("data", lines);
++        child.on("error", e => {
++            this.log(`helper error: ${String(e)}`);
++        });
++        child.on("exit", (code, signal) => {
++            if (this.child !== child) return;
++            this.log(`helper exited (code ${code}, signal ${signal})`);
++            this.child = null;
++            this.helperGone();
++            if (!this.stopping) this.scheduleRestart(code);
++        });
++    }
++
++    private scheduleRestart(code: number | null) {
++        if (this.stopping) return;
++        if (isPermanentFailure(code)) {
++            this.gaveUp = true;
++            this.log(`not restarting the helper (exit code ${code} cannot be fixed by a restart)`);
++            return;
++        }
++        if (Date.now() - this.startedAt > HEALTHY_RUN_MS) this.failures = 0;
++        this.failures++;
++        const delay = backoffMs(this.failures, this.o.backoff);
++        this.log(`restarting the helper in ${delay} ms (failure ${this.failures})`);
++        this.restartTimer = setTimeout(() => {
++            this.restartTimer = null;
++            this.spawnHelper();
++        }, delay);
++        this.restartTimer.unref?.();
++    }
++
++    /** The socket (or the helper) went away: nothing to show to, stop painting. */
++    private helperGone() {
++        this.connected = false;
++        this.visible = false;
++        try {
++            this.conn?.destroy();
++        } catch {}
++        this.conn = null;
++        this.setPainting(false);
++    }
++
++    private accept(c: Socket) {
++        if (this.conn) {
++            try {
++                this.conn.destroy();
++            } catch {}
++        }
++        this.conn = c;
++        const parser = new LineParser(m => this.onMessage(m));
++        c.on("data", d => parser.push(d));
++        c.on("error", () => {});
++        c.on("close", () => {
++            if (this.conn === c) {
++                this.conn = null;
++                this.connected = false;
++                this.visible = false;
++                this.setPainting(false);
++            }
++        });
++    }
++
++    // ---- messages from the helper ------------------------------------------------------------
++
++    private onMessage(m: HelperMessage) {
++        switch (m.t) {
++            case "hello":
++                this.connected = true;
++                this.visible = false;
++                this.firstFrameSent = false;
++                this.log(`helper ready (pid ${m.pid}, ${m.w}x${m.h})`);
++                // paint until the first frame is out so that the overlay has a texture, then wait for "visible"
++                this.setPainting(true);
++                this.fullRepaint();
++                break;
++            case "visible":
++                this.visible = !!m.v;
++                this.log(`dashboard ${this.visible ? "shown" : "hidden"}`);
++                this.setPainting(this.visible || !this.firstFrameSent);
++                if (this.visible) this.fullRepaint();
++                break;
++            case "mouse":
++            case "scroll":
++                this.sendInput(m);
++                break;
++            case "error":
++                this.log(`helper reports error ${m.code}: ${m.msg}`);
++                break;
++        }
++    }
++
++    /**
++     * After painting was stopped, Chromium's software bitmap can still be blank in the parts that
++     * did not change, so ask for complete frames a few times (now, and once the page has settled).
++     */
++    private fullRepaint() {
++        for (const t of this.repaintTimers) clearTimeout(t);
++        this.repaintTimers = [150, 600].map(ms =>
++            setTimeout(() => {
++                if (this.painting) this.wc.invalidate();
++            }, ms)
++        );
++        for (const t of this.repaintTimers) t.unref?.();
++        this.wc.invalidate();
++    }
++
++    private sendInput(m: HelperMessage) {
++        try {
++            const events = this.input.map(m);
++            if (events.length && m.t === "mouse" && m.k === "down") this.wc.focus();
++            for (const e of events) this.wc.sendInputEvent(e as any);
++        } catch (e) {
++            this.log(`input failed: ${String(e)}`);
++        }
++    }
++
++    private setPainting(on: boolean) {
++        if (this.painting === on) return;
++        this.painting = on;
++        try {
++            if (on) {
++                this.wc.startPainting();
++                this.wc.setFrameRate(this.fps);
++            } else this.wc.stopPainting();
++        } catch (e) {
++            this.log(`start/stopPainting failed: ${String(e)}`);
++        }
++    }
++
++    // ---- frames ------------------------------------------------------------------------------
++
++    private paint(dirty: Electron.Rectangle, image: NativeImage) {
++        if (!this.connected || !this.conn || this.shmFd < 0) {
++            this.framesSkipped++;
++            return;
++        }
++        const size = image.getSize();
++        const bitmap = image.toBitmap(); // BGRA, size.width * size.height * 4
++        if ((size.width !== this.w || size.height !== this.h) && !this.sizeWarned) {
++            this.sizeWarned = true;
++            this.log(
++                `page paints ${size.width}x${size.height}, overlay is ${this.w}x${this.h}: copying the overlapping part`
++            );
++        }
++        const slot = (this.counter + 1) & 1; // the slot the helper is not reading
++        const base = slotOffset(slot, this.w, this.h);
++        try {
++            if (size.width === this.w && size.height === this.h) {
++                writeSync(this.shmFd, bitmap, 0, bitmap.length, base);
++            } else {
++                const cols = Math.min(size.width, this.w);
++                for (let y = 0; y < Math.min(size.height, this.h); y++)
++                    writeSync(this.shmFd, bitmap, y * size.width * 4, cols * 4, base + y * this.w * 4);
++            }
++            const x = Math.max(0, Math.min(dirty.x, this.w));
++            const y = Math.max(0, Math.min(dirty.y, this.h));
++            const rect = {
++                x,
++                y,
++                w: Math.max(0, Math.min(dirty.width, this.w - x)),
++                h: Math.max(0, Math.min(dirty.height, this.h - y))
++            };
++            if (rect.w === 0 || rect.h === 0) Object.assign(rect, { x: 0, y: 0, w: this.w, h: this.h });
++            this.counter++;
++            writeSync(this.shmFd, encodeFrameHeader(this.counter, slot, rect), 0, 32, FRAME_HEADER_OFFSET);
++            this.conn.write(frameLine(this.counter, slot, rect));
++            this.framesSent++;
++        } catch (e) {
++            this.log(`frame copy failed: ${String(e)}`);
++            return;
++        }
++        if (!this.firstFrameSent) {
++            this.firstFrameSent = true;
++            this.setPainting(this.visible);
++        }
++    }
++}
++
++// ---- wiring for the real app ----------------------------------------------------------------
++
++let instance: FrameOverlay | null = null;
++
++/** Starts the overlay for the main window (once). Never throws. */
++export function startFrameOverlay(wc: WebContents) {
++    if (instance) return;
++    try {
++        const paths = overlayPaths(process.env, process.getuid?.() ?? 0);
++        const scroll = Number(process.env.FRAME_CORD_OVERLAY_SCROLL);
++        const overlay = (instance = new FrameOverlay(wc, {
++            helper: overlayHelperPath(process.env, process.execPath),
++            socketPath: paths.socket,
++            shmPath: paths.shm,
++            scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined
++        }));
++        overlay.start().catch(e => console.error("[FrameCord] overlay: start failed", e));
++        // let the helper leave SteamVR cleanly; it finishes that on its own if we are gone first
++        app.on("will-quit", () => overlay.stopNow());
++    } catch (e) {
++        console.error("[FrameCord] overlay: setup failed", e);
++    }
++}
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+new file mode 100644
+index 0000000..a9b96a4
+--- /dev/null
++++ b/src/main/frameOverlayCore.ts
+@@ -0,0 +1,235 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// SteamVR overlay (phase 1), pure parts: when it is on, the shared memory layout shared with the
++// fc-overlay helper (app/fc-overlay/src/fc-overlay.cpp, HDR_*), the JSON line protocol, the
++// restart backoff and the mapping from overlay input to webContents.sendInputEvent. No Electron
++// imports, so everything here is unit tested in plain Node.
++
++import { join } from "path";
++
++export const OVERLAY_WIDTH = 1280;
++export const OVERLAY_HEIGHT = 800;
++export const OVERLAY_FPS = 30;
++
++/** Opt-in for this phase: only in gamescope, only with FRAME_CORD_OVERLAY=1 and when the helper binary exists. */
++export function overlayEnabled(isGamescope: boolean, env: NodeJS.ProcessEnv, helperExists: boolean) {
++    return isGamescope && env.FRAME_CORD_OVERLAY === "1" && helperExists;
++}
++
++/** fc-overlay sits next to the app binary (see app/fc-overlay/add-to-tarball.sh). */
++export function overlayHelperPath(env: NodeJS.ProcessEnv, execPath: string) {
++    return env.FRAME_CORD_OVERLAY_BIN || join(execPath.replace(/[^/]*$/, ""), "fc-overlay");
++}
++
++export function overlayPaths(env: NodeJS.ProcessEnv, uid: number) {
++    const runtime = env.XDG_RUNTIME_DIR || "/tmp";
++    return {
++        socket: env.FRAME_CORD_OVERLAY_SOCKET || join(runtime, `frame-cord-overlay-${uid}.sock`),
++        shm: env.FRAME_CORD_OVERLAY_SHM || `/dev/shm/frame-cord-overlay-${uid}`
++    };
++}
++
++/** The window is a fixed 1280x800 offscreen page that the overlay shows (no flat window in gamescope). */
++export function applyOverlayWindowOptions<
++    T extends { webPreferences?: any; width?: number; height?: number; x?: number; y?: number }
++>(options: T): T {
++    options.webPreferences = { ...options.webPreferences, offscreen: true };
++    options.width = OVERLAY_WIDTH;
++    options.height = OVERLAY_HEIGHT;
++    delete options.x;
++    delete options.y;
++    Object.assign(options, { show: false, frame: false, resizable: false, useContentSize: true, transparent: false });
++    return options;
++}
++
++// ---- shared memory layout (little endian) ---------------------------------------------------------
++
++export const SHM_MAGIC = "FCOV";
++export const SHM_VERSION = 1;
++/** Frames start here; the header itself is the first 64 bytes. */
++export const SHM_HEADER_SIZE = 4096;
++export const SHM_SLOTS = 2;
++const OFF_COUNTER = 24;
++
++export const shmStride = (width: number) => width * 4;
++export const shmSize = (width: number, height: number) => SHM_HEADER_SIZE + SHM_SLOTS * shmStride(width) * height;
++export const slotOffset = (slot: number, width: number, height: number) =>
++    SHM_HEADER_SIZE + slot * shmStride(width) * height;
++
++export interface Rect {
++    x: number;
++    y: number;
++    w: number;
++    h: number;
++}
++
++/** Header written once when the file is created (frame counter 0 = no frame yet). */
++export function encodeShmHeader(width: number, height: number) {
++    const b = Buffer.alloc(64);
++    b.write(SHM_MAGIC, 0, "latin1");
++    b.writeUInt32LE(SHM_VERSION, 4);
++    b.writeUInt32LE(width, 8);
++    b.writeUInt32LE(height, 12);
++    b.writeUInt32LE(shmStride(width), 16);
++    b.writeUInt32LE(SHM_SLOTS, 20);
++    return b;
++}
++
++/** Bytes 24..55 of the header: frame counter, ready slot, dirty rectangle. Written after the pixels. */
++export function encodeFrameHeader(counter: number, slot: number, dirty: Rect) {
++    const b = Buffer.alloc(32);
++    b.writeBigUInt64LE(BigInt(counter), 0);
++    b.writeUInt32LE(slot, 8);
++    b.writeUInt32LE(dirty.x, 16);
++    b.writeUInt32LE(dirty.y, 20);
++    b.writeUInt32LE(dirty.w, 24);
++    b.writeUInt32LE(dirty.h, 28);
++    return b;
++}
++export const FRAME_HEADER_OFFSET = OFF_COUNTER;
++
++// ---- JSON line protocol ---------------------------------------------------------------------------
++
++export function frameLine(n: number, slot: number, r: Rect) {
++    return `{"t":"frame","n":${n},"slot":${slot},"x":${r.x},"y":${r.y},"w":${r.w},"h":${r.h}}\n`;
++}
++export const QUIT_LINE = `{"t":"quit"}\n`;
++
++export type HelperMessage =
++    | { t: "hello"; pid: number; w: number; h: number }
++    | { t: "visible"; v: 0 | 1 }
++    | { t: "mouse"; k: "move" | "down" | "up"; x: number; y: number; b: number }
++    | { t: "scroll"; dx: number; dy: number }
++    | { t: "error"; code: number; msg: string }
++    | { t: "bye" };
++
++/** Splits a byte stream into lines and parses them; bad lines are dropped. */
++export class LineParser {
++    private buf = "";
++    constructor(private readonly onMessage: (m: HelperMessage) => void) {}
++    push(chunk: Buffer | string) {
++        this.buf += chunk.toString();
++        if (this.buf.length > 1 << 20) this.buf = ""; // a peer that never ends a line
++        let i: number;
++        while ((i = this.buf.indexOf("\n")) >= 0) {
++            const line = this.buf.slice(0, i);
++            this.buf = this.buf.slice(i + 1);
++            try {
++                const m = JSON.parse(line);
++                if (m && typeof m.t === "string") this.onMessage(m);
++            } catch {
++                // ignore garbage
++            }
++        }
++    }
++}
++
++// ---- restart policy -------------------------------------------------------------------------------
++
++const BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000];
++/** Delay before restart number `failures` (1 = first). */
++export const backoffMs = (failures: number, table = BACKOFF_MS) =>
++    table[Math.min(Math.max(failures, 1), table.length) - 1];
++
++/** Exit codes after which a restart cannot help: bad option (2), no Vulkan (5). */
++export const isPermanentFailure = (code: number | null) => code === 2 || code === 5;
++
++/** A run this long counts as healthy: the failure count starts again. */
++export const HEALTHY_RUN_MS = 60_000;
++
++// ---- input mapping --------------------------------------------------------------------------------
++
++export type InputInit =
++    | { type: "mouseMove"; x: number; y: number; modifiers?: string[] }
++    | {
++          type: "mouseDown" | "mouseUp";
++          x: number;
++          y: number;
++          button: "left" | "right" | "middle";
++          clickCount: number;
++          modifiers?: string[];
++      }
++    | {
++          type: "mouseWheel";
++          x: number;
++          y: number;
++          deltaX: number;
++          deltaY: number;
++          canScroll: true;
++          hasPreciseScrollingDeltas: true;
++      };
++
++const BUTTONS = [
++    { bit: 1, name: "left", mod: "leftButtonDown" },
++    { bit: 2, name: "right", mod: "rightButtonDown" },
++    { bit: 4, name: "middle", mod: "middleButtonDown" }
++] as const;
++
++export const DOUBLE_CLICK_MS = 500;
++export const DOUBLE_CLICK_PX = 5;
++/** Pixels per unit of OpenVR smooth scroll (FRAME_CORD_OVERLAY_SCROLL overrides). */
++export const DEFAULT_SCROLL_PX = 100;
++
++/** Turns helper input messages into sendInputEvent arguments; keeps click counts and held buttons. */
++export class InputMapper {
++    private down = 0; // bitmask of held buttons
++    private lastX = 0;
++    private lastY = 0;
++    private lastDownAt = -Infinity;
++    private lastDownX = 0;
++    private lastDownY = 0;
++    private clicks = 0;
++
++    constructor(
++        private readonly now: () => number,
++        private readonly scrollPx = DEFAULT_SCROLL_PX
++    ) {}
++
++    private mods() {
++        const m = BUTTONS.filter(b => this.down & b.bit).map(b => b.mod);
++        return m.length ? { modifiers: m as string[] } : {};
++    }
++
++    map(m: HelperMessage): InputInit[] {
++        if (m.t === "scroll") {
++            if (!Number.isFinite(m.dx) || !Number.isFinite(m.dy)) return [];
++            return [
++                {
++                    type: "mouseWheel",
++                    x: this.lastX,
++                    y: this.lastY,
++                    deltaX: Math.round(m.dx * this.scrollPx),
++                    deltaY: Math.round(m.dy * this.scrollPx),
++                    canScroll: true,
++                    hasPreciseScrollingDeltas: true
++                }
++            ];
++        }
++        if (m.t !== "mouse" || !Number.isFinite(m.x) || !Number.isFinite(m.y)) return [];
++        const x = Math.round(m.x);
++        const y = Math.round(m.y);
++        this.lastX = x;
++        this.lastY = y;
++        if (m.k === "move") return [{ type: "mouseMove", x, y, ...this.mods() }];
++        const b = BUTTONS.find(b => b.bit === m.b) ?? BUTTONS[0];
++        if (m.k === "down") {
++            const t = this.now();
++            const near =
++                Math.abs(x - this.lastDownX) <= DOUBLE_CLICK_PX && Math.abs(y - this.lastDownY) <= DOUBLE_CLICK_PX;
++            this.clicks = t - this.lastDownAt <= DOUBLE_CLICK_MS && near ? Math.min(this.clicks + 1, 3) : 1;
++            this.lastDownAt = t;
++            this.lastDownX = x;
++            this.lastDownY = y;
++            const out: InputInit[] = [{ type: "mouseMove", x, y, ...this.mods() }];
++            this.down |= b.bit;
++            out.push({ type: "mouseDown", x, y, button: b.name, clickCount: this.clicks, ...this.mods() });
++            return out;
++        }
++        this.down &= ~b.bit;
++        return [{ type: "mouseUp", x, y, button: b.name, clickCount: this.clicks || 1, ...this.mods() }];
++    }
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index bbdb5d0..1547d8c 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -19,6 +19,7 @@ import { createFirstLaunchTour } from "./firstLaunch";
+ import {
+     LEAN,
+     LEAN_DISABLED_FEATURES,
++    OVERLAY,
+     logGpuDiagnostics,
+     logGpuStatus,
+     registerFrameInfo,
+@@ -87,6 +88,8 @@ function init() {
+ 
+     // work around chrome 66 disabling autoplay by default
+     app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
++    // Frame Cord overlay: the offscreen page must paint exactly 1280x800 pixels
++    if (OVERLAY) app.commandLine.appendSwitch("force-device-scale-factor", "1");
+ 
+     // Prevent Discord from registering as a media service.
+     disabledFeatures.add("HardwareMediaKeyHandling");
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index c4df706..a3bd6fe 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -29,7 +29,9 @@ import { createAboutWindow } from "./about";
+ import { CommandLine } from "./cli";
+ import { BrowserUserAgent, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH } from "./constants";
+ import { AppEvents } from "./events";
+-import { IS_GAMESCOPE, LEAN } from "./frame";
++import { IS_GAMESCOPE, LEAN, OVERLAY } from "./frame";
++import { startFrameOverlay } from "./frameOverlay";
++import { applyOverlayWindowOptions } from "./frameOverlayCore";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { darwinURL } from "./main";
+ import { Settings, State, VencordSettings } from "./settings";
+@@ -402,6 +404,9 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+         options.title = "Frame Cord";
+     }
+ 
++    // Frame Cord: the SteamVR overlay shows the page, there is no flat window
++    if (OVERLAY) applyOverlayWindowOptions(options);
++
+     if (process.platform === "darwin") {
+         if (!nativeTitleBar) {
+             options.titleBarStyle = "hidden";
+@@ -457,6 +462,8 @@ function createMainWindow() {
+     win.webContents.session.setUserAgent(BrowserUserAgent);
+     win.webContents.setUserAgent(BrowserUserAgent);
+ 
++    if (OVERLAY) startFrameOverlay(win.webContents);
++
+     // if the open-url event is fired (in index.ts) while starting up, darwinURL will be set. If not fall back to checking the process args (which Windows and Linux use for URI calling.)
+     // win.webContents.session.clearCache().then(() => {
+     loadUrl(darwinURL || process.argv.find(arg => arg.startsWith("discord://")));
+@@ -546,7 +553,7 @@ export async function createWindows() {
+     const startMinimized = CommandLine.values["start-minimized"];
+ 
+     let splash: BrowserWindow | undefined;
+-    if (Settings.store.enableSplashScreen) {
++    if (Settings.store.enableSplashScreen && !OVERLAY) {
+         splash = createSplashWindow(startMinimized);
+ 
+         // SteamOS letterboxes and scales it terribly, so just full screen it
