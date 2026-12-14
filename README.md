@@ -42,5 +42,33 @@ Frame Cord is not affiliated with Discord, Valve, or the Vencord/Vesktop project
 
 ## Docs
 
+- [Architecture](docs/ARCHITECTURE.md): patch queue, build and release, launcher, Go Live and the hardware encoder
+- [Testing](docs/TESTING.md): every test suite, what CI runs, what only the Frame can check
+- [Contributing](CONTRIBUTING.md): how to change a patch, release, and bump Vesktop
 - [Decisions](docs/DECISIONS.md)
 - [Status](docs/STATUS.md)
+
+## Settings (environment variables)
+
+Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The first block is read by the installer and launcher, the second by the app.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `FRAME_CORD_UPDATE` | on | `0` stops the launcher from checking for updates |
+| `FRAME_CORD_RESTARTS` | 5 | Restarts after a crash in a row; `0` turns restarting off |
+| `FRAME_CORD_RESTART_DELAY` | 3 | Seconds before the first restart; it grows with each try |
+| `FRAME_CORD_NICE` | 5 | Launcher runs the app with this `nice` value; `0` disables |
+| `FRAME_CORD_REPO` | `DerTrolli/frame-cord` | GitHub repository to install from |
+| `FRAME_CORD_API` | `https://api.github.com` | GitHub API address |
+| `FRAME_CORD_TOKEN` | none | GitHub token with read access, for a private repository (saved with mode 600) |
+| `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
+| `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |
+| `FRAME_CORD_HWENC` | on | `0` turns hardware Go Live encoding off |
+| `FRAME_CORD_FFMPEG` | `ffmpeg` | ffmpeg binary for hardware Go Live |
+| `FRAME_CORD_HWENC_CODEC` | `h264_v4l2m2m` | ffmpeg encoder to use |
+| `FRAME_CORD_HWENC_SCALER` | `vulkan` | `cpu` scales on the CPU instead of the GPU |
+| `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
+| `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
+| `FRAME_CORD_SETPRIV` | `setpriv` | `setpriv` binary used to make ffmpeg die with the app |
+
+The Phase 0 scripts in `tools/` have a few more (`FRAME_CORD_REF`, `FRAME_CORD_WATCH_MIN`, `FRAME_CORD_REPORT_DIR`, `FC_EYE`, `FC_GOLIVE`); see the comments at the top of each script.

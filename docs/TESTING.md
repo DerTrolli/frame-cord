@@ -1,0 +1,84 @@
+# Testing
+
+Run everything for the app with `app/build.sh --check`. It clones Vesktop, applies the patches, runs the upstream checks and our tests, and builds nothing.
+
+## What you need
+
+- git, node >= 22, pnpm (`corepack enable`)
+- For `app/tests/run.sh`: Playwright with Chromium (`require("playwright")` must resolve, for example `npm install -g playwright@1`, `npx playwright install --with-deps chromium`, and `NODE_PATH=$(npm root -g)`), ffmpeg with libx264, xvfb (`xvfb-run`), and Electron in the tree (`app/build.sh` installs it)
+- For the vr-probe part: cmake, g++, python3, curl
+- For `tests/install.test.sh`: bash, python3, curl, tar, sha256sum
+
+## Suites
+
+### `app/tests/run.sh <patched-source-dir>`
+
+Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Four parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
+
+| Part | File | What it checks |
+| --- | --- | --- |
+| `headset` | `app/tests/run.mjs`, `cases.js` | Headset view in Playwright Chromium with a fake camera: picker entries, thumbnail, preview closed before the picker, stream size and frame rate, quality options, cancel and error paths, stream stats |
+| `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, encoder retry and watchdog, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
+| `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder |
+| `probe` | `app/tests/vr-probe.sh` | `app/vr-probe` against a mock `libopenvr_api.so`: overlay creation, events, keyboard, clean exit, `--seconds`, init failure. No headset needed |
+
+`e2e` skips with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
+
+### `app/tests/smoke.sh <unpacked app dir>`
+
+Launch test of a built app, on an ARM64 host with `xvfb-run`. It starts the app with a throwaway `HOME` and `XDG_CURRENT_DESKTOP=gamescope`, then checks that it logs as Frame Cord, uses `~/.config/frame-cord`, loads Vencord and our renderer code in the Discord window, and is still running after 30 s. It prints memory use; `FC_MEM_BUDGET_MB` sets a limit and `FC_MEM_OUT` a file for the numbers. `FC_SMOKE=1 app/build.sh` runs it, once with `FRAME_CORD_LEAN=0` and once with lean mode.
+
+### `tests/install.test.sh [name-substring ...]`
+
+Tests `tools/install.sh` against a mocked GitHub API, in a temp directory with a temp `HOME`. Your real home is never touched. As root it re-runs itself as `nobody`, because the installer refuses to run as root.
+
+### Shell checks
+
+- `bash -n` on `tools/*.sh tests/*.sh app/*.sh app/tests/*.sh`
+- `shellcheck -S warning` on the same files
+- `bash tools/check-sync.sh`: the helper functions copied into `tools/try-vesktop.sh` must match `tools/probe.sh`, and the embedded `golive.py` must match `tools/golive.py`
+- Probe smoke test: `FRAME_CORD_REPORT_DIR=/tmp bash tools/probe.sh`, then check that the report contains "end of single probe"
+
+Run them locally:
+
+```bash
+shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh
+bash tools/check-sync.sh
+tests/install.test.sh
+```
+
+## What CI runs
+
+`ci.yml` (every push and pull request): syntax check, ShellCheck, sync check, probe smoke test, installer tests.
+
+`app.yml` (when `app/**` changes), on an ARM64 runner:
+
+- Branches and pull requests: `app/build.sh --check` (patches apply, upstream lint, format and types, all four parts of `run.sh`).
+- `main`: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, including the launch test of the real ARM64 build. The release is published only if all of it passes.
+
+## What only the device can check
+
+CI has no Steam Frame. These need a person with a headset:
+
+- The real SteamVR camera: layout, colours, frame rate.
+- The real `h264_v4l2m2m` encoder and Vulkan scaling, and how Discord viewers see the stream.
+- Game audio through venmic.
+- The picker and the app inside VR, and a game surviving Go Live.
+- `systemctl --user` in the session and `/dev/video99` while the camera feed is stopped (camera on demand).
+- Launcher restart after a real SteamVR restart.
+- Updates and rollback from a real GitHub release.
+- The overlay measurements from `vr-probe` on the real runtime.
+
+Before merging a Vesktop bump or a change to these areas, test them on the Frame and write the result in [STATUS.md](STATUS.md).
+
+## `tools/perf-check.sh`
+
+Answers "why does streaming make the game lag?". Run it on the Frame in a desktop terminal:
+
+```bash
+bash tools/perf-check.sh --minutes 6
+```
+
+It only reads system information (ps/top, `/proc`, `/sys`, `pw-dump`, the Frame Cord log) and changes no settings. It writes `~/frame-cord-perf.txt` (the old one becomes `frame-cord-perf-previous.txt`). Phases: play without streaming (1 min), Go Live at 720p, switch to 480p, stop. Default 4 minutes, minimum 2. The environment variables `FRAME_CORD_PERF_SECONDS`, `FRAME_CORD_PERF_TICK`, `FRAME_CORD_PERF_OUT` and `FRAME_CORD_PERF_APPLOG` are for the script's own tests.
+
+`tools/probe.sh` is the Phase 0 read-only device probe; it writes `~/frame-cord-report.txt`.

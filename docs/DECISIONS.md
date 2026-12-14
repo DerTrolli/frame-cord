@@ -19,7 +19,6 @@ One line each, with the reason. Every agent reads this before working.
 | 2026-12-13 | Under gamescope, start Vesktop with XDG_SESSION_TYPE=wayland and --ozone-platform=x11 so Chromium uses the ScreenCast portal (PipeWire) instead of X11 capture | X11 capture can't see VR games and crashed on full screen; approach from Steamcord (BSD-3) |
 | 2026-12-13 | Camera via PipeWire (WebRtcPipeWireCamera) instead of raw V4L2 | Raw V4L2 SteamVR camera showed swapped colours |
 | 2026-12-14 | SteamVR overlay phase 0: standalone C++ `vr-probe` (app/vr-probe) shipped in the app tarball next to frame-cord with OpenVR v2.15.6 `libopenvr_api.so` (pinned, sha256-checked, BSD-3); tested against a mock lib | Measure real overlay input, keyboard and SetOverlayRaw cost on the Frame before choosing how to build the VR window |
-
 Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
 
 ## 2026-12-13: Build our own app from Vesktop source (patch queue)
