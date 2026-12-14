@@ -78,8 +78,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 valid_version() {
   case "$1" in
     ''|*[!0-9A-Za-z._+-]*|.*|*..*) return 1 ;;
+    [0-9]*) return 0 ;;
   esac
-  return 0
+  return 1
 }
 
 # version_gt A B: true when A sorts strictly newer than B (version sort, so
@@ -210,8 +211,9 @@ fetch_self() {
   local max="${1:-30}" tmp
   tmp="$(mktemp)" || return 1
   if gh_get "$API/repos/$REPO/contents/tools/install.sh" "$tmp" "application/vnd.github.raw" "$max" \
-    && head -n 1 "$tmp" | grep -q '^#!' && bash -n "$tmp"; then
-    mv -f "$tmp" "$SELF_COPY" && chmod 755 "$SELF_COPY"
+    && head -n 1 "$tmp" | grep -q '^#!' && bash -n "$tmp" \
+    && bash "$tmp" --help </dev/null >/dev/null 2>&1; then
+    chmod 755 "$tmp" && mv -f "$tmp" "$SELF_COPY"
     return 0
   fi
   rm -f "$tmp"
@@ -347,7 +349,9 @@ restore_camera() {
     if systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
       note "camera: started steamvr-v4l2cam again"
     else
+      # keep the marker so the next launch (or exit) tries again
       note "camera: could not start steamvr-v4l2cam"
+      return 0
     fi
   fi
   rm -f "$CAM_MARKER"
@@ -360,6 +364,17 @@ if [ ! -x "$APP" ]; then
   exit 1
 fi
 
+# Two launches at once must not both kill and start: serialize this section. The lock
+# (fd 8) is released once the app is up and is never inherited by the app or updater.
+if command -v flock >/dev/null 2>&1; then
+  exec 8>"$BASE/launch.lock"
+  if ! flock -n 8; then
+    note "another launch is in progress"
+    trap - EXIT
+    exit 0
+  fi
+fi
+
 # One instance only: a running copy would swallow this launch.
 if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
   note "closing a running instance"
@@ -369,11 +384,20 @@ if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x veskt
     pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1 || break
     sleep 0.5
   done
+  # Still there after ~10 s (ignoring TERM): force it.
+  if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 || pgrep -u "$(id -u)" -x vesktop >/dev/null 2>&1; then
+    note "old instance ignored TERM, killing it"
+    pkill -KILL -u "$(id -u)" -f "$PAT" 2>/dev/null
+    pkill -KILL -u "$(id -u)" -x vesktop 2>/dev/null
+    sleep 0.5
+  fi
 fi
+# Nobody is running now: bring the camera back if a dead launcher left the marker.
+restore_camera
 
 # Update check: detached, short network timeout, installs for the next start.
 if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
-  ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 8>&- & ) 2>/dev/null
 fi
 
 # Lower priority (default nice 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
@@ -401,13 +425,20 @@ on_stop() { STOP=1; [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null; }
 trap on_stop TERM INT HUP
 tries=0
 while :; do
+  [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
   note "starting $(basename "$(readlink "$BASE/app/current")")"
   # Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
   [ -f "$BASE/app.log" ] && mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
   t0="$(date +%s)"
   # run_app execs, so CHILD is the app itself (via nice) and TERM reaches it.
-  ( run_app "$@" ) &
+  ( run_app "$@" ) 8>&- &
   CHILD=$!
+  exec 8>&-   # launch section done: let the next launch in
+  # A stop that arrived before CHILD was set would otherwise be lost.
+  # (twice: the first may hit the child before it has exec'd and reset its traps)
+  if [ "$STOP" = 1 ]; then
+    kill -TERM "$CHILD" 2>/dev/null; sleep 0.3; kill -TERM "$CHILD" 2>/dev/null
+  fi
   wait "$CHILD"; rc=$?
   # wait returns early when a trapped signal arrives; collect the real status.
   while kill -0 "$CHILD" 2>/dev/null; do wait "$CHILD"; rc=$?; done
@@ -435,34 +466,57 @@ while :; do
   [ -x "$APP" ] || { note "no installed version at $APP"; exit 1; }
 done
 LAUNCHER
+  if ! bash -n "$BIN.new" 2>/dev/null; then
+    rm -f "$BIN.new"
+    log "new launcher failed the syntax check; kept the old one"
+    return 1
+  fi
+  [ -f "$BIN" ] && cp -f "$BIN" "$BIN.prev"
   chmod +x "$BIN.new" && mv -f "$BIN.new" "$BIN"
   say "Wrote launcher $BIN"
 }
 
+# Exec value for a .desktop file: quoted per the Desktop Entry spec when needed.
+desktop_exec() {
+  local s="${1//%/%%}"
+  case "$s" in
+    *[!A-Za-z0-9_./+:@%-]*)
+      s="${s//\\/\\\\\\\\}"
+      s="${s//\"/\\\\\"}"
+      s="${s//\`/\\\\\`}"
+      s="${s//\$/\\\\\$}"
+      s="\"$s\"" ;;
+  esac
+  printf '%s' "$s"
+}
+
 write_entries() {
-  local autostart="$1"
+  local autostart="$1" exec_line
+  exec_line="$(desktop_exec "$BIN")"
   mkdir -p "$(dirname "$MENU_FILE")"
-  cat >"$MENU_FILE" <<DESK
+  cat >"$MENU_FILE.new" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Frame Cord
 Comment=Discord for Steam Frame
-Exec=$BIN
+Exec=$exec_line
 Icon=discord
 Terminal=false
 Categories=Network;InstantMessaging;
 DESK
+  mv -f "$MENU_FILE.new" "$MENU_FILE"
   say "Added menu entry: Frame Cord"
   if [ "$autostart" = 1 ]; then
     mkdir -p "$(dirname "$AUTOSTART_FILE")"
-    cat >"$AUTOSTART_FILE" <<DESK
+    cat >"$AUTOSTART_FILE.new" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Frame Cord
-Exec=$BIN
+Exec=$exec_line
 Terminal=false
 X-GNOME-Autostart-enabled=true
 DESK
+    mv -f "$AUTOSTART_FILE.new" "$AUTOSTART_FILE"
     say "Frame Cord will start at login (use --no-autostart to skip)."
     if [ -f "$OLD_AUTOSTART" ]; then
       if entry_target_exists "$OLD_AUTOSTART"; then
@@ -494,13 +548,44 @@ entry_target_exists() {
 
 # ---- commands ---------------------------------------------------------------
 
+# Stop the launcher and any running copy of the app, so nothing restarts it or keeps
+# its files open while they are deleted.
+stop_everything() {
+  local pat l r
+  rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+  pat="$(rx "$APPS/current/")"
+  for l in current previous; do
+    r="$(readlink -f "$APPS/$l" 2>/dev/null)"
+    [ -n "$r" ] && pat="$pat|$(rx "$r/")"
+  done
+  have pkill || return 0
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $(rx "$BIN")( |\$)" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    pgrep -u "$(id -u)" -f "(^|/)bash $(rx "$BIN")( |\$)" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  pkill -KILL -u "$(id -u)" -f "(^|/)bash $(rx "$BIN")( |\$)" 2>/dev/null
+  pkill -TERM -u "$(id -u)" -f "$pat" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    pgrep -u "$(id -u)" -f "$pat" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  pkill -KILL -u "$(id -u)" -f "$pat" 2>/dev/null
+  return 0
+}
+
 do_remove() {
-  rm -f "$BIN" "$MENU_FILE" "$AUTOSTART_FILE"
-  if [ -d "$APPS" ]; then
-    rm -rf "$APPS"
+  if [ -d "$BASE" ] && have flock; then
+    exec 9>"$BASE/.lock"
+    flock -w 120 9 || die "Another install is running."
   fi
-  rm -f "$SELF_COPY" "$TOKEN_FILE" "$SKIP_FILE" "$LOG" "$LOG.tmp" "$BASE/.lock"
-  rmdir "$BASE" 2>/dev/null || true
+  stop_everything
+  # The camera feed may have been stopped by the app; give it back.
+  if [ -e "$BASE/camera-stopped" ] && have systemctl; then
+    systemctl --user start steamvr-v4l2cam >/dev/null 2>&1 || true
+  fi
+  rm -f "$BIN" "$BIN.prev" "$BIN.new" "$MENU_FILE" "$MENU_FILE.new" "$AUTOSTART_FILE" "$AUTOSTART_FILE.new"
+  rm -rf "$BASE"
   if [ -f "$OLD_AUTOSTART_BACKUP" ]; then
     if entry_target_exists "$OLD_AUTOSTART_BACKUP"; then
       mv -f "$OLD_AUTOSTART_BACKUP" "$OLD_AUTOSTART" && say "Restored Vesktop's own autostart entry."
@@ -528,6 +613,10 @@ do_rollback() {
 version_from_name() {
   local n
   n="$(basename "$1")"
+  case "$n" in
+    frame-cord-*-arm64.tar.gz) ;;
+    *) return 0 ;;
+  esac
   n="${n#frame-cord-}"
   n="${n%-arm64.tar.gz}"
   printf '%s' "$n"
@@ -540,6 +629,10 @@ do_from() {
   valid_version "$ver" || die "Cannot read a version from the name $(basename "$f") (expected frame-cord-<version>-arm64.tar.gz)."
   if [ -f "$f.sha256" ]; then
     want="$(awk 'NF{print tolower($1); exit}' "$f.sha256")"
+    case "$want" in
+      *[!0-9a-f]*|'') die "The checksum file $f.sha256 is not valid (need 64 hex digits)." ;;
+    esac
+    [ "${#want}" = 64 ] || die "The checksum file $f.sha256 is not valid (need 64 hex digits)."
   fi
   install_tarball "$f" "$want" "$ver"
   rm -f "$SKIP_FILE"
@@ -573,8 +666,9 @@ main() {
   # Rewrite only the launcher (used after the installer copy was refreshed, so
   # launcher fixes reach existing installs). Keeps the user's autostart choice.
   if [ "$mode" = refresh ]; then
-    [ -x "$BIN" ] && write_launcher
-    exit 0
+    [ -x "$BIN" ] || exit 0
+    write_launcher
+    exit $?
   fi
 
   mkdir -p "$BASE" "$APPS"
@@ -614,7 +708,7 @@ main() {
   # Keep a copy of this script so the launcher can update itself.
   if [ -r "$0" ] && [ -f "$0" ]; then
     if [ "$(readlink -f "$0")" != "$SELF_COPY" ]; then
-      cp -f "$0" "$SELF_COPY" && chmod +x "$SELF_COPY"
+      cp -f "$0" "$SELF_COPY.new" && chmod +x "$SELF_COPY.new" && mv -f "$SELF_COPY.new" "$SELF_COPY"
     fi
   else
     # Run from a pipe (curl ... | bash): fetch our own copy from the repo instead
@@ -624,7 +718,7 @@ main() {
       say "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
     fi
   fi
-  write_launcher
+  write_launcher || die "The new launcher failed its syntax check; kept the old one."
   write_entries "$autostart"
   say "Done. Start Frame Cord from the menu or run: $BIN"
 }

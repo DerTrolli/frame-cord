@@ -681,7 +681,12 @@ SHIM
   touch "$BASE/camera-stopped"
   "$LAUNCHER"; rc=$?
   expect "no systemctl: launcher exits 0" eq "$rc" 0
-  expect "no systemctl: marker removed" absent "$BASE/camera-stopped"
+  if command -v systemctl >/dev/null 2>&1; then
+    # a real systemctl exists here and fails (no user session): the marker is kept for a retry
+    expect "failing systemctl: marker kept" exists "$BASE/camera-stopped"
+  else
+    expect "no systemctl: marker removed" absent "$BASE/camera-stopped"
+  fi
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
@@ -705,6 +710,207 @@ case_interrupted_update() {
   expect "interrupted unpack dir cleaned up" no_unpack
 }
 
+# ---- hardening cases ---------------------------------------------------------------
+
+# Install a systemctl shim into $HOME/shim: logs "<args> runs=<app starts so far>", exits $1.
+shim_systemctl() {
+  mkdir -p "$HOME/shim" "$HOME/record"
+  cat >"$HOME/shim/systemctl" <<SHIM
+#!/usr/bin/env bash
+echo "\$* runs=\$(wc -l <"\$HOME/record/count" 2>/dev/null || echo 0)" >>"\$HOME/record/systemctl"
+exit $1
+SHIM
+  chmod +x "$HOME/shim/systemctl"
+  export PATH="$HOME/shim:$PATH"
+  : >"$HOME/record/systemctl"
+}
+
+case_camera_marker_kept_on_failure() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  shim_systemctl 1
+  touch "$BASE/camera-stopped"
+  "$LAUNCHER"
+  expect "systemctl was tried" has "$HOME/record/systemctl" "--user start steamvr-v4l2cam"
+  expect "marker kept when the start failed" exists "$BASE/camera-stopped"
+  shim_systemctl 0
+  "$LAUNCHER"
+  expect "marker removed once the start worked" absent "$BASE/camera-stopped"
+}
+
+case_camera_restore_at_start() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  shim_systemctl 0
+  : >"$HOME/record/count"
+  touch "$BASE/camera-stopped"   # stale marker, e.g. from a SIGKILLed launcher
+  "$LAUNCHER"
+  expect "camera restored once" eq "$(wc -l <"$HOME/record/systemctl" | tr -d ' ')" 1
+  expect "restored before the app started" has "$HOME/record/systemctl" "runs=0"
+  expect "marker removed" absent "$BASE/camera-stopped"
+}
+
+case_from_validation() {
+  mktar 1.0.0 "$T/dl"
+  good="$T/dl/frame-cord-1.0.0-arm64.tar.gz"
+  for bad in foo.tar.gz frame-cord-abc-arm64.tar.gz frame-cord-v1.0-arm64.tar.gz frame-cord-1.0.0-arm64.tar.gz.bak frame-cord--arm64.tar.gz; do
+    cp "$good" "$T/dl/$bad"
+    run_install --from "$T/dl/$bad"
+    expect "$bad refused" test "$RC" -ne 0
+    expect "$bad installed nothing" absent "$APPS/current"
+  done
+  # existing but empty / garbled / short checksum files must not skip verification
+  for content in "" "garbage here" "abc123"; do
+    printf '%s' "$content" >"$good.sha256"
+    run_install --from "$good"
+    expect "checksum file [$content] refused" test "$RC" -ne 0
+    expect "checksum file [$content] installed nothing" absent "$APPS/current"
+  done
+  (cd "$T/dl" && sha256sum "frame-cord-1.0.0-arm64.tar.gz" >"$good.sha256")
+  run_install --from "$good"
+  expect "valid name + checksum installs" eq "$RC" 0
+  expect "current 1.0.0" eq "$(cur)" 1.0.0
+}
+
+case_launcher_self_refresh() {
+  mktar 1.0.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-1.0.0-arm64.tar.gz"
+  cp "$LAUNCHER" "$T/launcher.orig"
+  # A new installer whose launcher template is broken: the old launcher stays.
+  sed '/^# Frame Cord launcher/a fi' "$INSTALL" >"$T/broken.sh"
+  bash -n "$T/broken.sh" || echo "    test setup: broken.sh itself should parse"
+  bash "$T/broken.sh" --refresh-launcher >"$OUT" 2>&1; RC=$?
+  expect "broken launcher: refresh fails" test "$RC" -ne 0
+  expect "broken launcher: old launcher kept" cmp -s "$LAUNCHER" "$T/launcher.orig"
+  expect "broken launcher: no .new leftover" absent "$LAUNCHER.new"
+  # A good new launcher replaces it and the old one is kept as .prev.
+  sed '/^# Frame Cord launcher/a # second revision' "$INSTALL" >"$T/good.sh"
+  bash "$T/good.sh" --refresh-launcher >"$OUT" 2>&1; RC=$?
+  expect "good refresh exits 0" eq "$RC" 0
+  expect "new launcher in place" has "$LAUNCHER" "# second revision"
+  expect "old launcher kept as .prev" cmp -s "$LAUNCHER.prev" "$T/launcher.orig"
+  # A fetched installer that parses but fails --help is not put in place.
+  cmp -s "$BASE/install.sh" "$INSTALL" || echo "    test setup: script copy differs"
+  printf '#!/usr/bin/env bash\nexit 3\n' >"$MOCK/install.sh"
+  publish 1.1.0
+  FRAME_CORD_TOKEN="$TOKEN" bash "$BASE/install.sh" --background-update >/dev/null 2>&1
+  expect "bad fetched installer rejected" cmp -s "$BASE/install.sh" "$INSTALL"
+  expect "no temp leftovers" empty_dir "$TMPDIR"
+}
+
+case_atomic_writes() {
+  publish 1.0.0
+  installed
+  ino() { stat -c %i "$1"; }
+  s1="$(ino "$BASE/install.sh")"; m1="$(ino "$HOME/.local/share/applications/frame-cord.desktop")"
+  a1="$(ino "$HOME/.config/autostart/frame-cord.desktop")"
+  installed
+  expect "script copy replaced via rename" test "$(ino "$BASE/install.sh")" != "$s1"
+  expect "menu entry replaced via rename" test "$(ino "$HOME/.local/share/applications/frame-cord.desktop")" != "$m1"
+  expect "autostart entry replaced via rename" test "$(ino "$HOME/.config/autostart/frame-cord.desktop")" != "$a1"
+  expect "no .new leftovers" eq "$(find "$HOME/.local" "$HOME/.config" -name '*.new' | wc -l | tr -d ' ')" 0
+}
+
+case_desktop_quoting() {
+  export HOME="$T/my home"; mkdir -p "$HOME"
+  BASE="$HOME/.local/share/frame-cord"; APPS="$BASE/app"; LAUNCHER="$HOME/.local/bin/frame-cord"
+  mktar 1.0.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-1.0.0-arm64.tar.gz"
+  expect "install exits 0" eq "$RC" 0
+  for f in "$HOME/.local/share/applications/frame-cord.desktop" "$HOME/.config/autostart/frame-cord.desktop"; do
+    ex="$(sed -n 's/^Exec=//p' "$f")"
+    expect "Exec quoted: $ex" eq "$(python3 -I -c 'import shlex,sys; print(shlex.split(sys.argv[1].replace("\\\\","\\"))[0])' "$ex")" "$LAUNCHER"
+  done
+}
+
+case_stop_in_restart_gap() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  realdate="$(command -v date)"
+  mkdir -p "$HOME/shim" "$HOME/record"
+  printf '#!/usr/bin/env bash\n[ -e "$HOME/record/slowdate" ] && sleep 1.5\nexec %s "$@"\n' "$realdate" >"$HOME/shim/date"
+  chmod +x "$HOME/shim/date"
+  export PATH="$HOME/shim:$PATH"
+  touch "$HOME/record/hang" "$HOME/record/slowdate"
+  "$LAUNCHER" & lp=$!
+  sleep 0.5
+  kill -TERM "$lp"     # lands while the launcher is between the loop top and starting the app
+  launcher_gone() { ! kill -0 "$lp" 2>/dev/null; }
+  expect "launcher honours a stop that arrived before the app started" wait_for 8 launcher_gone
+  if ! launcher_gone; then kill -KILL "$lp" 2>/dev/null; fi
+  [ -s "$HOME/record/pid" ] && kill -KILL "$(cat "$HOME/record/pid")" 2>/dev/null
+  rm -f "$HOME/record/hang" "$HOME/record/slowdate"
+}
+
+case_launch_lock() {
+  command -v flock >/dev/null 2>&1 || { echo "    (flock missing, skipped)"; return 0; }
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  mkdir -p "$HOME/record"; : >"$HOME/record/count"
+  # Another launch is in its kill-and-start section: this one backs off quietly.
+  flock "$BASE/launch.lock" sleep 2 & holder=$!
+  sleep 0.3
+  "$LAUNCHER" >"$OUT" 2>&1; rc=$?
+  expect "busy: exits 0" eq "$rc" 0
+  expect "busy: no app started" eq "$(runs)" 0
+  expect "busy: quiet" test ! -s "$OUT"
+  wait "$holder" 2>/dev/null
+  # The running app must not inherit the lock.
+  touch "$HOME/record/hang"
+  "$LAUNCHER" & lp=$!
+  started() { [ "$(runs)" -ge 1 ]; }
+  wait_for 5 started; sleep 0.3
+  expect "lock is free while the app runs" flock -n "$BASE/launch.lock" true
+  kill -TERM "$lp"; wait "$lp" 2>/dev/null
+  rm -f "$HOME/record/hang"
+}
+
+case_old_instance_ignores_term() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  mkdir -p "$HOME/record"; : >"$HOME/record/count"
+  printf '#!/usr/bin/env bash\ntrap "" TERM\nwhile :; do sleep 1; done\n' >"$APPS/current/stubborn.sh"
+  chmod +x "$APPS/current/stubborn.sh"
+  setsid bash "$APPS/current/stubborn.sh" </dev/null >/dev/null 2>&1 &
+  stubborn=$!
+  sleep 0.5
+  expect "fixture running" alive "$stubborn"
+  "$LAUNCHER" >/dev/null 2>&1 & lp=$!
+  expect "stubborn instance is killed (escalation)" wait_for 20 dead "$stubborn"
+  started() { [ "$(runs)" -ge 1 ]; }
+  expect "app started afterwards" wait_for 10 started
+  kill -KILL "$stubborn" 2>/dev/null
+  wait "$lp" 2>/dev/null
+}
+
+case_remove_full() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0
+  shim_systemctl 0
+  : >"$HOME/record/count"
+  touch "$HOME/record/hang"
+  "$LAUNCHER" & lp=$!
+  started() { [ "$(runs)" -ge 1 ]; }
+  wait_for 5 started; sleep 0.3
+  echo log >"$BASE/app.log"; echo log >"$BASE/app.log.1"; echo log >"$BASE/app.crash.log"
+  echo 1.0.0 >"$BASE/skip-version"; touch "$BASE/camera-stopped" "$BASE/launch.lock"
+  run_install --remove
+  expect "remove exits 0" eq "$RC" 0
+  wait "$lp" 2>/dev/null
+  expect "launcher stopped" dead "$lp"
+  app_pid="$(cat "$HOME/record/pid")"
+  expect "app stopped" dead "$app_pid"
+  expect "whole data dir gone" absent "$BASE"
+  expect "camera restored" has "$HOME/record/systemctl" "--user start steamvr-v4l2cam"
+  expect "launcher gone" absent "$LAUNCHER"
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -712,6 +918,8 @@ CASES=(
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update
+  camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
+  atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
 )
 
 FAILED=0 RAN=0
