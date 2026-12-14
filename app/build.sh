@@ -5,10 +5,15 @@
 #   app/build.sh --check         apply patches, run upstream checks and our tests (no package)
 #   app/build.sh --keep DIR      leave the patched source tree in DIR (for working on patches)
 #   FC_SMOKE=1 app/build.sh      also launch the built app (needs an ARM64 host and xvfb-run)
+#   FC_REQUIRE_PROBE=1           fail instead of skipping vr-probe when it cannot be built here
 #
 # Tests in app/tests/run.sh need Playwright's Chromium (require('playwright') must resolve).
 #
-# Needs: git, node >= 22, pnpm (corepack enable). Works on x64 and arm64 hosts:
+# vr-probe (app/vr-probe, SteamVR overlay probe) is built for ARM64 with cmake and added to the
+# tarball next to frame-cord; on a non-arm64 host that needs aarch64-linux-gnu-g++, else it is skipped.
+#
+# Needs: git, node >= 22, pnpm (corepack enable), cmake + g++ (python3 for the vr-probe test).
+# Works on x64 and arm64 hosts:
 # electron-builder downloads the ARM64 Electron and Vesktop ships ARM64 prebuilt addons.
 set -euo pipefail
 
@@ -22,7 +27,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) mode=check ;;
         --keep) src="$2"; shift ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -70,6 +75,20 @@ echo "==> Frame Cord tests (headset view, hardware Go Live unit + end to end)"
 echo "==> Building"
 pnpm build
 pnpm electron-builder --linux tar.gz --arm64 --publish never
+
+echo "==> vr-probe (SteamVR overlay probe)"
+probe_out=$(mktemp -d)
+probe_rc=0
+"$here/vr-probe/build.sh" "$probe_out" || probe_rc=$?
+if [ "$probe_rc" -eq 0 ]; then
+    "$here/vr-probe/add-to-tarball.sh" dist/*-arm64.tar.gz "$probe_out"
+elif [ "$probe_rc" -eq 10 ] && [ -z "${FC_REQUIRE_PROBE:-}" ]; then
+    echo "WARNING: vr-probe skipped; this tarball does not contain it" >&2
+else
+    echo "vr-probe build failed" >&2
+    exit 1
+fi
+rm -rf "$probe_out"
 
 if [ -n "${FC_SMOKE:-}" ]; then
     echo "==> Launch test of the built app"

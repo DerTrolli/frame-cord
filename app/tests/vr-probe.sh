@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Tests app/vr-probe (the SteamVR overlay probe) against a mock libopenvr_api.so; no headset needed.
+#   app/tests/vr-probe.sh
+# Builds the probe + mock natively with cmake (needs cmake, g++, python3, curl for the pinned OpenVR
+# header), then checks: overlay creation and flags, event logging (mouse with flipped y, scroll,
+# keyboard, shown/hidden, quit), KEYBOARD click -> ShowKeyboardForOverlay, clean exit on Quit and
+# on SIGINT, the --seconds limit, the VR_Init failure path and the summary.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+probe_src="$here/../vr-probe"
+
+work=$(mktemp -d)
+cpids=""
+cleanup() {
+    local p
+    for p in $cpids; do kill "$p" 2>/dev/null; done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail=0
+ok() { echo "  ok   $1"; }
+bad() { echo "  FAIL $1"; fail=1; }
+# has <file> <extended regex> <description>
+has() { if grep -Eq -- "$2" "$1"; then ok "$3"; else bad "$3 (no match for: $2)"; fi; }
+hasnt() { if grep -Eq -- "$2" "$1"; then bad "$3 (unexpected: $2)"; else ok "$3"; fi; }
+
+echo "--- build probe + mock"
+openvr=$("$probe_src/fetch-openvr.sh" --no-lib) || { echo "FAIL cannot fetch OpenVR headers"; exit 1; }
+if ! { cmake -S "$probe_src" -B "$work/b" -DVR_PROBE_OPENVR_DIR="$openvr" -DVR_PROBE_MOCK=ON >"$work/cmake.log" 2>&1 \
+        && cmake --build "$work/b" >>"$work/cmake.log" 2>&1; }; then
+    cat "$work/cmake.log"
+    echo "FAIL build"
+    exit 1
+fi
+probe="$work/b/bin/vr-probe"
+[ -x "$probe" ] && [ -f "$work/b/bin/libopenvr_api.so" ] && ok "built vr-probe and mock libopenvr_api.so" || { bad "build outputs missing"; exit 1; }
+readelf -d "$probe" | grep -Eq 'RUNPATH.*\$ORIGIN|RPATH.*\$ORIGIN' && ok "rpath is \$ORIGIN" || bad "rpath is \$ORIGIN"
+readelf -d "$probe" | grep -q 'libstdc++' && bad "libstdc++ is linked statically" || ok "libstdc++ is linked statically"
+
+echo "--- run to VREvent_Quit"
+export OPENVR_MOCK_LOG="$work/mock.log"
+start=$(date +%s)
+"$probe" --seconds 20 --log "$work/probe.log" >"$work/out.txt" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - start ))
+[ "$rc" -eq 0 ] && ok "exit code 0" || bad "exit code $rc"
+[ "$elapsed" -lt 10 ] && ok "ended on Quit, not at --seconds (${elapsed}s)" || bad "did not end on Quit (${elapsed}s)"
+cmp -s <(sed 's/^\[ *[0-9.]*\] //' "$work/out.txt") <(sed 's/^\[ *[0-9.]*\] //' "$work/probe.log") && ok "--log file has the same lines as stdout" || bad "--log file differs from stdout"
+m="$work/mock.log"
+has "$m" 'VR_InitInternal2 type=2$' "VR_Init as VRApplication_Overlay"
+has "$m" 'CreateDashboardOverlay key=framecord.probe.dashboard name=Frame Cord probe' "dashboard overlay 'Frame Cord probe' created"
+has "$m" 'CreateOverlay key=framecord.probe.world' "world overlay created"
+for h in 4096 4098; do
+    has "$m" "SetOverlayWidthInMeters handle=$h width=1.00" "overlay $h width 1.0 m"
+    has "$m" "SetOverlayInputMethod handle=$h method=1" "overlay $h input method Mouse"
+    has "$m" "SetOverlayMouseScale handle=$h scale=1280x800" "overlay $h mouse scale 1280x800"
+    has "$m" "SetOverlayFlag handle=$h flag=131072 on=1" "overlay $h flag SendVRSmoothScrollEvents"
+    has "$m" "SetOverlayFlag handle=$h flag=134217728 on=1" "overlay $h flag EnableClickStabilization"
+    has "$m" "SetOverlayRaw handle=$h 1280x800 bpp=4 first_pixel=55cc55ff" "overlay $h image 1280x800 RGBA (green top edge first)"
+done
+has "$m" 'SetOverlayTransformAbsolute handle=4098 origin=1 pos=0\.50,1\.60,-1\.00' "world overlay 1.0 m in front of the HMD"
+has "$m" 'ShowOverlay handle=4098' "world overlay shown"
+has "$m" 'ShowKeyboardForOverlay handle=4096 .*flags=2' "keyboard shown for the dashboard overlay (modal)"
+has "$m" 'AcknowledgeQuit_Exiting' "Quit acknowledged"
+has "$m" 'DestroyOverlay handle=4096' "dashboard overlay destroyed"
+has "$m" 'VR_ShutdownInternal' "VR_Shutdown called"
+n=$(grep -c 'SetOverlayRaw handle=4096 count=' "$m")
+[ "$n" -ge 1 ] && ok "re-uploads continue after the first frame" || bad "no re-uploads"
+o="$work/out.txt"
+has "$o" 'MouseMove overlay=dashboard x=10\.0 y=10\.0 \(flipped y=790\.0\)' "mouse move logged with flipped y"
+has "$o" 'MouseDown overlay=dashboard x=640\.0 y=450\.0 \(flipped y=350\.0\) button=1' "mouse down logged"
+has "$o" 'MouseUp overlay=dashboard x=640\.0 y=450\.0 \(flipped y=350\.0\) button=1' "mouse up logged"
+has "$o" 'ScrollSmooth overlay=dashboard xdelta=0\.250 ydelta=-1\.500' "smooth scroll logged"
+has "$o" 'KEYBOARD area clicked on overlay=dashboard' "KEYBOARD area hit test"
+has "$o" 'KeyboardCharInput overlay=dashboard text="h"' "keyboard char logged"
+has "$o" 'KeyboardDone overlay=dashboard' "keyboard done logged"
+has "$o" 'OverlayShown overlay=(dashboard|world)' "OverlayShown logged"
+has "$o" 'OverlayHidden overlay=dashboard' "OverlayHidden logged"
+has "$o" 'Quit event received' "Quit logged"
+has "$o" 'SUMMARY SetOverlayRaw ms: avg=[0-9.]+ p95=[0-9.]+ max=[0-9.]+' "summary: SetOverlayRaw avg/p95/max"
+has "$o" 'SUMMARY CPU% over the run: vr-probe=[0-9.]+' "summary: own CPU%"
+has "$o" 'SUMMARY CPU% over the run: vrcompositor=n/a' "summary: vrcompositor n/a when not running"
+has "$o" 'Clean exit' "clean exit logged"
+# order: the click comes before the keyboard request, which comes before the typed chars
+l() { grep -n -E -- "$1" "$o" | head -1 | cut -d: -f1; }
+down=$(l 'MouseDown'); kb=$(l 'ShowKeyboardForOverlay returned'); ch=$(l 'KeyboardCharInput')
+[ -n "$down" ] && [ -n "$kb" ] && [ -n "$ch" ] && [ "$down" -lt "$kb" ] && [ "$kb" -lt "$ch" ] && ok "click -> keyboard shown -> chars, in that order" || bad "event order (down=$down kb=$kb char=$ch)"
+
+echo "--- no Quit: --seconds limit, vrcompositor CPU"
+cp "$(command -v sleep)" "$work/vrcompositor"
+"$work/vrcompositor" 60 &
+cpids="$!"
+: >"$m"
+OPENVR_MOCK_NOQUIT=1 "$probe" --seconds 2 >"$work/out2.txt" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "exit code 0 at --seconds" || bad "exit code $rc at --seconds"
+has "$work/out2.txt" 'SUMMARY run 2\.[0-9] s, (5[0-9]|6[0-9]) frames' "about 30 fps for 2 s"
+has "$work/out2.txt" 'SUMMARY CPU% over the run: vrcompositor=[0-9.]+ ' "summary: vrcompositor CPU% from /proc"
+has "$work/out2.txt" 'Clean exit' "clean exit at --seconds"
+kill "$cpids" 2>/dev/null; cpids=""
+
+echo "--- SIGINT"
+: >"$m"
+OPENVR_MOCK_NOQUIT=1 "$probe" --seconds 30 >"$work/out3.txt" 2>&1 &
+pid=$!
+cpids="$pid"
+sleep 1.5
+kill -INT "$pid"
+wait "$pid"
+rc=$?
+cpids=""
+[ "$rc" -eq 0 ] && ok "exit code 0 after SIGINT" || bad "exit code $rc after SIGINT"
+has "$work/out3.txt" 'Signal received' "SIGINT logged"
+has "$work/out3.txt" 'SUMMARY SetOverlayRaw ms' "summary printed after SIGINT"
+has "$work/out3.txt" 'Clean exit' "clean exit after SIGINT"
+has "$m" 'VR_ShutdownInternal' "VR_Shutdown after SIGINT"
+
+echo "--- VR_Init failure and bad options"
+OPENVR_MOCK_INITFAIL=1 "$probe" --seconds 2 >"$work/out4.txt" 2>&1
+rc=$?
+[ "$rc" -eq 3 ] && ok "exit code 3 when VR_Init fails" || bad "exit code $rc when VR_Init fails"
+has "$work/out4.txt" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp' "VR_Init error reported"
+"$probe" --bogus >/dev/null 2>&1
+[ "$?" -eq 2 ] && ok "exit code 2 for a bad option" || bad "exit code for a bad option"
+hasnt "$work/out4.txt" 'SUMMARY' "no summary without VR"
+
+[ "$fail" -eq 0 ] && echo "vr-probe: all checks passed" || echo "vr-probe: FAILED"
+exit "$fail"

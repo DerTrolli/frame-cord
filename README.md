@@ -33,6 +33,7 @@ To save power, Frame Cord switches off SteamVR's headset-camera feed (`steamvr-v
 - [Vesktop](https://github.com/Vencord/Vesktop) by Vendicated and contributors (GPL-3.0-or-later). Frame Cord is Vesktop with the patches in `app/patches/`.
 - [Vencord](https://github.com/Vendicated/Vencord) (GPL-3.0-or-later), which Vesktop loads.
 - [venmic](https://github.com/Vencord/venmic) (MPL-2.0), used by Vesktop for per-app audio sharing.
+- [OpenVR SDK](https://github.com/ValveSoftware/openvr) by Valve (BSD-3-Clause): `app/vr-probe` builds against its headers and ships its `libopenvr_api.so` (pinned tag and checksums in `app/vr-probe/OPENVR`; license text is in the app tarball as `LICENSE.openvr.txt`).
 - [Steamcord](https://github.com/Necrosiak/Steamcord) (BSD-3-Clause): its gamescope screen share approach informed our early tests. No Steamcord code is included.
 
 Frame Cord is licensed under the GNU General Public License v3.0 or later, see [LICENSE](LICENSE).

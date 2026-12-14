@@ -24,6 +24,8 @@ jobs:
       - run: corepack enable
       - name: ffmpeg and xvfb for the hardware Go Live tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
+      - name: cmake and g++ for the vr-probe test
+        run: sudo apt-get install -y -qq cmake g++ python3
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1
@@ -43,13 +45,15 @@ jobs:
       - run: corepack enable
       - name: ffmpeg and xvfb for the hardware Go Live tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
+      - name: cmake and g++ for the vr-probe test
+        run: sudo apt-get install -y -qq cmake g++ python3
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1
           npx playwright install --with-deps chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
       - name: Build, test and launch-test the ARM64 app
-        run: FC_SMOKE=1 app/build.sh
+        run: FC_REQUIRE_PROBE=1 FC_SMOKE=1 app/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: frame-cord-app
