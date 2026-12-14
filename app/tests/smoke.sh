@@ -119,6 +119,7 @@ fi
 sleep_left=$((30 - SECONDS))
 [ "$sleep_left" -gt 0 ] && sleep "$sleep_left"
 check "still running after 30 s" 'kill -0 "$pid" 2>/dev/null'
+check "late GPU status is logged" 'grep -q "\[FrameCord\] gpu-late {" "$applog"'
 check "app.log has renderer console lines" 'grep -q "INFO:CONSOLE" "$applog"'
 
 # Memory of the whole app (Electron + helpers), as PSS so shared pages are counted once
