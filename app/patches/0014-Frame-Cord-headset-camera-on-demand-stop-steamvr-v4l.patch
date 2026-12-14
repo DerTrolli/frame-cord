@@ -1,0 +1,658 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 00:40:40 +0000
+Subject: [PATCH 14/14] Frame Cord: headset camera on demand (stop
+ steamvr-v4l2cam while unused)
+
+Stops the SteamVR camera feed while nothing uses it (about 14% CPU), starts it for
+Go Live and any getUserMedia with video, restores it on quit; the launcher starts it
+again if the app is killed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frameCamera.ts                  | 115 ++++++++++
+ src/main/frameCameraCore.ts              | 255 +++++++++++++++++++++++
+ src/main/frameEncoder.ts                 |  23 +-
+ src/main/main.ts                         |   2 +
+ src/preload/VesktopNative.ts             |   5 +
+ src/renderer/frame/cameraOnDemand.ts     |  65 ++++++
+ src/renderer/frame/headsetView.ts        |  19 +-
+ src/renderer/patches/screenShareFixes.ts |   2 +
+ src/shared/IpcEvents.ts                  |   3 +
+ 9 files changed, 486 insertions(+), 3 deletions(-)
+ create mode 100644 src/main/frameCamera.ts
+ create mode 100644 src/main/frameCameraCore.ts
+ create mode 100644 src/renderer/frame/cameraOnDemand.ts
+
+diff --git a/src/main/frameCamera.ts b/src/main/frameCamera.ts
+new file mode 100644
+index 0000000..7bb63ed
+--- /dev/null
++++ b/src/main/frameCamera.ts
+@@ -0,0 +1,115 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Headset camera on demand: real wiring (systemctl, /proc, files, IPC) for frameCameraCore.ts.
++
++import { execFile, spawnSync } from "child_process";
++import { accessSync, constants, mkdirSync, rmSync, writeFileSync } from "fs";
++import { homedir } from "os";
++import { dirname, join } from "path";
++
++import { app, WebContents } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { IS_GAMESCOPE } from "./frame";
++import { CameraOnDemand, findDeviceUsers } from "./frameCameraCore";
++import { findHeadsetCameraDevice } from "./frameEncoderCore";
++import { handle } from "./utils/ipcWrappers";
++
++/** The launcher looks for this file, too (tools/install.sh). */
++const MARKER = join(homedir(), ".local/share/frame-cord/camera-stopped");
++
++const camera = new CameraOnDemand(
++    {
++        exec: (cmd, args) =>
++            new Promise(resolve =>
++                execFile(cmd, args, { timeout: 15_000 }, (err, stdout) =>
++                    resolve({ code: err ? (typeof err.code === "number" ? err.code : -1) : 0, stdout: String(stdout) })
++                )
++            ),
++        execSync: (cmd, args) => {
++            const r = spawnSync(cmd, args, { timeout: 5000, encoding: "utf8" });
++            return { code: r.status ?? -1, stdout: r.stdout ?? "" };
++        },
++        findDevice: () => findHeadsetCameraDevice(),
++        isReadable: dev => {
++            try {
++                accessSync(dev, constants.R_OK);
++                return true;
++            } catch {
++                return false;
++            }
++        },
++        consumers: dev => findDeviceUsers(dev),
++        markerExists: () => {
++            try {
++                accessSync(MARKER);
++                return true;
++            } catch {
++                return false;
++            }
++        },
++        writeMarker: () => {
++            try {
++                mkdirSync(dirname(MARKER), { recursive: true });
++                writeFileSync(MARKER, `${new Date().toISOString()}\n`);
++            } catch (e) {
++                console.log("[FrameCord] camera could not write the marker file", String(e));
++            }
++        },
++        removeMarker: () => rmSync(MARKER, { force: true }),
++        now: () => Date.now(),
++        sleep: ms => new Promise(r => setTimeout(r, ms)),
++        setTimer: (fn, ms) => {
++            const t = setTimeout(fn, ms);
++            t.unref();
++            return t;
++        },
++        clearTimer: t => clearTimeout(t as NodeJS.Timeout),
++        log: m => console.log(m)
++    },
++    { gamescope: IS_GAMESCOPE, disabled: process.env.FRAME_CORD_CAMERA_ONDEMAND === "0" }
++);
++
++/** Starts the camera feed if we had switched it off, and waits until it delivers frames. */
++export const ensureCamera = () => camera.ensure();
++export const releaseCamera = () => camera.release();
++
++/** Camera users in each renderer, so a reloaded or closed page doesn't keep it running. */
++const holds = new Map<number, number>();
++
++function track(sender: WebContents, delta: 1 | -1) {
++    const { id } = sender;
++    const n = (holds.get(id) ?? 0) + delta;
++    if (n <= 0) return void holds.delete(id);
++    if (!holds.has(id)) {
++        const drop = () => {
++            for (let i = holds.get(id) ?? 0; i > 0; i--) camera.release();
++            holds.delete(id);
++        };
++        sender.once("destroyed", drop);
++        sender.once("render-process-gone", drop);
++        sender.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
++            if (isMainFrame && !isInPlace) drop();
++        });
++    }
++    holds.set(id, n);
++}
++
++export function registerFrameCamera() {
++    app.on("will-quit", () => camera.restore());
++    camera.init().catch(e => console.log("[FrameCord] camera init failed", String(e)));
++    handle(IpcEvents.FRAME_CAMERA_ENSURE, async e => {
++        track(e.sender, 1);
++        return camera.ensure();
++    });
++    handle(IpcEvents.FRAME_CAMERA_RELEASE, e => {
++        if ((holds.get(e.sender.id) ?? 0) > 0) {
++            track(e.sender, -1);
++            camera.release();
++        }
++    });
++}
+diff --git a/src/main/frameCameraCore.ts b/src/main/frameCameraCore.ts
+new file mode 100644
+index 0000000..89ce34a
+--- /dev/null
++++ b/src/main/frameCameraCore.ts
+@@ -0,0 +1,255 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Headset camera on demand (pure logic, no Electron; see frameCamera.ts for the real wiring).
++// On the Steam Frame the SteamVR camera feed (steamvr-v4l2cam.service, writing /dev/video99)
++// runs all the time and costs ~14% CPU even when nobody looks at it. We stop it while nothing
++// uses the camera and start it when Go Live (or any camera user) needs it. A marker file
++// records "we stopped it", so the launcher can start it again even if the app is killed.
++
++import { readdirSync, readlinkSync, readFileSync } from "fs";
++import { join } from "path";
++
++export const CAMERA_UNIT = "steamvr-v4l2cam";
++export const DEFAULT_DEVICE = "/dev/video99";
++/** The producer (not a consumer) has this in its command line. */
++const PRODUCER = /v4l2cam/;
++
++export interface ExecResult {
++    code: number;
++    stdout: string;
++}
++
++export interface CameraDeps {
++    /** Run a command; code is -1 when it can't be run at all. */
++    exec(cmd: string, args: string[]): Promise<ExecResult>;
++    /** Same, but blocking (used when the app quits). */
++    execSync(cmd: string, args: string[]): ExecResult;
++    /** The headset camera node (/dev/videoN) if it is listed, else null. */
++    findDevice(): string | null;
++    /** Whether the node can be opened for reading. */
++    isReadable(dev: string): boolean;
++    /** Pids of processes (other than the camera producer) that have the device open. */
++    consumers(dev: string): number[];
++    markerExists(): boolean;
++    writeMarker(): void;
++    removeMarker(): void;
++    now(): number;
++    sleep(ms: number): Promise<void>;
++    setTimer(fn: () => void, ms: number): unknown;
++    clearTimer(t: unknown): void;
++    log(msg: string): void;
++}
++
++export interface CameraOptions {
++    gamescope: boolean;
++    /** FRAME_CORD_CAMERA_ONDEMAND=0 */
++    disabled: boolean;
++    /** How long an unused camera keeps running before it is stopped again. */
++    graceMs?: number;
++    /** Longest wait for a started camera to deliver. */
++    waitMs?: number;
++    /** The producer needs a few seconds after start before frames flow. */
++    settleMs?: number;
++    pollMs?: number;
++}
++
++export class CameraOnDemand {
++    private enabled = false;
++    /** We stopped the service at some point, so its on/off state is ours to manage. */
++    private owned = false;
++    /** The service is stopped, by us, right now. */
++    private stopped = false;
++    private refs = 0;
++    private graceTimer: unknown = null;
++    private starting: Promise<boolean> | null = null;
++
++    private grace: number;
++    private waitMs: number;
++    private settleMs: number;
++    private pollMs: number;
++
++    constructor(
++        private d: CameraDeps,
++        private o: CameraOptions
++    ) {
++        this.grace = o.graceMs ?? 20_000;
++        this.waitMs = o.waitMs ?? 6000;
++        this.settleMs = o.settleMs ?? 3500;
++        this.pollMs = o.pollMs ?? 250;
++    }
++
++    get isEnabled() {
++        return this.enabled;
++    }
++    get isStopped() {
++        return this.stopped;
++    }
++    get users() {
++        return this.refs;
++    }
++
++    private log(msg: string) {
++        this.d.log(`[FrameCord] camera ${msg}`);
++    }
++
++    private async active() {
++        return (await this.d.exec("systemctl", ["--user", "is-active", "--quiet", CAMERA_UNIT])).code === 0;
++    }
++
++    private busy() {
++        return this.d.consumers(this.d.findDevice() ?? DEFAULT_DEVICE);
++    }
++
++    /** At app start: decide whether on-demand applies here, and stop an idle camera. */
++    async init() {
++        if (this.o.disabled) return this.log("on demand: off (FRAME_CORD_CAMERA_ONDEMAND=0)");
++        if (!this.o.gamescope) return this.log("on demand: off (not in gamescope)");
++        if ((await this.d.exec("systemctl", ["--user", "cat", `${CAMERA_UNIT}.service`])).code !== 0)
++            return this.log(`on demand: off (no systemctl or no ${CAMERA_UNIT} unit)`);
++        this.enabled = true;
++        const active = await this.active();
++        if (this.d.markerExists()) {
++            if (!active) {
++                // an earlier run stopped it and was killed before it could start it again
++                this.owned = this.stopped = true;
++                return this.log("stopped by an earlier run, will start it when needed");
++            }
++            this.d.removeMarker(); // somebody started it since
++        }
++        if (!active) return this.log("on demand: service is not running, leaving it alone");
++        const users = this.busy();
++        if (users.length) return this.log(`left running: in use by pid ${users.join(", ")}`);
++        await this.stopService("idle at start");
++    }
++
++    private async stopService(why: string) {
++        const r = await this.d.exec("systemctl", ["--user", "stop", CAMERA_UNIT]);
++        if (r.code !== 0) return this.log(`stop failed (${r.code}), leaving it`);
++        this.owned = this.stopped = true;
++        this.d.writeMarker();
++        this.log(`stopped (${why})`);
++    }
++
++    /** A user needs the camera: start it if we had stopped it, and wait until it delivers. */
++    async ensure(): Promise<boolean> {
++        if (!this.enabled) return true;
++        this.refs++;
++        if (this.graceTimer) {
++            this.d.clearTimer(this.graceTimer);
++            this.graceTimer = null;
++            this.log("kept running (used again within the grace period)");
++        }
++        if (!this.stopped && !this.starting) return true;
++        this.starting ??= this.startService().finally(() => (this.starting = null));
++        return this.starting;
++    }
++
++    private async startService() {
++        const r = await this.d.exec("systemctl", ["--user", "start", CAMERA_UNIT]);
++        if (r.code !== 0) {
++            this.log(`start failed (${r.code})`);
++            return false;
++        }
++        this.stopped = false;
++        this.d.removeMarker();
++        this.log("started");
++        const t0 = this.d.now();
++        for (;;) {
++            const dev = this.d.findDevice();
++            const elapsed = this.d.now() - t0;
++            if (dev && this.d.isReadable(dev) && elapsed >= this.settleMs) {
++                this.log(`ready ${dev} after ${elapsed} ms`);
++                return true;
++            }
++            if (elapsed >= this.waitMs) {
++                this.log(`not ready after ${elapsed} ms (${dev ?? "no device"}), continuing anyway`);
++                return false;
++            }
++            await this.d.sleep(this.pollMs);
++        }
++    }
++
++    release() {
++        if (!this.enabled || this.refs === 0) return;
++        if (--this.refs > 0 || !this.owned) return;
++        if (this.graceTimer) this.d.clearTimer(this.graceTimer);
++        this.graceTimer = this.d.setTimer(() => void this.graceExpired(), this.grace);
++    }
++
++    private async graceExpired() {
++        this.graceTimer = null;
++        if (this.refs > 0 || this.stopped) return;
++        const users = this.busy();
++        if (users.length) {
++            this.log(`still in use by pid ${users.join(", ")}, checking again later`);
++            this.graceTimer = this.d.setTimer(() => void this.graceExpired(), this.grace);
++            return;
++        }
++        if (!(await this.active())) return;
++        // someone may have asked for it while we were checking
++        if (this.refs > 0) return;
++        await this.stopService("unused");
++    }
++
++    /** App quit: leave the system as we found it (camera running). */
++    restore() {
++        if (this.graceTimer) this.d.clearTimer(this.graceTimer);
++        this.graceTimer = null;
++        if (!this.enabled || !(this.stopped || this.d.markerExists())) return;
++        const r = this.d.execSync("systemctl", ["--user", "start", CAMERA_UNIT]);
++        if (r.code === 0) {
++            this.stopped = false;
++            this.d.removeMarker();
++            this.log("restored on quit (started)");
++        } else {
++            this.log(`restore on quit failed (${r.code}); the launcher will retry`);
++        }
++        this.enabled = false;
++    }
++}
++
++/**
++ * Pids with `dev` open, found through /proc/<pid>/fd. Processes whose command line contains
++ * "v4l2cam" are the camera producer itself and don't count.
++ */
++export function findDeviceUsers(dev: string, procRoot = "/proc", self = process.pid): number[] {
++    const out: number[] = [];
++    let pids: string[];
++    try {
++        pids = readdirSync(procRoot).filter(n => /^\d+$/.test(n));
++    } catch {
++        return out;
++    }
++    for (const pid of pids) {
++        if (Number(pid) === self) continue;
++        let fds: string[];
++        try {
++            fds = readdirSync(join(procRoot, pid, "fd"));
++        } catch {
++            continue; // not ours or already gone
++        }
++        let uses = false;
++        for (const fd of fds) {
++            try {
++                if (readlinkSync(join(procRoot, pid, "fd", fd)) === dev) {
++                    uses = true;
++                    break;
++                }
++            } catch {
++                // fd closed meanwhile
++            }
++        }
++        if (!uses) continue;
++        try {
++            if (PRODUCER.test(readFileSync(join(procRoot, pid, "cmdline"), "utf8"))) continue;
++        } catch {
++            // can't tell: count it as a user, the safe side
++        }
++        out.push(Number(pid));
++    }
++    return out;
++}
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 394ac3d..76a2eca 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -15,6 +15,7 @@ import { existsSync } from "fs";
+ import { app, WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
++import { ensureCamera, releaseCamera } from "./frameCamera";
+ import {
+     AnnexBSplitter,
+     buildFfmpegArgs,
+@@ -75,6 +76,13 @@ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+ }
+ 
+ let current: { proc: ChildProcess; target: WebContents } | null = null;
++let holdsCamera = false;
++
++function releaseHeldCamera() {
++    if (!holdsCamera) return;
++    holdsCamera = false;
++    releaseCamera();
++}
+ 
+ /** Ends the encoder process (and its process group) without touching the camera hold. */
+ function stopProcess() {
+@@ -90,6 +98,7 @@ function stopProcess() {
+ 
+ export function stop() {
+     stopProcess();
++    releaseHeldCamera();
+ }
+ 
+ /** On app quit: no grace period, nothing may outlive us. */
+@@ -139,17 +148,28 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         // an encoder replaced by a newer start() must not end the newer stream
+         if (current !== me) return;
+         current = null;
++        releaseHeldCamera();
+         if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim());
+     });
+ }
+ 
++let startToken = 0;
++
+ export function registerFrameEncoder() {
+     app.on("before-quit", killNow);
+     app.on("will-quit", killNow);
+     handle(IpcEvents.FRAME_HWENC_PROBE, () => probe());
+-    handle(IpcEvents.FRAME_HWENC_START, (e, o: HwEncodeOptions) => {
++    handle(IpcEvents.FRAME_HWENC_START, async (e, o: HwEncodeOptions) => {
+         if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
+         stop();
++        // the headset camera may be switched off while nobody uses it
++        const token = ++startToken;
++        await ensureCamera();
++        if (token !== startToken) {
++            releaseCamera();
++            return false;
++        }
++        holdsCamera = true;
+         start(e.sender, {
+             width: o.width,
+             height: o.height,
+@@ -159,6 +179,7 @@ export function registerFrameEncoder() {
+         return true;
+     });
+     handle(IpcEvents.FRAME_HWENC_STOP, () => {
++        startToken++;
+         stop();
+     });
+ }
+diff --git a/src/main/main.ts b/src/main/main.ts
+index e6ed991..53c1071 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -17,6 +17,7 @@ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+ import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerUpdaterStub } from "./frame";
++import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+@@ -130,6 +131,7 @@ function init() {
+ 
+         logGpuStatus();
+         registerScreenShareHandler();
++        registerFrameCamera();
+         registerFrameEncoder();
+         registerMediaPermissionsHandler();
+         initKeybinds();
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 6ec9557..e280123 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -113,6 +113,11 @@ export const VesktopNative = {
+             ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string) => onEnded(code, log));
+         }
+     },
++    /** Frame Cord: the headset camera feed runs only while something uses it. */
++    frameCamera: {
++        ensure: () => invoke<boolean>(IpcEvents.FRAME_CAMERA_ENSURE),
++        release: () => invoke<void>(IpcEvents.FRAME_CAMERA_RELEASE)
++    },
+     keybinds: {
+         getStatus: () => invoke<KeybindStatus>(IpcEvents.KEYBINDS_GET_STATUS),
+         getSocketPath: () => sendSync<string>(IpcEvents.KEYBINDS_GET_SOCKET_PATH),
+diff --git a/src/renderer/frame/cameraOnDemand.ts b/src/renderer/frame/cameraOnDemand.ts
+new file mode 100644
+index 0000000..ee1c378
+--- /dev/null
++++ b/src/renderer/frame/cameraOnDemand.ts
+@@ -0,0 +1,65 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// The main process keeps the SteamVR camera feed switched off while nothing uses it (see
++// src/main/frameCamera.ts). Every getUserMedia with video asks it to start the feed first
++// and lets go when all video tracks of the returned stream have stopped or ended.
++
++type Camera = { ensure(): Promise<boolean>; release(): Promise<void> };
++
++/** Wraps getUserMedia. `camera` and `md` are injectable for tests. */
++export function installCameraOnDemand(
++    camera: Camera | undefined = (globalThis as any).VesktopNative?.frameCamera,
++    md: MediaDevices = navigator.mediaDevices
++) {
++    if (!camera || !md?.getUserMedia) return;
++    const original = md.getUserMedia.bind(md);
++
++    md.getUserMedia = async constraints => {
++        if (!constraints?.video) return original(constraints);
++        await camera.ensure().catch(() => {});
++        let stream: MediaStream;
++        try {
++            stream = await original(constraints);
++        } catch (e) {
++            camera.release().catch(() => {});
++            throw e;
++        }
++        const tracks = stream.getVideoTracks();
++        if (!tracks.length) {
++            camera.release().catch(() => {});
++            return stream;
++        }
++        // one camera hold per stream, kept until its last video track (or clone) is done
++        let live = 0;
++        const done = () => {
++            if (--live === 0) camera.release().catch(() => {});
++        };
++        const watch = (t: MediaStreamTrack) => {
++            live++;
++            let over = false;
++            const end = () => {
++                if (over) return;
++                over = true;
++                done();
++            };
++            t.addEventListener("ended", end);
++            const stop = t.stop.bind(t);
++            t.stop = () => {
++                stop();
++                end();
++            };
++            const clone = t.clone.bind(t);
++            t.clone = () => {
++                const c = clone();
++                if (!over) watch(c); // a finished track's clone keeps nothing alive
++                return c;
++            };
++        };
++        tracks.forEach(watch);
++        return stream;
++    };
++}
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index b415ab7..db87183 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -31,8 +31,7 @@ export interface StreamQuality {
+ // Small preview for the picker thumbnail; the real stream is opened after the pick
+ const PREVIEW = { height: { ideal: 360 }, frameRate: { ideal: 10, max: 15 } };
+ 
+-async function findHeadsetCamera() {
+-    if (!isLinux) return null;
++async function listHeadsetCamera() {
+     try {
+         const devices = await navigator.mediaDevices.enumerateDevices();
+         return devices.find(d => d.kind === "videoinput" && CAMERA_LABEL.test(d.label)) ?? null;
+@@ -42,6 +41,22 @@ async function findHeadsetCamera() {
+     }
+ }
+ 
++async function findHeadsetCamera() {
++    if (!isLinux) return null;
++    const found = await listHeadsetCamera();
++    if (found) return found;
++    // The camera feed may be switched off (camera on demand) and its device unlisted meanwhile:
++    // start it and look again. The getUserMedia that follows holds it from then on.
++    const camera = VesktopNative.frameCamera;
++    if (!camera) return null;
++    await camera.ensure().catch(() => {});
++    try {
++        return await listHeadsetCamera();
++    } finally {
++        camera.release().catch(() => {});
++    }
++}
++
+ /**
+  * Camera constraints for the stream. Opening the camera at the size and frame rate Discord
+  * will send keeps every later step (scaling, colour conversion, encoding) as small as possible.
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index 490afe4..2c895dd 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -7,6 +7,7 @@
+ import { Logger } from "@vencord/types/utils";
+ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
++import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+ import { clampQuality, DEFAULT_QUALITY } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+@@ -190,6 +191,7 @@ async function getVirtmic() {
+ }
+ 
+ installStreamStats();
++installCameraOnDemand();
+ 
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+ navigator.mediaDevices.getDisplayMedia = async function (opts) {
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 94f656b..551b4ae 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -59,6 +59,9 @@ export const enum IpcEvents {
+     FRAME_HWENC_AU = "FC_HWENC_AU",
+     FRAME_HWENC_ENDED = "FC_HWENC_ENDED",
+ 
++    FRAME_CAMERA_ENSURE = "FC_CAMERA_ENSURE",
++    FRAME_CAMERA_RELEASE = "FC_CAMERA_RELEASE",
++
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+     RPC_CLOSE = "VCD_RPC_CLOSE",

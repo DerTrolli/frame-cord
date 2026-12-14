@@ -24,6 +24,9 @@
 - frame.6 hardware Go Live verified on device: full Beat Saber song at 720p30, streaming ~0.7 core instead of 1.1; renderer still ~53 % of a core (next to slim down).
 - Launcher crash recovery: restarts the app after a crash (e.g. SIGTRAP when SteamVR restarts), with backoff, up to FRAME_CORD_RESTARTS (5) in a row; normal close or TERM ends it. The background update now also rewrites the launcher, so existing installs get launcher fixes.
 
+- frame.7: hardware-stream placeholder is 128x72 (Chromium no longer encodes/draws 720p blank frames); GPU feature status logged at start.
+- frame.8: ffmpeg dies with the app (setpriv --pdeathsig + own process group); headset camera feed on demand (stops steamvr-v4l2cam when unused, ~14% CPU; restores on quit, launcher backstop). Device-unverified: systemctl in the session, /dev/video99 while stopped.
+
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
 - 20:19 test: with WAYLAND_DISPLAY=gamescope-0 no crash; Vesktop's PipeWire stream connected to the gamescope node (both running). The picker shows only "Discord": the gamescope node is the flat 2D output, not the VR view. The SteamVR virtual camera (v4l2loopback, steamvr-v4l2cam "headset view overlay") does carry the headset view; next is reading its format to fix colours and using it as the Go Live source.

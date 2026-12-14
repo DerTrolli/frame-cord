@@ -334,6 +334,25 @@ for l in current previous; do
 done
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
 
+# Camera on demand: the app may stop SteamVR's camera feed (steamvr-v4l2cam) while nobody
+# uses it and leaves this marker. The app starts it again when it quits normally; this is the
+# backstop for crashes and kills. Runs on every way out of the launcher, once the app is gone.
+CAM_MARKER="$BASE/camera-stopped"
+restore_camera() {
+  [ -e "$CAM_MARKER" ] || return 0
+  # a newer instance is running and manages the camera itself
+  pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 && return 0
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
+      note "camera: started steamvr-v4l2cam again"
+    else
+      note "camera: could not start steamvr-v4l2cam"
+    fi
+  fi
+  rm -f "$CAM_MARKER"
+}
+trap restore_camera EXIT
+
 if [ ! -x "$APP" ]; then
   note "no installed version at $APP"
   echo "Frame Cord is not installed. Run install.sh again." >&2

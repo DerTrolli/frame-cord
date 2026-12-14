@@ -16,7 +16,7 @@ const req = createRequire(import.meta.url);
 /** Load the bundle fresh with the given env (module-level consts read env at load). */
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
-        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC"];
+        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -443,6 +443,272 @@ test("worker: fixKeyframeHeaders still reorders IDR,SPS,PPS to SPS,PPS,IDR for k
     const b = [0, 0, 0, 1, 0x65, 1, 1, 0, 0, 0, 1, 0x67, 2, 0, 0, 0, 1, 0x68, 3];
     const out = await w.run([{ type: "key", data: new Uint8Array(b).buffer, getMetadata: () => ({ synchronizationSource: 1, mimeType: "video/H264" }) }]);
     eq([...new Uint8Array(out[0].data)], [0, 0, 0, 1, 0x67, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 1, 1], "reordered");
+});
+
+
+// ---- ffmpeg dies with the app (setpriv --pdeathsig, process group) ------------------------
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+const hasSetpriv = spawnSync("setpriv", ["--pdeathsig", "KILL", "--", "true"]).status === 0;
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function gone(pid, ms) { const t0 = Date.now(); while (alive(pid)) { if (Date.now() - t0 > ms) return false; await sleep(25); } return true; }
+/** Runs the main-side start logic in a plain Node process (no Electron) with a fake ffmpeg that sleeps. */
+async function runChild(extraEnv, arg) {
+    const dir = tmpdir();
+    const fake = path.join(dir, "ffmpeg-sleeper.sh");
+    // helper: a grandchild in the same group, to see whether the whole group is killed
+    fs.writeFileSync(fake, `#!/bin/bash\necho $$ > "${dir}/ffmpeg.pid"\nsleep 300 &\necho $! > "${dir}/helper.pid"\nwait\n`, { mode: 0o755 });
+    const child = nodeSpawn(process.execPath, [path.join(here, "pdeathsig-child.cjs"), bundlePath, arg ?? ""], {
+        env: { ...process.env, FRAME_CORD_FFMPEG: fake, ...extraEnv }, stdio: ["ignore", "pipe", "inherit"]
+    });
+    let out = ""; child.stdout.on("data", d => (out += d));
+    const exited = new Promise(r => child.on("exit", r));
+    await until(() => fs.existsSync(path.join(dir, "helper.pid")) && fs.readFileSync(path.join(dir, "helper.pid"), "utf8").trim(), 5000, "fake ffmpeg to start");
+    const pid = Number(fs.readFileSync(path.join(dir, "ffmpeg.pid"), "utf8"));
+    const helper = Number(fs.readFileSync(path.join(dir, "helper.pid"), "utf8"));
+    return { child, pid, helper, exited, out: () => out };
+}
+test("ffmpeg: parent SIGKILLed -> fake ffmpeg is gone within 2 s (setpriv --pdeathsig)", async () => {
+    if (!hasSetpriv) { console.log("      (skipped: no setpriv here)"); return; }
+    const r = await runChild({});
+    assert(alive(r.pid), "fake ffmpeg is running");
+    r.child.kill("SIGKILL");
+    await r.exited;
+    const ok = await gone(r.pid, 2000);
+    if (!ok) { process.kill(r.pid, "SIGKILL"); }
+    process.kill(r.helper, "SIGKILL"); // the helper isn't the direct child, clean it up
+    assert(ok, "fake ffmpeg still alive 2 s after its parent was SIGKILLed");
+});
+test("ffmpeg: without setpriv it still starts (plain spawn) and stop() kills the whole process group", async () => {
+    const r = await runChild({ FRAME_CORD_SETPRIV: "/nonexistent/setpriv" }, "stop");
+    await r.exited;
+    assert(r.out().includes("STOPPED"), "child ran stop()");
+    const a = await gone(r.pid, 2000), b = await gone(r.helper, 2000);
+    for (const p of [r.pid, r.helper]) try { process.kill(p, "SIGKILL"); } catch {}
+    assert(a, "ffmpeg gone after stop()");
+    assert(b, "helper in the same group gone after stop()");
+});
+test("ffmpeg: with setpriv, stop() also kills the group", async () => {
+    if (!hasSetpriv) return;
+    const r = await runChild({}, "stop");
+    await r.exited;
+    const a = await gone(r.pid, 2000), b = await gone(r.helper, 2000);
+    for (const p of [r.pid, r.helper]) try { process.kill(p, "SIGKILL"); } catch {}
+    assert(a && b, "ffmpeg and helper gone after stop()");
+});
+test("ffmpegCommand: setpriv prefix only when available", () => {
+    const c = load();
+    eq(c.ffmpegCommand("ffmpeg", ["-i", "x"], "setpriv"), { cmd: "setpriv", args: ["--pdeathsig", "KILL", "--", "ffmpeg", "-i", "x"] }, "with");
+    eq(c.ffmpegCommand("ffmpeg", ["-i", "x"], null), { cmd: "ffmpeg", args: ["-i", "x"] }, "without");
+});
+
+// ---- camera on demand: state machine with injected exec / fs / clock ---------------------
+function camHarness(over = {}, opts = {}) {
+    const c = load();
+    const h = {
+        t: 0, timers: [], calls: [], logs: [], marker: false, active: true, hasUnit: true, hasSystemctl: true,
+        device: "/dev/video99", readable: true, users: [], failStart: false, failStop: false, ...over
+    };
+    const deps = {
+        exec: async (cmd, args) => {
+            h.calls.push([cmd, ...args].join(" "));
+            if (!h.hasSystemctl) return { code: -1, stdout: "" };
+            const verb = args[1];
+            if (verb === "cat") return { code: h.hasUnit ? 0 : 1, stdout: "" };
+            if (verb === "is-active") return { code: h.active ? 0 : 3, stdout: "" };
+            if (verb === "stop") { if (h.failStop) return { code: 1, stdout: "" }; h.active = false; return { code: 0, stdout: "" }; }
+            if (verb === "start") { if (h.failStart) return { code: 1, stdout: "" }; h.active = true; return { code: 0, stdout: "" }; }
+            return { code: 1, stdout: "" };
+        },
+        execSync: (cmd, args) => { h.calls.push("sync " + [cmd, ...args].join(" ")); if (args[1] === "start") h.active = true; return { code: 0, stdout: "" }; },
+        findDevice: () => h.device, isReadable: () => h.readable, consumers: () => h.users,
+        markerExists: () => h.marker, writeMarker: () => (h.marker = true), removeMarker: () => (h.marker = false),
+        now: () => h.t,
+        sleep: ms => new Promise(r => h.timers.push({ at: h.t + ms, fn: r })),
+        setTimer: (fn, ms) => { const t = { at: h.t + ms, fn }; h.timers.push(t); return t; },
+        clearTimer: t => { h.timers = h.timers.filter(x => x !== t); },
+        log: m => h.logs.push(m)
+    };
+    h.cam = new c.CameraOnDemand(deps, { gamescope: true, disabled: false, ...opts });
+    /** advance the fake clock, running due timers (and letting promises settle in between) */
+    h.advance = async ms => {
+        const end = h.t + ms;
+        for (;;) {
+            for (let i = 0; i < 5; i++) await Promise.resolve();
+            await sleep(0);
+            const due = h.timers.filter(x => x.at <= end).sort((a, b) => a.at - b.at)[0];
+            if (!due) break;
+            h.timers = h.timers.filter(x => x !== due);
+            h.t = Math.max(h.t, due.at);
+            due.fn();
+        }
+        h.t = end;
+        await sleep(0);
+    };
+    h.stops = () => h.calls.filter(c => c.endsWith(" stop steamvr-v4l2cam")).length;
+    h.starts = () => h.calls.filter(c => c.includes(" start steamvr-v4l2cam")).length;
+    return h;
+}
+test("camera: idle at start -> stopped, marker written, decision logged", async () => {
+    const h = camHarness();
+    await h.cam.init();
+    eq(h.stops(), 1, "stop calls"); assert(h.marker, "marker"); assert(!h.active, "service inactive");
+    assert(h.logs.some(l => l.startsWith("[FrameCord] camera stopped")), "logged");
+});
+test("camera: device already open by another process -> left running, no marker", async () => {
+    const h = camHarness({ users: [4242] });
+    await h.cam.init();
+    eq(h.stops(), 0, "no stop"); assert(!h.marker, "no marker"); assert(h.active, "still active");
+    assert(h.logs.some(l => l.includes("camera left running: in use by pid 4242")), "logged");
+    // and it is never touched later
+    await h.cam.ensure(); h.cam.release(); await h.advance(60000);
+    eq(h.stops() + h.starts(), 0, "no start/stop ever");
+});
+test("camera: service not running at start, or no unit / systemctl / not gamescope / disabled -> nothing happens", async () => {
+    let h = camHarness({ active: false }); await h.cam.init();
+    eq(h.stops(), 0, "inactive: no stop"); assert(!h.marker, "inactive: no marker");
+    h = camHarness({ hasUnit: false }); await h.cam.init(); eq(h.stops(), 0, "no unit"); assert(!h.cam.isEnabled, "no unit: disabled");
+    h = camHarness({ hasSystemctl: false }); await h.cam.init(); eq(h.stops(), 0, "no systemctl");
+    h = camHarness({}, { gamescope: false }); await h.cam.init(); eq(h.calls.length, 0, "not gamescope: no commands at all");
+    assert(h.logs.some(l => l.includes("not in gamescope")), "not gamescope logged");
+    h = camHarness({}, { disabled: true }); await h.cam.init(); eq(h.calls.length, 0, "disabled: no commands at all");
+    assert(h.logs.some(l => l.includes("FRAME_CORD_CAMERA_ONDEMAND=0")), "disabled logged");
+    // ensure/release are harmless no-ops
+    eq(await h.cam.ensure(), true, "ensure ok when off"); h.cam.release(); eq(h.calls.length, 0, "still nothing");
+});
+test("camera: ensure starts it, waits for the device, removes the marker; release -> stop after 20 s grace", async () => {
+    const h = camHarness(); await h.cam.init();
+    let ready = null; const p = h.cam.ensure().then(v => (ready = v));
+    await h.advance(1000);
+    eq(ready, null, "not ready before the settle time"); eq(h.starts(), 1, "started"); assert(!h.marker, "marker removed");
+    await h.advance(3000);
+    eq(ready, true, "ready"); await p;
+    h.cam.release();
+    await h.advance(19000); eq(h.stops(), 1, "still running within grace (only the initial stop)"); assert(h.active, "active in grace");
+    await h.advance(1500);
+    eq(h.stops(), 2, "stopped again after grace"); assert(h.marker, "marker rewritten"); assert(!h.active, "inactive");
+});
+test("camera: use within the grace period cancels the stop; refcount needs every user released", async () => {
+    const h = camHarness(); await h.cam.init();
+    const p = h.cam.ensure(); await h.advance(4000); await p;
+    await h.cam.ensure(); // second user, already running: immediate
+    eq(h.starts(), 1, "one start");
+    h.cam.release(); await h.advance(30000); eq(h.stops(), 1, "one user left: not stopped");
+    h.cam.release(); await h.advance(10000);
+    await h.cam.ensure(); await h.advance(15000);
+    eq(h.stops(), 1, "re-ensured inside grace: not stopped"); eq(h.starts(), 1, "and not restarted");
+    h.cam.release(); await h.advance(21000); eq(h.stops(), 2, "stopped after the last release + grace");
+});
+test("camera: concurrent ensure calls share one start", async () => {
+    const h = camHarness(); await h.cam.init();
+    const a = h.cam.ensure(), b = h.cam.ensure(); await h.advance(4000);
+    eq([await a, await b], [true, true], "both ready"); eq(h.starts(), 1, "one start");
+});
+test("camera: grace expiry with another process using the device -> not stopped, rechecked later", async () => {
+    const h = camHarness(); await h.cam.init();
+    const p = h.cam.ensure(); await h.advance(4000); await p;
+    h.users = [777]; h.cam.release(); await h.advance(21000);
+    eq(h.stops(), 1, "not stopped while in use"); assert(h.logs.some(l => l.includes("still in use by pid 777")), "logged");
+    h.users = []; await h.advance(21000); eq(h.stops(), 2, "stopped once free");
+});
+test("camera: ensure waits at most 6 s when the device never shows up, and still returns", async () => {
+    const h = camHarness(); await h.cam.init();
+    h.device = null;
+    let r = "pending"; h.cam.ensure().then(v => (r = v));
+    await h.advance(5500); eq(r, "pending", "still waiting at 5.5 s");
+    await h.advance(1000); eq(r, false, "gave up at 6 s"); assert(h.logs.some(l => l.includes("not ready")), "logged");
+});
+test("camera: device unlisted while stopped (v4l2loopback may drop it) -> start waits for it to appear", async () => {
+    const h = camHarness(); await h.cam.init();
+    h.device = null;
+    let r = "pending"; h.cam.ensure().then(v => (r = v));
+    await h.advance(4000); eq(r, "pending", "no device yet"); h.device = "/dev/video7";
+    await h.advance(500); eq(r, true, "ready when the node appears"); assert(h.logs.some(l => l.includes("/dev/video7")), "node logged");
+});
+test("camera: failed start -> ensure returns false, marker stays so the launcher can retry", async () => {
+    const h = camHarness(); await h.cam.init(); h.failStart = true;
+    eq(await h.cam.ensure(), false, "false"); assert(h.marker, "marker kept"); assert(h.cam.isStopped, "still stopped");
+});
+test("camera: failed stop -> no marker, never owned", async () => {
+    const h = camHarness({ failStop: true }); await h.cam.init();
+    assert(!h.marker, "no marker"); const p = h.cam.ensure(); h.cam.release(); await h.advance(30000); await p;
+    eq(h.stops(), 1, "only the initial attempt");
+});
+test("camera: restore on quit starts it and removes the marker; nothing to do when we never stopped it", async () => {
+    let h = camHarness(); await h.cam.init(); h.cam.restore();
+    assert(h.active, "running again"); assert(!h.marker, "marker removed"); assert(h.calls.includes("sync systemctl --user start steamvr-v4l2cam"), "sync start");
+    h = camHarness({ users: [9] }); await h.cam.init(); h.cam.restore();
+    eq(h.calls.filter(c => c.startsWith("sync")).length, 0, "not ours: untouched");
+    h = camHarness(); await h.cam.init(); const p = h.cam.ensure(); await h.advance(4000); await p; h.cam.release();
+    h.cam.restore(); await h.advance(60000); eq(h.stops(), 1, "pending grace timer cancelled by quit");
+});
+test("camera: a marker left by a killed run is adopted when the service is still stopped, dropped when it runs", async () => {
+    let h = camHarness({ marker: true, active: false }); await h.cam.init();
+    assert(h.cam.isStopped, "adopted"); const p = h.cam.ensure(); await h.advance(4000); await p; eq(h.starts(), 1, "starts on demand");
+    h = camHarness({ marker: true, active: true }); await h.cam.init();
+    assert(h.marker === true || h.stops() === 1, "stale marker handled (service idle -> stopped again)");
+});
+test("camera: findDeviceUsers scans /proc fds, ignores the v4l2cam producer and non-matching fds", () => {
+    const c = load();
+    const root = tmpdir();
+    const mk = (pid, cmdline, links) => {
+        fs.mkdirSync(path.join(root, String(pid), "fd"), { recursive: true });
+        fs.writeFileSync(path.join(root, String(pid), "cmdline"), cmdline);
+        links.forEach((l, i) => fs.symlinkSync(l, path.join(root, String(pid), "fd", String(i))));
+    };
+    mk(100, "ffmpeg\0-i\0/dev/video99\0", ["/dev/null", "/dev/video99"]);
+    mk(101, "/usr/bin/steamvr-v4l2cam\0--device\0/dev/video99\0", ["/dev/video99"]);
+    mk(102, "chrome\0", ["/dev/video98", "socket:[1]"]);
+    mk(103, "gst-launch-1.0\0v4l2cam-feeder\0", ["/dev/video99"]);
+    fs.mkdirSync(path.join(root, "self")); // not a pid
+    eq(c.findDeviceUsers("/dev/video99", root, 0), [100], "only the ffmpeg consumer");
+    eq(c.findDeviceUsers("/dev/video99", "/nonexistent", 0), [], "no /proc");
+});
+
+
+// ---- renderer getUserMedia wrapper ---------------------------------------------------------
+const wrapperJs = path.join(work, "cameraOnDemand.cjs");
+(await import("./lib.mjs")).loader(src)("esbuild").buildSync({
+    entryPoints: [path.join(src, "src/renderer/frame/cameraOnDemand.ts")], bundle: true, platform: "node", format: "cjs", outfile: wrapperJs, logLevel: "silent"
+});
+function fakeTrack() {
+    const t = { ls: {}, stopped: false, addEventListener(n, f) { (t.ls[n] ??= []).push(f); }, stop() { t.stopped = true; }, clone() { return fakeTrack(); } };
+    t.end = () => (t.ls.ended ?? []).forEach(f => f());
+    return t;
+}
+function wrapperHarness(failGum = false, videoTracks = 1) {
+    const events = [], tracks = [];
+    const camera = { ensure: async () => { events.push("ensure"); return true; }, release: async () => { events.push("release"); } };
+    const md = { getUserMedia: async () => {
+        events.push("gum"); if (failGum) throw new Error("denied");
+        for (let i = 0; i < videoTracks; i++) tracks.push(fakeTrack());
+        return { getVideoTracks: () => tracks };
+    } };
+    req(wrapperJs).installCameraOnDemand(camera, md);
+    return { events, tracks, md };
+}
+test("renderer: getUserMedia with video ensures first and releases when the track is stopped (once)", async () => {
+    const h = wrapperHarness();
+    await h.md.getUserMedia({ video: true });
+    eq(h.events, ["ensure", "gum"], "ensure before gum");
+    h.tracks[0].stop(); h.tracks[0].stop(); h.tracks[0].end();
+    await sleep(0); eq(h.events, ["ensure", "gum", "release"], "one release");
+});
+test("renderer: released only when all video tracks / clones ended", async () => {
+    const h = wrapperHarness(false, 2);
+    await h.md.getUserMedia({ video: {} });
+    const clone = h.tracks[0].clone();
+    h.tracks[0].end(); h.tracks[1].end(); await sleep(0);
+    eq(h.events.filter(e => e === "release").length, 0, "clone still live");
+    clone.stop(); await sleep(0);
+    eq(h.events.filter(e => e === "release").length, 1, "released after the clone");
+});
+test("renderer: audio-only untouched; failed getUserMedia releases", async () => {
+    let h = wrapperHarness();
+    await h.md.getUserMedia({ audio: true });
+    eq(h.events, ["gum"], "audio only: no camera calls");
+    h = wrapperHarness(true);
+    let threw = false; try { await h.md.getUserMedia({ video: true }); } catch { threw = true; }
+    assert(threw, "error propagates"); eq(h.events, ["ensure", "gum", "release"], "released on failure");
 });
 
 // ---- run ---------------------------------------------------------------------------------

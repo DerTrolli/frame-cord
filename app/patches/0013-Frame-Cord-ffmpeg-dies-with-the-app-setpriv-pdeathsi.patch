@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 00:40:39 +0000
+Subject: [PATCH 13/14] Frame Cord: ffmpeg dies with the app (setpriv
+ --pdeathsig, own process group, killed on quit)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frameEncoder.ts     | 66 +++++++++++++++++++++++++++++++-----
+ src/main/frameEncoderCore.ts | 10 ++++++
+ 2 files changed, 67 insertions(+), 9 deletions(-)
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 5b28537..394ac3d 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -9,15 +9,16 @@
+ // headset camera and encodes it on the Frame's own video encoder (V4L2 m2m). The H.264
+ // access units are sent to the renderer, which swaps them into Discord's video sender.
+ 
+-import { ChildProcess, execFile, spawn } from "child_process";
++import { ChildProcess, execFile, spawn, spawnSync } from "child_process";
+ import { existsSync } from "fs";
+ 
+-import { WebContents } from "electron";
++import { app, WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import {
+     AnnexBSplitter,
+     buildFfmpegArgs,
++    ffmpegCommand,
+     findHeadsetCameraDevice,
+     HwEncodeOptions,
+     streamBitrate
+@@ -46,24 +47,66 @@ export function probe() {
+     return probeResult;
+ }
+ 
++const SETPRIV = process.env.FRAME_CORD_SETPRIV || "setpriv";
++let setprivOk: boolean | null = null;
++
++/** Whether `setpriv --pdeathsig` works here; probed once. */
++function canPdeathsig() {
++    if (setprivOk === null) {
++        try {
++            setprivOk = spawnSync(SETPRIV, ["--pdeathsig", "KILL", "--", "true"], { timeout: 3000 }).status === 0;
++        } catch {
++            setprivOk = false;
++        }
++        console.log(
++            `[FrameCord] hw-encode ffmpeg ${setprivOk ? "dies with the app (setpriv --pdeathsig)" : "has no parent-death signal (no setpriv)"}`
++        );
++    }
++    return setprivOk;
++}
++
++/** ffmpeg runs in its own process group, so the whole group can be signalled. */
++function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
++    try {
++        if (proc.pid) process.kill(-proc.pid, sig);
++    } catch {
++        // already gone
++    }
++}
++
+ let current: { proc: ChildProcess; target: WebContents } | null = null;
+ 
+-export function stop() {
++/** Ends the encoder process (and its process group) without touching the camera hold. */
++function stopProcess() {
+     if (!current) return;
+     const { proc } = current;
+     current = null;
+-    proc.kill("SIGTERM");
+-    setTimeout(() => proc.exitCode === null && proc.kill("SIGKILL"), 2000);
++    killGroup(proc, "SIGTERM");
++    setTimeout(() => {
++        // the group, not just the child: ffmpeg may have helpers
++        if (proc.exitCode === null && proc.signalCode === null) killGroup(proc, "SIGKILL");
++    }, 2000).unref();
+ }
+ 
+-export function start(target: WebContents, o: HwEncodeOptions) {
++export function stop() {
++    stopProcess();
++}
++
++/** On app quit: no grace period, nothing may outlive us. */
++function killNow() {
++    if (current) killGroup(current.proc, "SIGKILL");
+     stop();
++}
++
++export function start(target: WebContents, o: HwEncodeOptions) {
++    stopProcess();
+     o = { scaler: (process.env.FRAME_CORD_HWENC_SCALER as "cpu" | "vulkan") || "vulkan", ...o };
+     const device = findHeadsetCameraDevice() ?? "/dev/video99";
+     const args = buildFfmpegArgs(device, o);
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
+ 
+-    const proc = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
++    const { cmd, args: spawnArgs } = ffmpegCommand(FFMPEG, args, canPdeathsig() ? SETPRIV : null);
++    const proc = spawn(cmd, spawnArgs, { stdio: ["ignore", "pipe", "pipe"], detached: true });
+     const me = { proc, target };
+     current = me;
+     let units = 0;
+@@ -76,7 +119,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     if (o.scaler === "vulkan") {
+         setTimeout(
+             () => {
+-                if (current === me && units === 0) proc.kill("SIGKILL");
++                if (current === me && units === 0) killGroup(proc, "SIGKILL");
+             },
+             Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000
+         );
+@@ -101,9 +144,12 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+ }
+ 
+ export function registerFrameEncoder() {
++    app.on("before-quit", killNow);
++    app.on("will-quit", killNow);
+     handle(IpcEvents.FRAME_HWENC_PROBE, () => probe());
+     handle(IpcEvents.FRAME_HWENC_START, (e, o: HwEncodeOptions) => {
+         if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
++        stop();
+         start(e.sender, {
+             width: o.width,
+             height: o.height,
+@@ -112,5 +158,7 @@ export function registerFrameEncoder() {
+         });
+         return true;
+     });
+-    handle(IpcEvents.FRAME_HWENC_STOP, () => stop());
++    handle(IpcEvents.FRAME_HWENC_STOP, () => {
++        stop();
++    });
+ }
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 427aa51..b220257 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -53,6 +53,16 @@ export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): strin
+     return null;
+ }
+ 
++/**
++ * Command line for starting ffmpeg so that it dies with us: under `setpriv --pdeathsig KILL`
++ * the kernel kills it when the app dies for any reason (even SIGKILL), instead of leaving it
++ * reparented to init and encoding forever. Plain when setpriv can't do that.
++ */
++export function ffmpegCommand(ffmpeg: string, args: string[], setpriv: string | null): { cmd: string; args: string[] } {
++    if (!setpriv) return { cmd: ffmpeg, args };
++    return { cmd: setpriv, args: ["--pdeathsig", "KILL", "--", ffmpeg, ...args] };
++}
++
+ /** Even width for a height, keeping 16:9 like Discord's own stream sizes. */
+ export function streamSize(height: number) {
+     const h = Math.max(2, Math.round(height / 2) * 2);

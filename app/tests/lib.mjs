@@ -20,7 +20,7 @@ export async function bundleMain(src, here, outFile) {
     const stubs = path.join(here, "stubs");
     await esbuild.build({
         stdin: {
-            contents: `export * from "main/frameEncoderCore"; import * as enc from "main/frameEncoder"; export { enc };`,
+            contents: `export * from "main/frameEncoderCore"; export * from "main/frameCameraCore"; import * as enc from "main/frameEncoder"; export { enc };`,
             resolveDir: src, loader: "ts"
         },
         bundle: true, platform: "node", format: "cjs", outfile: outFile, logLevel: "silent",

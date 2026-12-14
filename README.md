@@ -17,6 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/ins
 
 This installs the latest release, adds Frame Cord to the menu and to autostart (in place of Vesktop's autostart), and sets up the launcher. The launcher checks for a new release every time it starts and installs it for the next start. If Frame Cord crashes (for example when SteamVR restarts), the launcher starts it again after a few seconds, up to 5 times in a row; closing the window still quits it. Set `FRAME_CORD_RESTARTS=0` to turn this off.
 
+To save power, Frame Cord switches off SteamVR's headset-camera feed (`steamvr-v4l2cam`) while nothing uses it and switches it back on for Go Live or the camera, and when Frame Cord quits. It never touches the feed if another app is using it. Set `FRAME_CORD_CAMERA_ONDEMAND=0` to leave the feed alone.
+
 - Go back one version: `~/.local/share/frame-cord/install.sh --rollback`
 - Remove everything and restore Vesktop's autostart: `~/.local/share/frame-cord/install.sh --remove`
 

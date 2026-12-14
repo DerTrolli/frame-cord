@@ -636,13 +636,62 @@ case_crash_restart() {
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
+case_camera_restore() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  # systemctl shim: records its calls
+  mkdir -p "$HOME/shim"
+  cat >"$HOME/shim/systemctl" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >>"$HOME/record/systemctl"
+exit 0
+SHIM
+  chmod +x "$HOME/shim/systemctl"
+  export PATH="$HOME/shim:$PATH"
+  mkdir -p "$HOME/record"; : >"$HOME/record/systemctl"
+  # No marker: the launcher leaves the camera alone.
+  "$LAUNCHER"
+  expect "no marker: systemctl not called" eq "$(wc -l <"$HOME/record/systemctl" | tr -d ' ')" 0
+  # Marker left by the app: the launcher starts the camera when it exits, and removes the marker.
+  touch "$BASE/camera-stopped"
+  "$LAUNCHER"; rc=$?
+  expect "launcher exits 0" eq "$rc" 0
+  expect "camera unit started" eq "$(cat "$HOME/record/systemctl")" "--user start steamvr-v4l2cam"
+  expect "marker removed" absent "$BASE/camera-stopped"
+  expect "restore logged" has "$BASE/launcher.log" "camera: started steamvr-v4l2cam again"
+  # Also after a crash loop gives up.
+  : >"$HOME/record/systemctl"; touch "$BASE/camera-stopped"
+  printf 'SEGV\nSEGV\n' >"$HOME/record/crash"
+  FRAME_CORD_RESTARTS=1 "$LAUNCHER"; rc=$?
+  expect "gave up with the crash status" eq "$rc" 139
+  expect "crash loop: camera started" eq "$(cat "$HOME/record/systemctl")" "--user start steamvr-v4l2cam"
+  expect "crash loop: marker removed" absent "$BASE/camera-stopped"
+  # And when the launcher is stopped with TERM while the app runs.
+  : >"$HOME/record/systemctl"; : >"$HOME/record/count"; touch "$HOME/record/hang" "$BASE/camera-stopped"
+  "$LAUNCHER" & lp=$!
+  started() { [ "$(runs)" -ge 1 ]; }
+  wait_for 5 started; sleep 0.3
+  kill -TERM "$lp"; wait "$lp"
+  expect "TERM: camera started" eq "$(cat "$HOME/record/systemctl")" "--user start steamvr-v4l2cam"
+  expect "TERM: marker removed" absent "$BASE/camera-stopped"
+  rm -f "$HOME/record/hang"
+  # Without systemctl nothing breaks, the marker is dropped.
+  rm -rf "$HOME/shim"; export PATH="$ROOT/shims:$REAL_PATH"
+  touch "$BASE/camera-stopped"
+  "$LAUNCHER"; rc=$?
+  expect "no systemctl: launcher exits 0" eq "$rc" 0
+  expect "no systemctl: marker removed" absent "$BASE/camera-stopped"
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
-  public_no_token stale_vesktop_autostart crash_restart
+  public_no_token stale_vesktop_autostart crash_restart camera_restore
 )
 
 FAILED=0 RAN=0
