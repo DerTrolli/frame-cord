@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Writes stubs_system.inc and stubs_overlay.inc: default-returning overrides for every pure
-virtual method of vr::IVRSystem and vr::IVROverlay in the pinned openvr.h, except the ones
+"""Writes stubs_system.inc, stubs_overlay.inc, stubs_compositor.inc and stubs_input.inc: default-returning overrides for every pure
+virtual method of vr::IVRSystem, vr::IVROverlay, vr::IVRCompositor and vr::IVRInput in the pinned openvr.h, except the ones
 the mock implements itself (SKIP). Usage: gen_stubs.py openvr.h outdir"""
 import re
 import sys
 
 SKIP = {
     "IVRSystem": {"GetDeviceToAbsoluteTrackingPose", "PollNextEvent", "AcknowledgeQuit_Exiting",
-                  "SetSDKVersion", "GetRuntimeVersion", "GetOutputDevice"},
+                  "SetSDKVersion", "GetRuntimeVersion", "GetOutputDevice", "GetTrackedDeviceClass",
+                  "GetStringTrackedDeviceProperty", "GetInt32TrackedDeviceProperty", "GetControllerState",
+                  "GetControllerRoleForTrackedDeviceIndex", "IsTrackedDeviceConnected"},
     "IVROverlay": {"CreateOverlay", "CreateDashboardOverlay", "DestroyOverlay", "SetOverlayFlag",
                    "SetOverlayWidthInMeters", "SetOverlayInputMethod", "SetOverlayMouseScale",
                    "SetOverlayRaw", "SetOverlayTexture", "ClearOverlayTexture", "SetOverlayTransformAbsolute",
                    "SetOverlayTransformTrackedDeviceRelative", "GetTransformForOverlayCoordinates", "ShowOverlay", "PollNextOverlayEvent",
                    "ShowKeyboardForOverlay", "HideKeyboard", "HideOverlay", "IsOverlayVisible"},
     "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired"},
+    "IVRInput": {"SetActionManifestPath", "GetActionSetHandle", "GetActionHandle", "UpdateActionState",
+                 "GetSkeletalSummaryData", "GetSkeletalTrackingLevel"},
 }
 
 
@@ -35,7 +39,7 @@ def main():
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r"^\s*#.*$", "", text, flags=re.M)
     for cls, out in (("IVRSystem", "stubs_system.inc"), ("IVROverlay", "stubs_overlay.inc"),
-                     ("IVRCompositor", "stubs_compositor.inc")):
+                     ("IVRCompositor", "stubs_compositor.inc"), ("IVRInput", "stubs_input.inc")):
         body = class_body(text, cls)
         lines = []
         n = 0

@@ -43,10 +43,10 @@ if(FC_OVERLAY_MOCK)
   set(GEN "${CMAKE_BINARY_DIR}/gen")
   file(MAKE_DIRECTORY "${GEN}")
   add_custom_command(
-    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc"
+    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc"
     COMMAND "${Python3_EXECUTABLE}" -I "${MOCK_DIR}/gen_stubs.py" "${FC_OVERLAY_OPENVR_DIR}/openvr.h" "${GEN}"
     DEPENDS "${MOCK_DIR}/gen_stubs.py" "${FC_OVERLAY_OPENVR_DIR}/openvr.h")
-  add_library(openvr_api SHARED "${MOCK_DIR}/mock_openvr.cpp" "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc")
+  add_library(openvr_api SHARED "${MOCK_DIR}/mock_openvr.cpp" "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc")
   target_include_directories(openvr_api SYSTEM PRIVATE "${FC_OVERLAY_OPENVR_DIR}")
   target_include_directories(openvr_api PRIVATE "${GEN}")
   set_target_properties(openvr_api PROPERTIES CXX_VISIBILITY_PRESET default)

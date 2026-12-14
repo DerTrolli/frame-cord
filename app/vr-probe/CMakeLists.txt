@@ -36,28 +36,38 @@ target_link_libraries(vr-probe PRIVATE ${CMAKE_DL_LIBS})
 set_target_properties(vr-probe PROPERTIES
   BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN" BUILD_WITH_INSTALL_RPATH ON)
 
+# fc-input-probe: what an overlay app can read about hands and controllers (no Vulkan, no overlay)
+add_executable(fc-input-probe src/input-probe.cpp)
+target_include_directories(fc-input-probe SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}")
+set_target_properties(fc-input-probe PROPERTIES
+  BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN" BUILD_WITH_INSTALL_RPATH ON)
+
 if(VR_PROBE_MOCK)
   # Generate stub overrides for every pure virtual of IVRSystem / IVROverlay / IVRCompositor from the pinned header
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(GEN "${CMAKE_BINARY_DIR}/gen")
   file(MAKE_DIRECTORY "${GEN}")
   add_custom_command(
-    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc"
+    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc"
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py"
             "${VR_PROBE_OPENVR_DIR}/openvr.h" "${GEN}"
     DEPENDS "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py" "${VR_PROBE_OPENVR_DIR}/openvr.h")
-  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc")
+  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc")
   target_include_directories(openvr_api SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}")
   target_include_directories(openvr_api PRIVATE "${GEN}")
   set_target_properties(openvr_api PROPERTIES CXX_VISIBILITY_PRESET default)
-  add_dependencies(vr-probe openvr_api)
-  target_link_options(vr-probe PRIVATE "LINKER:--no-as-needed")
-  target_link_directories(vr-probe PRIVATE "${CMAKE_BINARY_DIR}/bin")
+  foreach(t vr-probe fc-input-probe)
+    add_dependencies(${t} openvr_api)
+    target_link_options(${t} PRIVATE "LINKER:--no-as-needed")
+    target_link_directories(${t} PRIVATE "${CMAKE_BINARY_DIR}/bin")
+  endforeach()
 else()
   if(NOT EXISTS "${VR_PROBE_OPENVR_DIR}/libopenvr_api.so")
     message(FATAL_ERROR "${VR_PROBE_OPENVR_DIR}/libopenvr_api.so missing")
   endif()
   target_link_directories(vr-probe PRIVATE "${VR_PROBE_OPENVR_DIR}")
+  target_link_directories(fc-input-probe PRIVATE "${VR_PROBE_OPENVR_DIR}")
 endif()
 # The SDK's .so has no SONAME; -l: records NEEDED as plain libopenvr_api.so (found via $ORIGIN)
 target_link_libraries(vr-probe PRIVATE -l:libopenvr_api.so)
+target_link_libraries(fc-input-probe PRIVATE -l:libopenvr_api.so)

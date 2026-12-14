@@ -11,6 +11,8 @@
 // SetOverlayTexture records type, handle, format and size; $OPENVR_MOCK_TEXTURE_ERROR=<code> makes it return
 // that EVROverlayError. A "TOTAL ..." line with the call counts is written at VR_ShutdownInternal.
 // $OPENVR_MOCK_INITFAIL=1 makes VR_InitInternal2 fail with VRInitError_Init_NoServerForBackgroundApp.
+// $OPENVR_MOCK_HANDS=1 (for fc-input-probe): two hand devices with poses, controller types and legacy state, plus an
+// IVRInput whose left skeleton curls into a fist (see FakeInput). Without it no tracked device exists and IVRInput is absent.
 //
 // Scripted input for fc-overlay ($OPENVR_MOCK_EVENTS=<file>): the dashboard overlay then gets no canned
 // script. Instead every line appended to that file (after VR_Init) is replayed as an event for it:
@@ -49,6 +51,8 @@ namespace {
 std::recursive_mutex g_mu;
 FILE *g_log = nullptr;
 bool g_inited = false;
+
+bool hands_mode() { return getenv("OPENVR_MOCK_HANDS") != nullptr; }
 
 void rec(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rec(const char *fmt, ...) {
@@ -200,6 +204,15 @@ public:
         p[0].bPoseIsValid = true;
         p[0].bDeviceIsConnected = true;
         p[0].eTrackingResult = TrackingResult_Running_OK;
+        if (hands_mode() && n > 2) {
+            // left hand 20 cm in front of the face, right hand 60 cm to the right
+            HmdMatrix34_t l = {{{1, 0, 0, 0.5f}, {0, 1, 0, 1.6f}, {0, 0, 1, -0.2f}}};
+            HmdMatrix34_t r = {{{1, 0, 0, 1.1f}, {0, 1, 0, 1.6f}, {0, 0, 1, 0}}};
+            p[1].mDeviceToAbsoluteTracking = l;
+            p[2].mDeviceToAbsoluteTracking = r;
+            p[1].bPoseIsValid = p[2].bPoseIsValid = true;
+            p[1].bDeviceIsConnected = p[2].bDeviceIsConnected = true;
+        }
     }
     bool PollNextEvent(VREvent_t *e, uint32_t) override {
         pump_events();
@@ -211,6 +224,48 @@ public:
         return true;
     }
     void AcknowledgeQuit_Exiting() override { rec("AcknowledgeQuit_Exiting"); }
+    // Hands mode ($OPENVR_MOCK_HANDS=1): 0 HMD, 1 left hand (type mock_hand), 2 right controller
+    // (type mock_controller). Otherwise no device exists, like the generated stubs answered before.
+    ETrackedDeviceClass GetTrackedDeviceClass(TrackedDeviceIndex_t i) override {
+        if (!hands_mode() || i > 2) return TrackedDeviceClass_Invalid;
+        return i == 0 ? TrackedDeviceClass_HMD : TrackedDeviceClass_Controller;
+    }
+    bool IsTrackedDeviceConnected(TrackedDeviceIndex_t i) override { return hands_mode() && i <= 2; }
+    ETrackedControllerRole GetControllerRoleForTrackedDeviceIndex(TrackedDeviceIndex_t i) override {
+        if (!hands_mode()) return TrackedControllerRole_Invalid;
+        return i == 1 ? TrackedControllerRole_LeftHand : i == 2 ? TrackedControllerRole_RightHand : TrackedControllerRole_Invalid;
+    }
+    int32_t GetInt32TrackedDeviceProperty(TrackedDeviceIndex_t i, ETrackedDeviceProperty, ETrackedPropertyError *e) override {
+        if (e) *e = TrackedProp_UnknownProperty;
+        return 0;
+    }
+    uint32_t GetStringTrackedDeviceProperty(TrackedDeviceIndex_t i, ETrackedDeviceProperty p, char *v, uint32_t n, ETrackedPropertyError *e) override {
+        std::string out;
+        if (hands_mode() && i <= 2) {
+            if (p == Prop_ControllerType_String && i > 0) out = i == 1 ? "mock_hand" : "mock_controller";
+            else if (p == Prop_ModelNumber_String) out = i == 0 ? "Mock HMD" : "Mock \"hand\"\nmodel";
+            else if (p == Prop_SerialNumber_String) out = "MOCK-" + std::to_string(i);
+            else if (p == Prop_InputProfilePath_String && i > 0) out = "{mock}/input/mock_profile.json";
+        }
+        if (out.empty()) {
+            if (e) *e = TrackedProp_UnknownProperty;
+            if (n) v[0] = 0;
+            return 0;
+        }
+        if (e) *e = TrackedProp_Success;
+        if (n) snprintf(v, n, "%s", out.c_str());
+        return (uint32_t)out.size() + 1;
+    }
+    // right controller: legacy state readable, button 2 pressed during calls 10-14; left hand: not readable
+    bool GetControllerState(TrackedDeviceIndex_t i, VRControllerState_t *st, uint32_t) override {
+        if (!hands_mode() || i != 2) return false;
+        static int calls = 0;
+        calls++;
+        memset(st, 0, sizeof *st);
+        st->unPacketNum = (uint32_t)calls;
+        if (calls >= 10 && calls < 15) st->ulButtonPressed = 1ull << 2;
+        return true;
+    }
     void GetOutputDevice(uint64_t *d, ETextureType t, VkInstance_T *inst) override {
         rec("GetOutputDevice type=%d instance_nonnull=%d", (int)t, inst != nullptr);
         *d = 0;
@@ -226,6 +281,51 @@ uint32_t copy_str(const char *env, char *buf, uint32_t n) {
     }
     return s.empty() ? 0 : (uint32_t)s.size() + 1;
 }
+
+// IVRInput for hands mode: the left skeleton curls all fingers a bit more on every summary call
+// (0.05 per call, so a fist after 20 calls); the right one has no data. Records the manifest it got.
+class FakeInput : public IVRInput {
+public:
+#include "stubs_input.inc"
+    int summary_calls = 0, updates = 0;
+    EVRInputError SetActionManifestPath(const char *path) override {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::string m = ss.str();
+        int types = 0;
+        for (size_t at = 0; (at = m.find("\"controller_type\"", at)) != std::string::npos; at++) types++;
+        rec("SetActionManifestPath readable=%d skeleton=%d default_bindings=%d", f.good() || !m.empty(),
+            m.find("\"type\": \"skeleton\"") != std::string::npos, types);
+        return VRInputError_None;
+    }
+    EVRInputError GetActionSetHandle(const char *name, VRActionSetHandle_t *h) override {
+        rec("GetActionSetHandle %s", name);
+        *h = 100;
+        return VRInputError_None;
+    }
+    EVRInputError GetActionHandle(const char *name, VRActionHandle_t *h) override {
+        rec("GetActionHandle %s", name);
+        *h = strstr(name, "left") ? 1 : 2;
+        return VRInputError_None;
+    }
+    EVRInputError UpdateActionState(VRActiveActionSet_t *sets, uint32_t size, uint32_t count) override {
+        if (updates++ == 0) rec("UpdateActionState set=%llu size=%u count=%u", (unsigned long long)sets[0].ulActionSet, size, count);
+        return size == sizeof(VRActiveActionSet_t) ? VRInputError_None : VRInputError_InvalidParam;
+    }
+    EVRInputError GetSkeletalSummaryData(VRActionHandle_t a, EVRSummaryType, VRSkeletalSummaryData_t *s) override {
+        if (a != 1) return VRInputError_NoData;
+        float c = std::fmin(1.0f, 0.05f * (float)++summary_calls);
+        for (float &f : s->flFingerCurl) f = c;
+        return VRInputError_None;
+    }
+    EVRInputError GetSkeletalTrackingLevel(VRActionHandle_t a, EVRSkeletalTrackingLevel *l) override {
+        if (a != 1) return VRInputError_NoData;
+        *l = VRSkeletalTracking_Partial;
+        return VRInputError_None;
+    }
+};
+FakeInput g_input;
 
 class FakeCompositor : public IVRCompositor {
 public:
@@ -437,6 +537,7 @@ VR_INTERFACE void *VR_CALLTYPE VR_GetGenericInterface(const char *v, EVRInitErro
     if (!strcmp(v, IVRSystem_Version)) return &g_sys;
     if (!strcmp(v, IVROverlay_Version)) return &g_overlay;
     if (!strcmp(v, IVRCompositor_Version)) return &g_comp;
+    if (!strcmp(v, IVRInput_Version) && hands_mode()) return &g_input;
     *e = VRInitError_Init_InterfaceNotFound;
     return nullptr;
 }

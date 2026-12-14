@@ -165,5 +165,63 @@ hasnt "$work/out6.txt" 'SUMMARY' "no summary without Vulkan"
 has "$m" 'VR_ShutdownInternal' "VR_Shutdown called on the Vulkan failure path"
 hasnt "$m" 'CreateOverlay|CreateDashboardOverlay' "no overlays created without Vulkan"
 
+echo "--- fc-input-probe: hands, finger curls, legacy buttons, head-relative positions"
+ip="$work/b/bin/fc-input-probe"
+[ -x "$ip" ] && ok "built fc-input-probe" || { bad "fc-input-probe missing"; exit 1; }
+readelf -d "$ip" | grep -q 'libstdc++' && bad "fc-input-probe: libstdc++ is linked statically" || ok "fc-input-probe: libstdc++ is linked statically"
+: >"$m"
+mkdir -p "$work/iptmp"
+start=$(date +%s)
+TMPDIR="$work/iptmp" OPENVR_MOCK_HANDS=1 "$ip" --seconds 3 --log "$work/ip.log" >"$work/ip.out" 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - start ))
+[ "$rc" -eq 0 ] && ok "exit code 0" || bad "exit code $rc"
+[ "$elapsed" -le 5 ] && ok "--seconds 3 respected (${elapsed} s)" || bad "--seconds 3 took ${elapsed} s"
+cmp -s "$work/ip.log" "$work/ip.out" && ok "--log file matches stdout" || bad "--log file differs from stdout"
+has "$m" 'VR_InitInternal2 type=2' "overlay application type (never a scene app)"
+has "$work/ip.out" 'found device 1: class=controller role=left .*type=mock_hand .*profile=\{mock\}/input/mock_profile.json' "devices listed with type and input profile"
+has "$work/ip.out" 'model="Mock  hand  model"' "quotes and newlines in properties cannot break a log line"
+has "$m" 'SetActionManifestPath readable=1 skeleton=1 default_bindings=2' "manifest with skeleton actions and a binding per controller type"
+has "$work/ip.out" 'skeleton left: summary -> 0 \(finger curls available\)' "left finger curls read"
+has "$work/ip.out" 'skeleton left: tracking level 1' "tracking level logged"
+has "$work/ip.out" 'skeleton left: curl .*FIST' "fist recognized in the log"
+has "$work/ip.out" 'skeleton right: summary -> 13' "missing skeleton data logged with its error"
+n=$(grep -c 'skeleton right: summary' "$work/ip.out")
+[ "$n" -eq 1 ] && ok "an unchanged error is logged once" || bad "right summary error logged $n times"
+has "$work/ip.out" 'device 1: legacy controller state NOT readable' "unreadable legacy state logged"
+has "$work/ip.out" 'device 2 \(right\): buttons pressed=0x4' "button press seen through legacy state"
+has "$work/ip.out" 'near face: device 1 \(left\) 0.20 m, right \+0.00 up \+0.00 forward \+0.20' "hand position relative to the head"
+hasnt "$work/ip.out" 'near face: device 2' "far hand not logged as near"
+n=$(grep -c 'near face: device 1' "$work/ip.out")
+[ "$n" -le 7 ] && ok "near-face lines rate limited ($n in 3 s)" || bad "near-face lines not rate limited ($n in 3 s)"
+n=$(grep -c 'GetDeviceToAbsoluteTrackingPose' "$m")
+[ "$n" -ge 25 ] && [ "$n" -le 32 ] && ok "polls at 10 Hz ($n pose reads in 3 s)" || bad "unexpected poll count $n in 3 s"
+has "$work/ip.out" 'summary skeleton left: 30 samples' "summary with sample counts"
+has "$work/ip.out" 'summary device 2: .*buttons seen 0x4' "summary with buttons seen"
+has "$work/ip.out" 'clean exit' "clean exit"
+has "$m" 'VR_ShutdownInternal' "VR_Shutdown called"
+[ -z "$(ls -A "$work/iptmp")" ] && ok "manifest files removed" || bad "left files behind: $(ls "$work/iptmp")"
+
+echo "--- fc-input-probe: no IVRInput, signals, bad options, no SteamVR"
+: >"$m"
+TMPDIR="$work/iptmp" "$ip" --seconds 1 >"$work/ip2.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "runs without IVRInput or devices" || bad "exit code $rc without IVRInput"
+has "$work/ip2.out" 'IVRInput: not available' "missing IVRInput logged"
+TMPDIR="$work/iptmp" OPENVR_MOCK_HANDS=1 "$ip" --seconds 30 >"$work/ip3.out" 2>&1 &
+p=$!; cpids="$cpids $p"
+sleep 1; kill -TERM "$p"; wait "$p"; rc=$?
+[ "$rc" -eq 0 ] && ok "SIGTERM: exit code 0" || bad "SIGTERM: exit code $rc"
+has "$work/ip3.out" 'stopped by signal' "SIGTERM: summary says so"
+has "$work/ip3.out" 'clean exit' "SIGTERM: clean exit"
+for args in "--seconds 0" "--seconds 601" "--hz 31" "--bogus"; do
+    # shellcheck disable=SC2086
+    "$ip" $args >/dev/null 2>&1; rc=$?
+    [ "$rc" -eq 2 ] && ok "rejects $args" || bad "$args: exit code $rc"
+done
+OPENVR_MOCK_INITFAIL=1 "$ip" --seconds 1 >"$work/ip4.out" 2>&1; rc=$?
+[ "$rc" -eq 3 ] && ok "VR_Init failure: exit code 3" || bad "VR_Init failure: exit code $rc"
+has "$work/ip4.out" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp' "VR_Init failure explained"
+
 [ "$fail" -eq 0 ] && echo "vr-probe: all checks passed" || echo "vr-probe: FAILED"
 exit "$fail"

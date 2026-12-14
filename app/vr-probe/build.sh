@@ -27,6 +27,7 @@ cmake -S "$here" -B "$work" -DVR_PROBE_OPENVR_DIR="$openvr" "${cross[@]}" >"$wor
 
 mkdir -p "$out"
 cp "$work/bin/vr-probe" "$out/vr-probe"
+cp "$work/bin/fc-input-probe" "$out/fc-input-probe"
 cp "$openvr/libopenvr_api.so" "$out/libopenvr_api.so"
 cp "$openvr/LICENSE" "$out/LICENSE.openvr.txt"
 file_out=$(file -b "$out/vr-probe" 2>/dev/null || true)

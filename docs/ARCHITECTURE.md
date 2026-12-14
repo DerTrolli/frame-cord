@@ -137,6 +137,8 @@ Also in gamescope, closing the window quits the app (there is no tray).
 
 It only measures. Its results shaped the helper below.
 
+`fc-input-probe` (same directory and build, shipped next to it) answers what an overlay app can read about hands and controllers, before a hands-free mute gesture or a controller menu is built: tracked devices (class, role, controller type, input profile), IVRInput finger curls through skeleton actions (it writes an action manifest with a skeleton binding for every controller type it sees), legacy controller buttons, and where each hand is relative to the head. It creates no overlay, polls at 10 Hz, stops after `--seconds` (default 60, at most 600) and removes its manifest files.
+
 ## SteamVR overlay (phase 1, opt-in)
 
 Own VR window instead of relying on Steam's detach of the flat window. Off unless `FRAME_CORD_OVERLAY=1` in gamescope **and** `fc-overlay` sits next to the app binary (`FRAME_CORD_OVERLAY_BIN` overrides the path). Off means no change at all.
