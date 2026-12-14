@@ -269,6 +269,12 @@ case_launcher_args() {
   FRAME_CORD_UPDATE=0 "$LAUNCHER"
   expect "old log rotated" eq "$(cat "$HOME/.local/share/frame-cord/app.log.1")" old-run
   expect "no stale app.log" absent "$HOME/.local/share/frame-cord/app.log"
+  # Five runs are kept: .1 newest ... .5 oldest, older ones dropped.
+  L="$HOME/.local/share/frame-cord"
+  for r in 2 3 4 5 6 7; do echo "run$r" >"$L/app.log"; FRAME_CORD_UPDATE=0 "$LAUNCHER"; done
+  expect "newest previous run in app.log.1" eq "$(cat "$L/app.log.1")" run7
+  expect "fifth-newest run in app.log.5" eq "$(cat "$L/app.log.5")" run3
+  expect "no app.log.6" absent "$L/app.log.6"
   # Niceness: default 5, FRAME_CORD_NICE overrides, 0 means no nice.
   base_ni="$(ps -o ni= -p $$ | tr -d " ")"
   expect "default nice 5 over base" eq "$(recorded nice)" "$((base_ni + 5))"
@@ -949,8 +955,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=2
-LAUNCHER_SHA_EXPECTED=4f3d6361cfe84cf085d8b44bbfd6338f49441c30722c60506847d62716666f86
+LAUNCHER_VERSION_EXPECTED=3
+LAUNCHER_SHA_EXPECTED=42e831adb4eea0669ae2d188c0a8b5913eff3572cd9a27a0bdde855f9457ce04
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }

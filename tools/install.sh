@@ -323,7 +323,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 2
+# frame-cord-launcher-version: 3
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -467,7 +467,11 @@ while :; do
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
   note "starting $(basename "$(readlink "$BASE/app/current")")"
   # Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
-  [ -f "$BASE/app.log" ] && mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
+  # Keep the last 5 runs (app.log.1 = previous) so short test runs don't push out the one that matters.
+  if [ -f "$BASE/app.log" ]; then
+    for n in 4 3 2 1; do [ -f "$BASE/app.log.$n" ] && mv -f "$BASE/app.log.$n" "$BASE/app.log.$((n + 1))" 2>/dev/null; done
+    mv -f "$BASE/app.log" "$BASE/app.log.1" 2>/dev/null
+  fi
   t0="$(date +%s)"
   # run_app execs, so CHILD is the app itself (via nice) and TERM reaches it.
   ( run_app "$@" ) 8>&- &

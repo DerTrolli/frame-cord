@@ -940,6 +940,13 @@ test("log: default file is rotated only when start() is called (we hold the lock
     first.log.line("warn", "later"); eq(first.appends.length, 2, "later lines go straight to the file");
     first.log.start(); eq(first.renames.length, 1, "start() twice rotates once");
 });
+test("log: own default file keeps the last 5 runs", () => {
+    const h = logHarness({ gamescope: true });
+    const file = "/home/u/.local/share/frame-cord/app.log";
+    for (const f of [file, file + ".1", file + ".2", file + ".4", file + ".5"]) h.files.add(f);
+    h.log.setup(); h.log.start();
+    eq(h.renames, [[file + ".4", file + ".5"], [file + ".2", file + ".3"], [file + ".1", file + ".2"], [file, file + ".1"]], "shifted oldest first, .5 overwritten");
+});
 test("log: lines held back are capped", () => {
     const h = logHarness({ gamescope: true }); h.log.setup();
     for (let i = 0; i < 2000; i++) h.log.line("log", "x" + i);

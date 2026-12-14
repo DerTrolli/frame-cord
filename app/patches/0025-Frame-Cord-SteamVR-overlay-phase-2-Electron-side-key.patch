@@ -1,0 +1,927 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 12:19:15 +0000
+Subject: [PATCH 25/26] Frame Cord: SteamVR overlay phase 2, Electron side
+ (keyboard, call bar, restart; page focus for the offscreen window)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts                     |   1 +
+ src/main/frameOverlay.ts              | 186 ++++++++++++++++++++++++-
+ src/main/frameOverlayCore.ts          | 159 +++++++++++++++++++++-
+ src/preload/VesktopNative.ts          |   3 +
+ src/preload/frameOverlay.ts           |  28 ++++
+ src/renderer/frame/overlayCallBar.ts  | 187 ++++++++++++++++++++++++++
+ src/renderer/frame/overlayKeyboard.ts | 106 +++++++++++++++
+ src/renderer/index.ts                 |   2 +
+ src/shared/IpcEvents.ts               |   4 +
+ 9 files changed, 668 insertions(+), 8 deletions(-)
+ create mode 100644 src/preload/frameOverlay.ts
+ create mode 100644 src/renderer/frame/overlayCallBar.ts
+ create mode 100644 src/renderer/frame/overlayKeyboard.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 24a921f..aa4739d 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -57,6 +57,7 @@ export function registerUpdaterStub() {
+ /** The renderer asks (from the preload, synchronously) whether it runs on the Frame, to keep Vesktop's behaviour elsewhere. */
+ export function registerFrameInfo() {
+     handleSync(IpcEvents.FRAME_IS_GAMESCOPE, () => IS_GAMESCOPE);
++    handleSync(IpcEvents.FRAME_OVERLAY_IS, () => OVERLAY);
+ }
+ 
+ /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index abcc6a0..94dbcd9 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -4,20 +4,29 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// SteamVR overlay (phase 1), the Electron side. Discord runs in an offscreen window; every paint is
++// SteamVR overlay (phases 1 and 2), the Electron side. Discord runs in an offscreen window; every paint is
+ // copied into a shared memory file and announced over a Unix socket to the fc-overlay helper
+ // (app/fc-overlay), which uploads it as the texture of a dashboard overlay and sends back the
+ // overlay's mouse/scroll/visibility events. Opt-in: gamescope + FRAME_CORD_OVERLAY=1 + helper present.
++// Phase 2: the page reports focus in editable elements (the helper shows the SteamVR keyboard and sends
++// the typed characters back), the call state (drawn on the call bar overlay), and the bar's button
++// presses come back as mute/deafen/leave actions for the page or as a restart of the whole app.
+ // This file has no dependency on the rest of the app, so the end-to-end test loads it on its own.
+ 
+ import { ChildProcess, spawn } from "child_process";
+ import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeSync } from "fs";
+ import { createServer, Server, Socket } from "net";
++import { homedir } from "os";
+ 
+-import { app, NativeImage, WebContents } from "electron";
++import { app, BrowserWindow, ipcMain, NativeImage, WebContents } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
+ 
+ import {
+     backoffMs,
++    barLine,
++    CallState,
++    decodeKeyHex,
++    EditReport,
+     encodeFrameHeader,
+     encodeShmHeader,
+     FRAME_HEADER_OFFSET,
+@@ -25,14 +34,19 @@ import {
+     HEALTHY_RUN_MS,
+     HelperMessage,
+     InputMapper,
++    isCallAction,
+     isPermanentFailure,
++    KeyboardState,
++    keyOps,
+     LineParser,
+     OVERLAY_FPS,
+     OVERLAY_HEIGHT,
+     OVERLAY_WIDTH,
+     overlayHelperPath,
++    overlayLauncherPath,
+     overlayPaths,
+     QUIT_LINE,
++    RESTART_ACK_LINE,
+     shmSize,
+     slotOffset
+ } from "./frameOverlayCore";
+@@ -50,6 +64,8 @@ export interface FrameOverlayOptions {
+     /** Restart delays in ms, indexed by consecutive failures (tests use short ones). */
+     backoff?: number[];
+     scrollPx?: number;
++    /** What "Restart Frame Cord" runs (default ~/.local/bin/frame-cord, FRAME_CORD_LAUNCHER). */
++    launcher?: string;
+     log?: (msg: string) => void;
+ }
+ 
+@@ -62,6 +78,8 @@ export interface OverlayStatus {
+     helperPid: number | null;
+     starts: number;
+     gaveUp: boolean;
++    keyboardOpen: boolean;
++    restarts: number;
+ }
+ 
+ export class FrameOverlay {
+@@ -89,6 +107,22 @@ export class FrameOverlay {
+     private framesSent = 0;
+     private framesSkipped = 0;
+     private gaveUp = false;
++    private readonly keyboard = new KeyboardState();
++    private callState: CallState = { muted: false, deafened: false, inCall: false };
++    private restarts = 0;
++    private typing: Promise<void> = Promise.resolve();
++    private ipcOn = false;
++    private readonly onEdit = (e: Electron.IpcMainEvent, r: EditReport) => {
++        if (!this.fromPage(e) || !r || typeof r !== "object") return;
++        this.send(this.keyboard.report({ editing: !!r.editing, multi: !!r.multi, max: r.max, desc: r.desc }));
++    };
++    private readonly onCallState = (e: Electron.IpcMainEvent, s: CallState) => {
++        if (!this.fromPage(e) || !s || typeof s !== "object") return;
++        const next = { muted: !!s.muted, deafened: !!s.deafened, inCall: !!s.inCall };
++        if (JSON.stringify(next) === JSON.stringify(this.callState)) return;
++        this.callState = next;
++        this.send(barLine(next));
++    };
+     private readonly onPaint = (_e: unknown, dirty: Electron.Rectangle, image: NativeImage) => this.paint(dirty, image);
+ 
+     constructor(
+@@ -111,7 +145,9 @@ export class FrameOverlay {
+             framesSkipped: this.framesSkipped,
+             helperPid: this.child?.pid ?? null,
+             starts: this.starts,
+-            gaveUp: this.gaveUp
++            gaveUp: this.gaveUp,
++            keyboardOpen: this.keyboard.isOpen(),
++            restarts: this.restarts
+         };
+     }
+ 
+@@ -132,6 +168,7 @@ export class FrameOverlay {
+             chmodSync(this.o.socketPath, 0o600);
+         } catch {}
+ 
++        this.registerIpc();
+         this.wc.on("paint", this.onPaint as any);
+         this.wc.setFrameRate(this.fps);
+         this.setPainting(false); // nobody to show it to until the helper says hello
+@@ -150,6 +187,7 @@ export class FrameOverlay {
+         try {
+             this.wc.removeListener("paint", this.onPaint as any);
+         } catch {}
++        this.unregisterIpc();
+         try {
+             this.conn?.write(QUIT_LINE);
+             this.conn?.end();
+@@ -190,6 +228,118 @@ export class FrameOverlay {
+         this.setPainting(true);
+     }
+ 
++    // ---- page <-> overlay (keyboard, call bar) -----------------------------------------------
++
++    private fromPage(e: Electron.IpcMainEvent) {
++        return e.sender === this.wc && e.senderFrame === this.wc.mainFrame;
++    }
++
++    private registerIpc() {
++        if (this.ipcOn) return;
++        this.ipcOn = true;
++        ipcMain.on(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
++        ipcMain.on(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
++    }
++
++    private unregisterIpc() {
++        if (!this.ipcOn) return;
++        this.ipcOn = false;
++        ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
++        ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
++    }
++
++    /** A line to the helper, if there is one connected. */
++    private send(line: string | null) {
++        if (!line || !this.conn || !this.connected) return;
++        try {
++            this.conn.write(line);
++        } catch (e) {
++            this.log(`write to the helper failed: ${String(e)}`);
++        }
++    }
++
++    /**
++     * An offscreen window that was never shown has no focus: clicking sets document.activeElement, but the
++     * page gets no focus events (and no caret), so the keyboard would never be asked for. Focusing the window
++     * gives the page focus (webContents.focus() alone does not).
++     */
++    private focusPage() {
++        try {
++            BrowserWindow.fromWebContents(this.wc)?.focus();
++            this.wc.focus();
++        } catch (e) {
++            this.log(`focus failed: ${String(e)}`);
++        }
++    }
++
++    /**
++     * Text from the SteamVR keyboard becomes key events and inserted text in the focused element. Typed text goes
++     * through webContents.insertText, which is asynchronous and not ordered with sendInputEvent: each piece is
++     * awaited, and the pieces of successive messages are queued, so that "ab", Backspace, "c" stay in order.
++     */
++    private typeText(text: string) {
++        this.typing = this.typing.then(() => this.typeNow(text)).catch(() => {});
++    }
++
++    private async typeNow(text: string) {
++        try {
++            this.focusPage();
++            for (const op of keyOps(text)) {
++                if (op.kind === "text") {
++                    let t: NodeJS.Timeout | undefined;
++                    const guard = new Promise<void>(r => (t = setTimeout(r, 1000))); // a lost insert must not stall typing
++                    await Promise.race([this.wc.insertText(op.text), guard]);
++                    clearTimeout(t);
++                } else if (op.key === "Enter") {
++                    // keyDown for handlers (Discord sends on Enter), char so that a textarea gets its newline
++                    this.wc.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
++                    this.wc.sendInputEvent({ type: "char", keyCode: "\r" });
++                    this.wc.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
++                } else {
++                    this.wc.sendInputEvent({ type: "keyDown", keyCode: op.key });
++                    this.wc.sendInputEvent({ type: "keyUp", keyCode: op.key });
++                }
++            }
++        } catch (e) {
++            this.log(`keyboard input failed: ${String(e)}`);
++        }
++    }
++
++    /**
++     * Restart Frame Cord: the launcher stops the running instance (TERM, which runs our normal quit, so the
++     * helper leaves SteamVR in the safe order) and starts a new one, also when this process is the problem.
++     * The launcher (not app.relaunch + exit(0)) is used because the launcher treats exit status 0 as "the
++     * user quit" and would not start the app again. The helper starts the same launcher itself if we do not
++     * answer a restart request in time.
++     */
++    private restart() {
++        this.restarts++;
++        const launcher = this.o.launcher ?? overlayLauncherPath(process.env, homedir());
++        this.log(`restart requested: running ${launcher}`);
++        try {
++            const env = { ...process.env };
++            delete env.ELECTRON_RUN_AS_NODE;
++            const child = spawn(launcher, [], { detached: true, stdio: "ignore", env });
++            child.on("error", e => this.log(`restart: cannot run ${launcher}: ${String(e)}`));
++            child.unref();
++        } catch (e) {
++            this.log(`restart failed: ${String(e)}`);
++        }
++    }
++
++    private onBarClick(id: string) {
++        if (id === "restart") {
++            this.send(RESTART_ACK_LINE); // before anything slow: the helper starts the launcher itself without it
++            this.restart();
++        } else if (isCallAction(id)) {
++            try {
++                this.wc.send(IpcEvents.FRAME_OVERLAY_CALL_ACTION, id);
++            } catch (e) {
++                this.log(`call action ${id} failed: ${String(e)}`);
++            }
++        } else this.log(`unknown call bar button ${String(id).slice(0, 20)}`);
++    }
++
+     // ---- helper process ----------------------------------------------------------------------
+ 
+     private spawnHelper() {
+@@ -257,6 +407,7 @@ export class FrameOverlay {
+     private helperGone() {
+         this.connected = false;
+         this.visible = false;
++        this.keyboard.closed();
+         try {
+             this.conn?.destroy();
+         } catch {}
+@@ -279,6 +430,7 @@ export class FrameOverlay {
+                 this.conn = null;
+                 this.connected = false;
+                 this.visible = false;
++                this.keyboard.closed();
+                 this.setPainting(false);
+             }
+         });
+@@ -296,17 +448,37 @@ export class FrameOverlay {
+                 // paint until the first frame is out so that the overlay has a texture, then wait for "visible"
+                 this.setPainting(true);
+                 this.fullRepaint();
++                // a new helper knows nothing yet: the call state, and the keyboard if an element still has focus
++                this.send(barLine(this.callState));
++                this.send(this.keyboard.reset());
+                 break;
+             case "visible":
+                 this.visible = !!m.v;
+                 this.log(`dashboard ${this.visible ? "shown" : "hidden"}`);
+                 this.setPainting(this.visible || !this.firstFrameSent);
+-                if (this.visible) this.fullRepaint();
++                if (this.visible) {
++                    this.focusPage();
++                    this.fullRepaint();
++                }
+                 break;
+             case "mouse":
+             case "scroll":
+                 this.sendInput(m);
+                 break;
++            case "key": {
++                const text = decodeKeyHex(m.h);
++                if (text) this.typeText(text);
++                break;
++            }
++            case "kbd_done":
++                this.log("keyboard: done");
++                break;
++            case "kbd_closed":
++                this.keyboard.closed();
++                break;
++            case "bar_click":
++                this.onBarClick(m.id);
++                break;
+             case "error":
+                 this.log(`helper reports error ${m.code}: ${m.msg}`);
+                 break;
+@@ -331,7 +503,7 @@ export class FrameOverlay {
+     private sendInput(m: HelperMessage) {
+         try {
+             const events = this.input.map(m);
+-            if (events.length && m.t === "mouse" && m.k === "down") this.wc.focus();
++            if (events.length && m.t === "mouse" && m.k === "down") this.focusPage();
+             for (const e of events) this.wc.sendInputEvent(e as any);
+         } catch (e) {
+             this.log(`input failed: ${String(e)}`);
+@@ -410,11 +582,13 @@ export function startFrameOverlay(wc: WebContents) {
+     try {
+         const paths = overlayPaths(process.env, process.getuid?.() ?? 0);
+         const scroll = Number(process.env.FRAME_CORD_OVERLAY_SCROLL);
++        const gap = process.env.FRAME_CORD_OVERLAY_BAR_GAP ? Number(process.env.FRAME_CORD_OVERLAY_BAR_GAP) : NaN; // metres below the dashboard
+         const overlay = (instance = new FrameOverlay(wc, {
+             helper: overlayHelperPath(process.env, process.execPath),
+             socketPath: paths.socket,
+             shmPath: paths.shm,
+-            scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined
++            scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined,
++            helperArgs: Number.isFinite(gap) && gap >= 0 ? ["--bar-gap", String(gap)] : undefined
+         }));
+         overlay.start().catch(e => console.error("[FrameCord] overlay: start failed", e));
+         // let the helper leave SteamVR cleanly; it finishes that on its own if we are gone first
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index a9b96a4..6a49fab 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -4,7 +4,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// SteamVR overlay (phase 1), pure parts: when it is on, the shared memory layout shared with the
++// SteamVR overlay (phases 1 and 2), pure parts: when it is on, the shared memory layout shared with the
+ // fc-overlay helper (app/fc-overlay/src/fc-overlay.cpp, HDR_*), the JSON line protocol, the
+ // restart backoff and the mapping from overlay input to webContents.sendInputEvent. No Electron
+ // imports, so everything here is unit tested in plain Node.
+@@ -98,9 +98,14 @@ export function frameLine(n: number, slot: number, r: Rect) {
+     return `{"t":"frame","n":${n},"slot":${slot},"x":${r.x},"y":${r.y},"w":${r.w},"h":${r.h}}\n`;
+ }
+ export const QUIT_LINE = `{"t":"quit"}\n`;
++export const RESTART_ACK_LINE = `{"t":"restart_ack"}\n`;
+ 
+ export type HelperMessage =
+-    | { t: "hello"; pid: number; w: number; h: number }
++    | { t: "hello"; pid: number; w: number; h: number; bar?: 0 | 1 }
++    | { t: "key"; h: string }
++    | { t: "kbd_done" }
++    | { t: "kbd_closed" }
++    | { t: "bar_click"; id: string }
+     | { t: "visible"; v: 0 | 1 }
+     | { t: "mouse"; k: "move" | "down" | "up"; x: number; y: number; b: number }
+     | { t: "scroll"; dx: number; dy: number }
+@@ -233,3 +238,153 @@ export class InputMapper {
+         return [{ type: "mouseUp", x, y, button: b.name, clickCount: this.clicks || 1, ...this.mods() }];
+     }
+ }
++
++// ---- phase 2: keyboard ----------------------------------------------------------------------------
++
++/** What the page reports about the focused element (see renderer/frame/overlayKeyboard.ts). */
++export interface EditReport {
++    editing: boolean;
++    multi?: boolean;
++    max?: number;
++    desc?: string;
++}
++
++/** The description goes into a JSON line the helper parses without escapes: plain text, no quotes or control characters. */
++export function sanitizeDesc(s: unknown, maxLen = 60) {
++    let o = "";
++    for (const ch of String(s ?? "")) {
++        const c = ch.codePointAt(0)!;
++        o += c < 32 || c === 127 || ch === '"' || ch === "\\" ? " " : ch;
++    }
++    return o.replace(/\s+/g, " ").trim().slice(0, maxLen);
++}
++
++export const DEFAULT_MAX_CHARS = 2000;
++
++/** The "kbd" line for the helper (show with the element's properties, or hide). */
++export function keyboardLine(r: EditReport) {
++    if (!r.editing) return `{"t":"kbd","show":0}\n`;
++    const max = Number.isFinite(r.max) && r.max! > 0 && r.max! <= 100000 ? Math.floor(r.max!) : DEFAULT_MAX_CHARS;
++    return `{"t":"kbd","show":1,"multi":${r.multi ? 1 : 0},"max":${max},"desc":"${sanitizeDesc(r.desc)}"}\n`;
++}
++
++/**
++ * Keyboard state: shows the keyboard when an editable element gets focus (or its kind changes),
++ * hides it when focus leaves, and shows it again when it was closed by the user while the element
++ * still has focus and the user taps into the element again.
++ */
++export class KeyboardState {
++    private open = false;
++    private last: EditReport = { editing: false };
++
++    /** Returns the line to send to the helper, or null if nothing changes. A repeated report after closed() shows the keyboard again (the user tapped into the element). */
++    report(r: EditReport): string | null {
++        const same =
++            r.editing === this.last.editing &&
++            !!r.multi === !!this.last.multi &&
++            r.max === this.last.max &&
++            r.desc === this.last.desc;
++        this.last = { ...r };
++        if (!r.editing) {
++            if (!this.open) return null;
++            this.open = false;
++            return keyboardLine(r);
++        }
++        if (this.open && same) return null;
++        this.open = true;
++        return keyboardLine(r);
++    }
++    /** The user closed the keyboard (or showing it failed). */
++    closed() {
++        this.open = false;
++    }
++    /** A new helper: it has no keyboard; if an element still has focus, ask for it again. */
++    reset(): string | null {
++        this.open = false;
++        return this.last.editing ? this.report({ ...this.last }) : null;
++    }
++    isOpen() {
++        return this.open;
++    }
++    wantsKeyboard() {
++        return this.last.editing;
++    }
++}
++
++export type KeyOp =
++    | { kind: "text"; text: string }
++    | { kind: "key"; key: "Backspace" | "Enter" | "Tab" | "Left" | "Right" | "Up" | "Down" | "Delete" };
++
++/** The bytes of a "key" message (hex) as text. Bad input gives "". */
++export function decodeKeyHex(h: unknown): string {
++    if (typeof h !== "string" || h.length === 0 || h.length > 64 || h.length % 2 || !/^[0-9a-fA-F]+$/.test(h))
++        return "";
++    return Buffer.from(h, "hex").toString("utf8");
++}
++
++const ARROWS: Record<string, KeyOp> = {
++    "\x1b[A": { kind: "key", key: "Up" },
++    "\x1b[B": { kind: "key", key: "Down" },
++    "\x1b[C": { kind: "key", key: "Right" },
++    "\x1b[D": { kind: "key", key: "Left" },
++    "\x1b[3~": { kind: "key", key: "Delete" }
++};
++
++/**
++ * What the SteamVR keyboard's text means for the page: "\b" is Backspace, "\n" is Enter (Discord sends
++ * on Enter, Shift+Enter is not available here), a tab is Tab, the ANSI arrow sequences that the minimal
++ * keyboard sends are arrow keys, and everything else is typed text (consecutive characters together).
++ * Other control characters are dropped.
++ */
++export function keyOps(text: string): KeyOp[] {
++    const out: KeyOp[] = [];
++    let run = "";
++    const flush = () => {
++        if (run) out.push({ kind: "text", text: run });
++        run = "";
++    };
++    for (let i = 0; i < text.length;) {
++        if (text[i] === "\x1b") {
++            const seq = Object.keys(ARROWS).find(k => text.startsWith(k, i));
++            if (seq) {
++                flush();
++                out.push(ARROWS[seq]);
++                i += seq.length;
++            } else i++;
++            continue;
++        }
++        const c = text[i++];
++        if (c === "\b" || c === "\x7f") {
++            flush();
++            out.push({ kind: "key", key: "Backspace" });
++        } else if (c === "\n" || c === "\r") {
++            flush();
++            out.push({ kind: "key", key: "Enter" });
++        } else if (c === "\t") {
++            flush();
++            out.push({ kind: "key", key: "Tab" });
++        } else if (c < " ") {
++            // dropped
++        } else run += c;
++    }
++    flush();
++    return out;
++}
++
++// ---- phase 2: call bar and restart ----------------------------------------------------------------
++
++export interface CallState {
++    muted: boolean;
++    deafened: boolean;
++    inCall: boolean;
++}
++
++export const barLine = (s: CallState) =>
++    `{"t":"bar","muted":${s.muted ? 1 : 0},"deaf":${s.deafened ? 1 : 0},"call":${s.inCall ? 1 : 0}}\n`;
++
++export type CallAction = "mute" | "deafen" | "leave";
++export const isCallAction = (id: unknown): id is CallAction => id === "mute" || id === "deafen" || id === "leave";
++
++/** The launcher that Restart runs (it stops the running instance and starts a new one). FRAME_CORD_LAUNCHER overrides. */
++export const overlayLauncherPath = (env: NodeJS.ProcessEnv, home: string) =>
++    env.FRAME_CORD_LAUNCHER || join(home, ".local/bin/frame-cord");
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index b5fcf86..ac5445a 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -12,6 +12,7 @@ import type { KeybindStatus } from "shared/utils/keybind";
+ 
+ import { StreamRouter } from "../shared/frameStreams";
+ import { IpcEvents } from "../shared/IpcEvents";
++import { frameOverlayNative } from "./frameOverlay";
+ import { invoke, sendSync } from "./typedIpc";
+ 
+ type SpellCheckerResultCallback = (word: string, suggestions: string[]) => void;
+@@ -110,6 +111,8 @@ export const VesktopNative = {
+     frame: {
+         isGamescope: sendSync<boolean>(IpcEvents.FRAME_IS_GAMESCOPE)
+     },
++    /** Frame Cord: the SteamVR overlay's keyboard and call bar (only active in overlay mode). */
++    frameOverlay: frameOverlayNative,
+     /** Frame Cord: power-aware Full/Lite profile (Steam Frame only). */
+     framePower: {
+         get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
+diff --git a/src/preload/frameOverlay.ts b/src/preload/frameOverlay.ts
+new file mode 100644
+index 0000000..ab6b7cb
+--- /dev/null
++++ b/src/preload/frameOverlay.ts
+@@ -0,0 +1,28 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// What the page can do toward the SteamVR overlay (Frame Cord, overlay mode only): report which
++// element is being edited (keyboard), report the call state (call bar) and receive the bar's
++// button presses. Kept in its own file so that the end-to-end test loads the real thing.
++
++import { ipcRenderer } from "electron/renderer";
++
++import { IpcEvents } from "../shared/IpcEvents";
++
++export type OverlayEditReport = { editing: boolean; multi?: boolean; max?: number; desc?: string };
++export type OverlayCallState = { muted: boolean; deafened: boolean; inCall: boolean };
++
++export const frameOverlayNative = {
++    /** Whether the SteamVR overlay is on (the main process decides; false everywhere but the Frame with FRAME_CORD_OVERLAY=1). */
++    active: ipcRenderer.sendSync(IpcEvents.FRAME_OVERLAY_IS) === true,
++    reportEdit: (r: OverlayEditReport) => ipcRenderer.send(IpcEvents.FRAME_OVERLAY_EDIT, r),
++    reportCall: (s: OverlayCallState) => ipcRenderer.send(IpcEvents.FRAME_OVERLAY_CALL_STATE, s),
++    onCallAction: (cb: (action: string) => void) => {
++        const l = (_: unknown, action: string) => cb(action);
++        ipcRenderer.on(IpcEvents.FRAME_OVERLAY_CALL_ACTION, l);
++        return () => void ipcRenderer.off(IpcEvents.FRAME_OVERLAY_CALL_ACTION, l);
++    }
++};
+diff --git a/src/renderer/frame/overlayCallBar.ts b/src/renderer/frame/overlayCallBar.ts
+new file mode 100644
+index 0000000..0c8f23e
+--- /dev/null
++++ b/src/renderer/frame/overlayCallBar.ts
+@@ -0,0 +1,187 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// SteamVR overlay (overlay mode only): the call bar's two halves in the page. It reports the voice state
++// (muted, deafened, in a call) to the main process and runs the bar's Mute, Deafen and Leave buttons with
++// Discord's own actions. Discord's internals move around, so everything is looked up by name through
++// Vencord.Webpack, with fallbacks, once at start and again at click time; what cannot be found is logged
++// once and the button then does nothing. Nothing in here may throw into the page.
++
++export interface CallState {
++    muted: boolean;
++    deafened: boolean;
++    inCall: boolean;
++}
++
++type Any = any;
++
++const TAG = "[FrameCord] overlay call bar:";
++
++/** Runs f; undefined when it throws (Vencord's finders throw or return nothing for what they cannot find). */
++function attempt<T>(f: () => T): T | undefined {
++    try {
++        return f();
++    } catch {
++        return undefined;
++    }
++}
++
++export class DiscordCall {
++    private warned = new Set<string>();
++    private stores: Any[] = [];
++    private subscribed = new Set<Any>();
++
++    constructor(
++        private readonly V: () => Any,
++        private readonly onChange: () => void,
++        private readonly log: (m: string) => void = m => console.warn(m)
++    ) {}
++
++    private miss(what: string) {
++        if (this.warned.has(what)) return;
++        this.warned.add(what);
++        this.log(`${TAG} ${what} not found`);
++    }
++
++    private webpack(): Any {
++        return this.V()?.Webpack;
++    }
++    private findProps(...props: string[]): Any {
++        return attempt(() => this.webpack()?.findByProps?.(...props)) ?? undefined;
++    }
++    private store(name: string, ...methods: string[]): Any {
++        const W = this.webpack();
++        return (
++            attempt(() => W?.Common?.[name]) ??
++            attempt(() => W?.findStore?.(name)) ??
++            (methods.length ? this.findProps(...methods) : undefined)
++        );
++    }
++    private dispatcher(): Any {
++        const W = this.webpack();
++        return attempt(() => W?.Common?.FluxDispatcher) ?? this.findProps("dispatch", "subscribe", "unsubscribe");
++    }
++
++    /** Current voice state, or null if the stores cannot be found yet. */
++    state(): CallState | null {
++        const media = this.store("MediaEngineStore", "isSelfMute", "isSelfDeaf");
++        const selected = this.store("SelectedChannelStore", "getVoiceChannelId");
++        if (!media || !selected) {
++            if (!media) this.miss("MediaEngineStore (mute and deafen state)");
++            if (!selected) this.miss("SelectedChannelStore (voice channel)");
++            return null;
++        }
++        const deafened = !!attempt(() => media.isSelfDeaf());
++        const muted = !!attempt(() => media.isSelfMute()) || deafened;
++        const inCall = !!attempt(() => selected.getVoiceChannelId());
++        for (const s of [media, selected]) {
++            if (this.subscribed.has(s)) continue;
++            if (attempt(() => (s.addChangeListener(this.onChange), true))) this.subscribed.add(s);
++        }
++        return { muted, deafened, inCall };
++    }
++
++    /** True once the change listeners are in place (no polling needed). */
++    get subscribedAll() {
++        return this.subscribed.size >= 2;
++    }
++
++    private flux(type: string, extra: Record<string, unknown> = {}) {
++        const d = this.dispatcher();
++        if (!d?.dispatch) return false;
++        return attempt(() => (d.dispatch({ type, ...extra }), true)) === true;
++    }
++
++    toggleMute(): boolean {
++        const a = this.findProps("toggleSelfMute", "toggleSelfDeaf");
++        if (a?.toggleSelfMute && attempt(() => (a.toggleSelfMute(), true))) return true;
++        if (this.flux("AUDIO_TOGGLE_SELF_MUTE", { context: "default", syncRemote: true })) return true;
++        this.miss("toggleSelfMute (MediaEngineActions) and the AUDIO_TOGGLE_SELF_MUTE action");
++        return false;
++    }
++
++    toggleDeafen(): boolean {
++        const a = this.findProps("toggleSelfMute", "toggleSelfDeaf");
++        if (a?.toggleSelfDeaf && attempt(() => (a.toggleSelfDeaf(), true))) return true;
++        if (this.flux("AUDIO_TOGGLE_SELF_DEAF", { context: "default", syncRemote: true })) return true;
++        this.miss("toggleSelfDeaf (MediaEngineActions) and the AUDIO_TOGGLE_SELF_DEAF action");
++        return false;
++    }
++
++    leave(): boolean {
++        const sel = this.store("SelectedChannelStore", "getVoiceChannelId");
++        if (sel && !attempt(() => sel.getVoiceChannelId())) return true; // not in a call: nothing to do
++        const a = this.findProps("selectVoiceChannel", "disconnect") ?? this.findProps("selectVoiceChannel");
++        if (a?.disconnect && attempt(() => (a.disconnect(), true))) return true;
++        if (a?.selectVoiceChannel && attempt(() => (a.selectVoiceChannel(null), true))) return true;
++        if (this.flux("VOICE_CHANNEL_SELECT", { channelId: null, guildId: null })) return true;
++        this.miss("selectVoiceChannel / disconnect (voice actions)");
++        return false;
++    }
++}
++
++/** Wires a DiscordCall to the main process. Exported for tests. */
++export function installOverlayCallBar(
++    native: { reportCall(s: CallState): void; onCallAction(cb: (a: string) => void): unknown },
++    V: () => Any = () => (globalThis as Any).Vencord,
++    log: (m: string) => void = m => console.warn(m)
++) {
++    let last = "";
++    let pending: ReturnType<typeof setTimeout> | undefined;
++    const call = new DiscordCall(V, () => push(), log);
++    function push() {
++        try {
++            const s = call.state();
++            if (!s) return;
++            const key = JSON.stringify(s);
++            if (key === last) return;
++            last = key;
++            native.reportCall(s);
++        } catch (e) {
++            log(`${TAG} state report failed: ${String(e)}`);
++        }
++    }
++    const soon = () => {
++        clearTimeout(pending);
++        pending = setTimeout(push, 120); // the stores change a moment after the action
++    };
++    native.onCallAction(action => {
++        try {
++            const ok =
++                action === "mute"
++                    ? call.toggleMute()
++                    : action === "deafen"
++                      ? call.toggleDeafen()
++                      : action === "leave"
++                        ? call.leave()
++                        : false;
++            if (!ok && ["mute", "deafen", "leave"].includes(action)) log(`${TAG} ${action} did nothing`);
++        } catch (e) {
++            log(`${TAG} ${action} failed: ${String(e)}`);
++        }
++        soon();
++    });
++    // Vencord's webpack is ready some time after our script: look again a few times, then slowly
++    let tries = 0;
++    const retry = () => {
++        push();
++        if (call.subscribedAll || ++tries > 40) return;
++        setTimeout(retry, tries < 5 ? 1000 : 5000);
++    };
++    retry();
++    // without store listeners (a store that cannot be subscribed to), a slow poll keeps the bar honest
++    setInterval(() => {
++        if (!call.subscribedAll) push();
++    }, 2000);
++    return { push, call };
++}
++
++try {
++    const n = (globalThis as Any).VesktopNative?.frameOverlay;
++    if (n?.active === true) installOverlayCallBar(n);
++} catch (e) {
++    console.error("[FrameCord] overlay call bar: setup failed", e); // never break startup
++}
+diff --git a/src/renderer/frame/overlayKeyboard.ts b/src/renderer/frame/overlayKeyboard.ts
+new file mode 100644
+index 0000000..e022d09
+--- /dev/null
++++ b/src/renderer/frame/overlayKeyboard.ts
+@@ -0,0 +1,106 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// SteamVR overlay (overlay mode only): tells the main process when an editable element gets or loses
++// focus, so that the SteamVR keyboard can be shown for the overlay. Input elements, textareas and
++// contenteditable elements count, which includes Discord's Slate message box. The typed characters come
++// back through the main process as real key events, so nothing else is needed here.
++
++export interface EditInfo {
++    multi: boolean;
++    max: number;
++    desc: string;
++}
++
++export type Report = (r: { editing: boolean; multi?: boolean; max?: number; desc?: string }) => void;
++
++const TEXT_INPUTS = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
++const BLUR_GRACE_MS = 150; // focus moving from one field to another is blur + focus: no keyboard flicker
++
++/** What the element is, if it takes text; null otherwise. */
++export function editableInfo(el: Element | null | undefined): EditInfo | null {
++    if (!el || el.nodeType !== 1) return null;
++    const e = el as HTMLElement & {
++        readOnly?: boolean;
++        disabled?: boolean;
++        maxLength?: number;
++        type?: string;
++        placeholder?: string;
++    };
++    const label = () =>
++        (
++            e.getAttribute("aria-label") ||
++            e.getAttribute("placeholder") ||
++            e.placeholder ||
++            e.getAttribute("title") ||
++            ""
++        ).trim();
++    if (e.tagName === "INPUT") {
++        if (!TEXT_INPUTS.has((e.type || "text").toLowerCase()) || e.readOnly || e.disabled) return null;
++        return { multi: false, max: (e.maxLength ?? -1) > 0 ? e.maxLength! : 256, desc: label() };
++    }
++    if (e.tagName === "TEXTAREA") {
++        if (e.readOnly || e.disabled) return null;
++        return { multi: true, max: (e.maxLength ?? -1) > 0 ? e.maxLength! : 2000, desc: label() };
++    }
++    if (e.isContentEditable) {
++        // the editing host, not a child of it: Slate marks its root contenteditable="true"
++        return { multi: true, max: 2000, desc: label() };
++    }
++    return null;
++}
++
++/** Wires focus tracking on a document. Returns a function that removes it. Exported for tests. */
++export function installOverlayKeyboard(
++    doc: Document,
++    report: Report,
++    log: (m: string) => void = m => console.warn("[FrameCord]", m)
++) {
++    let timer: ReturnType<typeof setTimeout> | undefined;
++
++    const say = (el: Element | null) => {
++        try {
++            const info = editableInfo(el);
++            report(info ? { editing: true, ...info } : { editing: false });
++        } catch (e) {
++            log(`overlay keyboard: report failed: ${String(e)}`);
++        }
++    };
++    const onFocusIn = (e: Event) => {
++        clearTimeout(timer); // the blur of the previous field is not a blur any more
++        say(e.target as Element | null);
++    };
++    const onFocusOut = () => {
++        clearTimeout(timer);
++        timer = setTimeout(() => say(doc.activeElement), BLUR_GRACE_MS);
++    };
++    // pressing into the focused field again, e.g. after the keyboard was closed with its own button
++    const onPointer = (e: Event) => {
++        const t = e.target as Element | null;
++        if (editableInfo(t) && doc.activeElement && (doc.activeElement === t || doc.activeElement.contains(t)))
++            say(doc.activeElement);
++    };
++    doc.addEventListener("focusin", onFocusIn, { capture: true });
++    doc.addEventListener("focusout", onFocusOut, { capture: true });
++    doc.addEventListener("pointerdown", onPointer, { capture: true });
++    // already focused when we start (the script can run late)
++    if (doc.activeElement && doc.activeElement !== doc.body) say(doc.activeElement);
++    return () => {
++        clearTimeout(timer);
++        doc.removeEventListener("focusin", onFocusIn, { capture: true });
++        doc.removeEventListener("focusout", onFocusOut, { capture: true });
++        doc.removeEventListener("pointerdown", onPointer, { capture: true });
++    };
++}
++
++const native = () => (globalThis as any).VesktopNative?.frameOverlay;
++
++try {
++    const n = native();
++    if (n?.active === true) installOverlayKeyboard(document, r => n.reportEdit(r));
++} catch (e) {
++    console.error("[FrameCord] overlay keyboard: setup failed", e); // never break startup
++}
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 7167df1..9d15ce8 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -9,6 +9,8 @@ import "./ipcCommands";
+ import "./appBadge";
+ import "./fixes";
+ import "./rpc";
++import "./frame/overlayCallBar";
++import "./frame/overlayKeyboard";
+ import "./frame/power";
+ import "__patches__"; // auto generated by the build script
+ 
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 1ade77f..621ea25 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -64,6 +64,10 @@ export const enum IpcEvents {
+     FRAME_IS_GAMESCOPE = "FC_IS_GAMESCOPE",
+     FRAME_POWER_GET = "FC_POWER_GET",
+     FRAME_POWER_CHANGED = "FC_POWER_CHANGED",
++    FRAME_OVERLAY_IS = "FC_OVERLAY_IS",
++    FRAME_OVERLAY_EDIT = "FC_OVERLAY_EDIT",
++    FRAME_OVERLAY_CALL_STATE = "FC_OVERLAY_CALL_STATE",
++    FRAME_OVERLAY_CALL_ACTION = "FC_OVERLAY_CALL_ACTION",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 02:23:49 +0000
-Subject: [PATCH 19/24] Frame Cord: harden power profile and startup
+Subject: [PATCH 19/26] Frame Cord: harden power profile and startup
 
 Poll errors are caught; Frame Cord setup steps can't keep the window from
 opening; renderer power IPC rejections are handled; a System-scope battery

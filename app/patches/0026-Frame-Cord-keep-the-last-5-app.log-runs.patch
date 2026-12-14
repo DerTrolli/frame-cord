@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 12:21:29 +0000
+Subject: [PATCH 26/26] Frame Cord: keep the last 5 app.log runs
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frameLogCore.ts | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/main/frameLogCore.ts b/src/main/frameLogCore.ts
+index 5465f03..07da702 100644
+--- a/src/main/frameLogCore.ts
++++ b/src/main/frameLogCore.ts
+@@ -96,7 +96,12 @@ export class FrameLog {
+         this.buffer = null;
+         if (!this.file) return;
+         try {
+-            if (this.ours && this.d.exists(this.file)) this.d.rename(this.file, this.file + ".1");
++            if (this.ours && this.d.exists(this.file)) {
++                // keep the last 5 runs like the launcher does (.1 newest)
++                for (let n = 4; n >= 1; n--)
++                    if (this.d.exists(`${this.file}.${n}`)) this.d.rename(`${this.file}.${n}`, `${this.file}.${n + 1}`);
++                this.d.rename(this.file, this.file + ".1");
++            }
+         } catch {
+             // keep appending to the old file
+         }
