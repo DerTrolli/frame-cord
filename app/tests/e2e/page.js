@@ -18,7 +18,12 @@ const origLog = console.log.bind(console);
 console.log = (...a) => { logs.push(a.join(" ")); origLog(...a); };
 const gumCalls = [];
 const origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-navigator.mediaDevices.getUserMedia = c => { gumCalls.push(c); return origGum(c); };
+let gumFailsForCamera = false; // fails the fallback's request for the exact headset camera
+navigator.mediaDevices.getUserMedia = c => {
+    gumCalls.push(c);
+    if (gumFailsForCamera && c?.video?.deviceId?.exact) return Promise.reject(new DOMException("denied", "NotAllowedError"));
+    return origGum(c);
+};
 
 ss.installStreamStats(window);
 
@@ -27,11 +32,13 @@ const cases = [];
 const test = (n, f) => cases.push([n, f]);
 
 function fakeEncoder() {
-    const fe = { starts: [], stops: 0, sent: 0, onUnit: null, onEnded: null, timer: null, i: 0 };
+    const fe = { starts: [], stops: 0, stopIds: [], unsubscribed: 0, startOk: true, sent: 0, onUnit: null, onEnded: null, timer: null, i: 0 };
     fe.api = {
         probe: async () => ({ ok: true }),
         start: async o => {
             fe.starts.push(o);
+            if (fe.startOk === "throw") throw new Error("ipc failed");
+            if (!fe.startOk) return false;
             fe.timer = setInterval(() => {
                 const au = AUS[fe.i++ % AUS.length];
                 fe.sent++;
@@ -39,8 +46,11 @@ function fakeEncoder() {
             }, 1000 / 30);
             return true;
         },
-        stop: async () => { fe.stops++; clearInterval(fe.timer); },
-        onFrames: (u, e) => { fe.onUnit = u; fe.onEnded = e; }
+        stop: async id => { fe.stops++; fe.stopIds.push(id); clearInterval(fe.timer); },
+        onFrames: (id, u, e) => {
+            fe.id = id; fe.onUnit = u; fe.onEnded = e;
+            return () => { fe.unsubscribed++; fe.onUnit = null; fe.onEnded = null; };
+        }
     };
     fe.end = (code, err) => { clearInterval(fe.timer); fe.onEnded(code, err); };
     return fe;
@@ -63,7 +73,7 @@ function look(video) {
 }
 const nonBlack = l => l.w > 0 && l.mean > 40 && l.spread > 30;
 
-async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0 } = {}) {
+async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {} } = {}) {
     gumCalls.length = 0; logs.length = 0;
     const S = { msgs: [], cleanup: [] };
     S.fe = fakeEncoder();
@@ -89,11 +99,11 @@ async function setup({ codec = "H264", worker = true, webcam = true, confirmTime
         S.worker.addEventListener("message", e => S.msgs.push(e.data)); // spy, runs before registerEncryptionWorker's
         hw.registerEncryptionWorker(S.worker);
     }
-    S.stream = await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: S.camId, confirmTimeoutMs });
+    S.stream = await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: S.camId, confirmTimeoutMs, ...hwOpts });
     const mime = c => RTCRtpSender.getCapabilities("video").codecs.filter(x => x.mimeType === "video/" + c);
     const prefs = mime(codec);
     assert(prefs.length, "browser lacks " + codec);
-    const hwT = S.pc1.addTransceiver(S.stream.getVideoTracks()[0], { streams: [S.stream] });
+    const hwT = S.hwT = S.pc1.addTransceiver(S.stream.getVideoTracks()[0], { streams: [S.stream] });
     hwT.setCodecPreferences(prefs);
     if (worker) hwT.sender.transform = new RTCRtpScriptTransform(S.worker, { vesktopVideoSender: true });
     if (webcam) {
@@ -140,7 +150,8 @@ test("H.264: hardware frames reach the receiver at the injected size, worker con
         eq([hw.PLACEHOLDER_SIZE.width, hw.PLACEHOLDER_SIZE.height], [128, 72], "placeholder size const");
         const ob = await waitFor(async () => [...(await S.pc1.getStats()).values()].find(r => r.type === "outbound-rtp" && r.kind === "video" && r.mid === "0" && r.frameWidth), 5000, "outbound frameWidth");
         eq([ob.frameWidth, ob.frameHeight], [128, 72], "sent placeholder size (outbound-rtp)");
-        eq(S.fe.starts, [{ width: 1280, height: 720, fps: 30 }], "encoder start args");
+        assert(/^hw/.test(S.fe.starts[0].streamId), "start carries a stream id: " + JSON.stringify(S.fe.starts));
+        eq({ ...S.fe.starts[0], streamId: "-" }, { width: 1280, height: 720, fps: 30, streamId: "-" }, "encoder start args");
         eq(S.fe.stops, 0, "encoder not stopped");
         eq(S.fallbackGum().length, 0, "camera not opened for fallback");
         assert(!S.has("frameCordCodec"), "no codec complaint");
@@ -218,6 +229,124 @@ test("stopping the stream stops the encoder and does not open the camera", async
         eq(S.fe.stops, 1, "encoder stops");
         eq(S.fallbackGum().length, 0, "no fallback camera");
     } finally { S.close(); }
+});
+
+test("hardware start fails (false or an IPC error): its listeners are removed, the encoder told to stop, nothing left running", async () => {
+    for (const startOk of [false, "throw"]) {
+        const fe = fakeEncoder(); fe.startOk = startOk;
+        window.VesktopNative = { frameEncoder: fe.api };
+        let err = null;
+        try { await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: "x" }); } catch (e) { err = e; }
+        assert(err, `${startOk}: start throws`);
+        eq(fe.unsubscribed, 1, `${startOk}: frame listeners removed`);
+        eq(fe.onUnit, null, `${startOk}: no listener left`);
+        eq(fe.stopIds, [fe.starts[0].streamId], `${startOk}: encoder stop for this stream`);
+        eq(fe.sent, 0, `${startOk}: nothing was started`);
+    }
+});
+
+test("SSRC change mid-stream is re-broadcast; a worker registered later gets the current state; a worker that errored is dropped; stop tells the workers", async () => {
+    const fe = fakeEncoder(); window.VesktopNative = { frameEncoder: fe.api };
+    const mock = () => { const m = { posts: [], addEventListener: (t, f) => { if (t === "error") m.fireError = f; }, postMessage: x => m.posts.push(x) }; return m; };
+    const w1 = mock(); hw.registerEncryptionWorker(w1);
+    let cur = { ssrc: 1111, framesEncoded: 0 };
+    const stream = await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: "x", pollMs: 150, confirmTimeoutMs: 60000, find: async () => cur });
+    try {
+        const on = w => w.posts.filter(m => "frameCordHw" in m);
+        await waitFor(() => on(w1).some(m => m.frameCordHw && m.ssrc === 1111), 3000, "first broadcast");
+        const id = on(w1)[0].id;
+        eq(id, fe.starts[0].streamId, "broadcast carries the stream id");
+        const n = on(w1).length; await sleep(600);
+        eq(on(w1).length, n, "no re-broadcast while the SSRC is unchanged");
+        cur = { ssrc: 2222, framesEncoded: 0 };
+        await waitFor(() => on(w1).some(m => m.ssrc === 2222), 3000, "re-broadcast with the new SSRC");
+        const w2 = mock(); hw.registerEncryptionWorker(w2);
+        eq(w2.posts, [{ frameCordHw: true, ssrc: 2222, id }], "a new worker is told the current state at once");
+        const w3 = mock(); hw.registerEncryptionWorker(w3); w3.fireError();
+        const before = w3.posts.length;
+        await sleep(300); // AUs keep coming
+        eq(w3.posts.length, before, "a worker that reported an error gets nothing more");
+        assert(w2.posts.some(m => m.frameCordAu), "healthy worker still receives units");
+        stream.getVideoTracks()[0].stop();
+        await sleep(100);
+        eq(on(w1).at(-1), { frameCordHw: false, id }, "stop tells the workers");
+        const w4 = mock(); hw.registerEncryptionWorker(w4);
+        eq(w4.posts, [], "after the stream, a new worker is told nothing");
+    } finally { stream.getVideoTracks()[0].stop(); }
+});
+
+test("a re-created encryption worker mid-stream is told the stream and keeps the hardware picture flowing", async () => {
+    const S = await setup({ hwOpts: { stallMs: 2500 } });
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "injected picture");
+        const text = `const workerUrl=${JSON.stringify(location.origin + "/stub.js")};\n` + VAAPI;
+        const w2 = new Worker(URL.createObjectURL(new Blob([text], { type: "text/javascript" })));
+        const msgs2 = [];
+        w2.addEventListener("message", e => msgs2.push(e.data));
+        hw.registerEncryptionWorker(w2);
+        S.hwT.sender.transform = new RTCRtpScriptTransform(w2, { vesktopVideoSender: true });
+        S.worker.terminate();
+        await waitFor(() => msgs2.some(m => m && m.frameCordConfirmed), 10000, "new worker swapped its first frame");
+        await sleep(2500);
+        const a = look(S.hwVideo()); await sleep(1000); const b = look(S.hwVideo());
+        eq([b.w, b.h], [INJ.w, INJ.h], "still the hardware picture, not the placeholder");
+        assert(b.frames - a.frames >= 10, `frames flowing ${a.frames} -> ${b.frames}`);
+        eq(S.fallbackGum().length, 0, "no fallback to the camera");
+        w2.terminate();
+    } finally { S.close(); }
+});
+
+test("swaps stall while Chromium keeps encoding and units keep coming: falls back to the camera (a healthy stream does not)", async () => {
+    const S = await setup({ hwOpts: { pollMs: 300, stallMs: 2000 } });
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "injected picture");
+        await sleep(3500);
+        eq(S.fallbackGum().length, 0, "healthy: no fallback (worker reports keep it alive)");
+        assert(S.msgs.some(m => m && "frameCordSwaps" in m), "worker reported swap progress");
+        // the worker stops swapping (as if it had been re-created without knowing the stream)
+        S.worker.postMessage({ frameCordHw: true, ssrc: 1, id: S.fe.starts[0].streamId });
+        await waitFor(() => S.fallbackGum().length >= 1, 10000, "fallback camera opened");
+        assert(logs.some(l => l.includes("not being swapped in")), "reason logged: " + logs.slice(-3).join("|"));
+        await waitFor(() => { const l = look(S.hwVideo()); return nonBlack(l) && !(l.w === INJ.w && l.h === INJ.h); }, 15000, "camera picture");
+        assert(S.fe.stops >= 1, "encoder stopped");
+    } finally { S.close(); }
+});
+
+test("fallback camera fails: the stream ends (track ended, listeners gone) instead of freezing on the last frame", async () => {
+    const S = await setup();
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        const track = S.stream.getVideoTracks()[0];
+        let ended = false; track.addEventListener("ended", () => (ended = true));
+        gumFailsForCamera = true;
+        S.fe.end(1, "ffmpeg died");
+        await waitFor(() => track.readyState === "ended", 5000, "track ended");
+        await sleep(50);
+        assert(ended, "ended event fired for the consumers");
+        eq(S.fe.unsubscribed, 1, "frame listeners removed");
+        assert(logs.some(l => l.includes("fallback camera failed")), "logged");
+    } finally { gumFailsForCamera = false; S.close(); }
+});
+
+test("backpressure: placeholder frames are skipped while the track's writer has no room", async () => {
+    const Real = window.MediaStreamTrackGenerator, writes = []; let room = 0;
+    window.MediaStreamTrackGenerator = function (init) {
+        const g = new Real(init), rw = g.writable.getWriter();
+        Object.defineProperty(g, "writable", { value: { getWriter: () => ({ get desiredSize() { return room; }, write: f => { writes.push(f); return rw.write(f); } }) } });
+        return g;
+    };
+    const fe = fakeEncoder(); window.VesktopNative = { frameEncoder: fe.api };
+    let stream;
+    try {
+        stream = await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: "x", confirmTimeoutMs: 60000, find: async () => null });
+        await sleep(700);
+        assert(fe.sent >= 10, "units arrived: " + fe.sent);
+        eq(writes.length, 0, "no frame written while desiredSize is 0");
+        room = 1;
+        await waitFor(() => writes.length >= 3, 3000, "frames written once there is room");
+    } finally { window.MediaStreamTrackGenerator = Real; stream?.getVideoTracks()[0].stop(); }
 });
 
 window.runAll = async only => {

@@ -20,7 +20,7 @@ export async function bundleMain(src, here, outFile) {
     const stubs = path.join(here, "stubs");
     await esbuild.build({
         stdin: {
-            contents: `export * from "main/frameEncoderCore"; export * from "main/frameCameraCore"; import * as enc from "main/frameEncoder"; export { enc };`,
+            contents: `export * from "main/frameEncoderCore"; export * from "main/frameCameraCore"; export * from "main/frameSenders"; export * from "main/frameLogCore"; export * from "shared/frameStreams"; export { IpcEvents } from "shared/IpcEvents"; export { handlers, syncHandlers } from "${path.join(stubs, "ipcWrappers.ts")}"; import * as enc from "main/frameEncoder"; export { enc }; export { registerFrameCamera } from "main/frameCamera"; export { registerFrameInfo } from "main/frame";`,
             resolveDir: src, loader: "ts"
         },
         bundle: true, platform: "node", format: "cjs", outfile: outFile, logLevel: "silent",

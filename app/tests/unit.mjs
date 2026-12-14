@@ -515,7 +515,10 @@ function camHarness(over = {}, opts = {}) {
             const verb = args[1];
             if (verb === "cat") return { code: h.hasUnit ? 0 : 1, stdout: "" };
             if (verb === "is-active") return { code: h.active ? 0 : 3, stdout: "" };
-            if (verb === "stop") { if (h.failStop) return { code: 1, stdout: "" }; h.active = false; return { code: 0, stdout: "" }; }
+            if (verb === "stop") {
+                if (h.holdStop) await new Promise(r => (h.releaseStop = r)); // a stop that is still running
+                if (h.failStop) return { code: 1, stdout: "" }; h.active = false; return { code: 0, stdout: "" };
+            }
             if (verb === "start") { if (h.failStart) return { code: 1, stdout: "" }; h.active = true; return { code: 0, stdout: "" }; }
             return { code: 1, stdout: "" };
         },
@@ -709,6 +712,301 @@ test("renderer: audio-only untouched; failed getUserMedia releases", async () =>
     h = wrapperHarness(true);
     let threw = false; try { await h.md.getUserMedia({ video: true }); } catch { threw = true; }
     assert(threw, "error propagates"); eq(h.events, ["ensure", "gum", "release"], "released on failure");
+});
+
+
+// ---- bug-hunt fixes: probe, stream ownership, camera races, log, listeners ---------------------
+const IPC = { START: "FC_HWENC_START", STOP: "FC_HWENC_STOP", AU: "FC_HWENC_AU", ENDED: "FC_HWENC_ENDED", CAM_ENSURE: "FC_CAMERA_ENSURE", CAM_RELEASE: "FC_CAMERA_RELEASE" };
+const { EventEmitter } = req("node:events");
+const fakeSender = id => Object.assign(new EventEmitter(), { id, sent: [], send(ch, ...a) { this.sent.push({ ch, a }); }, isDestroyed: () => false });
+/** ffmpeg stand-in that records its pid (the script becomes ffmpeg through exec) */
+function pidFfmpeg(dir) {
+    const f = path.join(dir, "ffmpeg-pid.sh");
+    fs.writeFileSync(f, `#!/bin/bash\necho $$ >> "${dir}/pids"\nexec /usr/bin/ffmpeg "$@"\n`, { mode: 0o755 });
+    return f;
+}
+const pids = dir => fs.existsSync(path.join(dir, "pids")) ? fs.readFileSync(path.join(dir, "pids"), "utf8").trim().split("\n").map(Number) : [];
+const LONG = "-re -f lavfi -i testsrc2=size=640x360:rate=30 -t 60";
+async function startEncoder(sender, id, dir) {
+    const c = load({ FRAME_CORD_FFMPEG: pidFfmpeg(dir), FRAME_CORD_HWENC_INPUT: LONG, FRAME_CORD_HWENC_CODEC: "libx264",
+        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_SCALER: "cpu", XDG_CURRENT_DESKTOP: "" });
+    c.enc.registerFrameEncoder();
+    return c;
+}
+const begin = (c, sender, streamId) => c.handlers.get(IPC.START)({ sender }, { width: 640, height: 360, fps: 30, streamId });
+
+test("probe: ffmpeg not usable is not remembered, a yes is; 'no such encoder' is final", async () => {
+    const dir = tmpdir(); const f = path.join(dir, "ff.sh");
+    let c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: "x" });
+    const r1 = await c.enc.probe();
+    assert(!r1.ok && /not usable/.test(r1.reason), "first probe fails: " + JSON.stringify(r1));
+    fs.writeFileSync(f, "#!/bin/bash\necho ' V..... h264_v4l2m2m  V4L2 mem2mem'\n", { mode: 0o755 });
+    assert((await c.enc.probe()).ok, "retried and ok after ffmpeg became usable");
+    fs.rmSync(f);
+    assert((await c.enc.probe()).ok, "a yes stays cached");
+    // definitive no: ffmpeg runs but lacks the encoder; fixing it later is not picked up in this session
+    c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: "x" });
+    fs.writeFileSync(f, "#!/bin/bash\necho ' V..... libx264'\n", { mode: 0o755 });
+    const no = await c.enc.probe();
+    assert(!no.ok && /has no/.test(no.reason), "no encoder: " + JSON.stringify(no));
+    fs.writeFileSync(f, "#!/bin/bash\necho ' V..... h264_v4l2m2m'\n", { mode: 0o755 });
+    assert(!(await c.enc.probe()).ok, "'ffmpeg has no encoder' is cached");
+});
+test("probe: concurrent calls share one run", async () => {
+    const dir = tmpdir(); const f = path.join(dir, "ff.sh");
+    fs.writeFileSync(f, `#!/bin/bash\necho x >> "${dir}/runs"\necho ' V..... h264_v4l2m2m'\n`, { mode: 0o755 });
+    const c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: "x" });
+    const [a, b] = await Promise.all([c.enc.probe(), c.enc.probe()]);
+    assert(a.ok && b.ok, "both ok");
+    eq(fs.readFileSync(path.join(dir, "runs"), "utf8").trim().split("\n").length, 1, "ffmpeg runs");
+});
+test("encoder: page destroyed / crashed / reloaded stops ffmpeg; same-document navigation does not", async () => {
+    for (const how of ["destroyed", "render-process-gone", "did-start-navigation (details)", "did-start-navigation (positional)"]) {
+        const dir = tmpdir(); const sender = fakeSender(7);
+        const c = await startEncoder(sender, "s1", dir);
+        eq(await begin(c, sender, "s1"), true, "start");
+        await until(() => sender.sent.some(m => m.ch === IPC.AU), 10000, "first AU");
+        const pid = pids(dir).at(-1);
+        assert(alive(pid), "ffmpeg running");
+        if (how === "destroyed") sender.emit("destroyed");
+        else if (how === "render-process-gone") sender.emit("render-process-gone", {}, { reason: "crashed" });
+        else {
+            // pushState inside Discord's SPA or a sub-frame: ffmpeg must keep running
+            if (how.includes("details")) {
+                sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+                sender.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+            } else {
+                sender.emit("did-start-navigation", {}, "https://discord.com/x", true, true);
+                sender.emit("did-start-navigation", {}, "https://discord.com/x", false, false);
+            }
+            await sleep(400);
+            assert(alive(pid), how + ": in-place / sub-frame navigation keeps it running");
+            if (how.includes("details")) sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+            else sender.emit("did-start-navigation", {}, "https://discord.com/x", false, true);
+        }
+        await until(() => !alive(pid), 4000, how + ": ffmpeg gone");
+        await sleep(200);
+        eq(sender.sent.filter(m => m.ch === IPC.ENDED).length, 0, how + ": no ENDED to a dead page");
+        c.enc.stop();
+    }
+});
+test("encoder: a page that is not the owner (an older stream's page) can't stop the encoder by going away", async () => {
+    const dir = tmpdir(); const a = fakeSender(1), b = fakeSender(2);
+    const c = await startEncoder(a, "a", dir);
+    await begin(c, a, "a");
+    await begin(c, b, "b"); // replaces a's stream
+    await until(() => b.sent.some(m => m.ch === IPC.AU), 10000, "AU for b");
+    const pid = pids(dir).at(-1);
+    a.emit("destroyed");
+    await sleep(500);
+    assert(alive(pid), "b's ffmpeg keeps running when a's page is destroyed");
+    b.emit("destroyed");
+    await until(() => !alive(pid), 4000, "gone with b's page");
+});
+test("encoder: stop for a stale stream id is ignored; the current id stops it; events carry the id", async () => {
+    const dir = tmpdir(); const sender = fakeSender(3);
+    const c = await startEncoder(sender, "A", dir);
+    await begin(c, sender, "A");
+    await begin(c, sender, "B");
+    await until(() => sender.sent.some(m => m.ch === IPC.AU), 10000, "AU");
+    const pid = pids(dir).at(-1); // (a start killed at once may not have written its pid)
+    for (const m of sender.sent.filter(m => m.ch === IPC.AU)) eq(m.a[2], "B", "AU carries the stream id");
+    await c.handlers.get(IPC.STOP)({ sender }, "A");
+    await sleep(500);
+    assert(alive(pid), "stale stop(A) did not end stream B");
+    await c.handlers.get(IPC.STOP)({ sender }, "B");
+    await until(() => !alive(pid), 4000, "stop(B)");
+    // a stop without an id (older callers) still stops
+    await begin(c, sender, "C");
+    await until(() => sender.sent.filter(m => m.ch === IPC.AU && m.a[2] === "C").length > 0, 10000, "C running");
+    const pidC = pids(dir).at(-1);
+    await c.handlers.get(IPC.STOP)({ sender });
+    await until(() => !alive(pidC), 4000, "id-less stop");
+});
+test("encoder: a stop(id) during a start that is still waiting for the camera cancels that start", async () => {
+    const dir = tmpdir(); const sender = fakeSender(4);
+    const c = await startEncoder(sender, "A", dir);
+    const p = begin(c, sender, "A"); // not awaited: ensureCamera() is pending
+    await c.handlers.get(IPC.STOP)({ sender }, "A");
+    eq(await p, false, "cancelled start reports false");
+    await sleep(300);
+    eq(pids(dir).length, 0, "ffmpeg never spawned");
+});
+test("camera handlers: listeners are added once per page, not once per hold; a gone page drops its holds", async () => {
+    const c = load({ XDG_CURRENT_DESKTOP: "" });
+    c.registerFrameCamera();
+    const sender = fakeSender(11);
+    const ens = c.handlers.get(IPC.CAM_ENSURE), rel = c.handlers.get(IPC.CAM_RELEASE);
+    for (let i = 0; i < 5; i++) { await ens({ sender }); rel({ sender }); }
+    await ens({ sender });
+    for (const ev of ["destroyed", "render-process-gone", "did-start-navigation"]) eq(sender.listenerCount(ev), 1, `${ev} listeners`);
+    // other users of the same helper (the encoder) share the page but not the key
+    const dir = tmpdir();
+    const e = await startEncoder(sender, "x", dir);
+    await begin(e, sender, "x");
+    for (const ev of ["destroyed", "render-process-gone", "did-start-navigation"]) eq(sender.listenerCount(ev), 2, `${ev} listeners with the encoder`);
+    e.enc.stop();
+});
+test("onSenderGone: same key twice registers once; different keys register separately", () => {
+    const c = load();
+    const s = fakeSender(1); let n = 0;
+    c.onSenderGone(s, "k", () => n++); c.onSenderGone(s, "k", () => n++); c.onSenderGone(s, "other", () => n++);
+    eq(s.listenerCount("destroyed"), 2, "destroyed");
+    s.emit("destroyed");
+    eq(n, 2, "both keys called once");
+});
+
+test("camera: ensure() during an in-flight stop waits for it, then starts again", async () => {
+    const h = camHarness(); await h.cam.init();
+    let p = h.cam.ensure(); await h.advance(4000); await p;
+    h.cam.release();
+    h.holdStop = true;
+    await h.advance(21000); // grace over: stop is running but has not finished
+    eq(h.stops(), 2, "stop issued");
+    let done = null; const q = h.cam.ensure().then(v => (done = v));
+    await h.advance(200);
+    eq(done, null, "ensure waits for the stop");
+    eq(h.starts(), 1, "no start while the stop is running");
+    h.holdStop = false; h.releaseStop();
+    await h.advance(5000); await q;
+    eq(h.starts(), 2, "started after the stop"); eq(done, true, "ensure ok"); assert(h.active, "camera running");
+    assert(!h.marker, "marker removed");
+});
+test("camera: ensure() before init() completes waits for init, then (re)starts the camera init stopped", async () => {
+    const h = camHarness();
+    const i = h.cam.init();
+    let r = null; const p = h.cam.ensure().then(v => (r = v));
+    await h.advance(100);
+    eq(r, null, "not answered before init decided");
+    await h.advance(6000); await i; await p;
+    eq(r, true, "ensure ok"); assert(h.active, "camera running at the end"); eq(h.starts(), 1, "restarted after init's idle stop");
+    h.cam.release(); await h.advance(21000);
+    eq(h.stops(), 2, "refcount was taken: stops again after grace once released");
+});
+test("camera: ensure() when not enabled (off) is still immediate", async () => {
+    const h = camHarness({}, { gamescope: false }); const i = h.cam.init();
+    eq(await h.cam.ensure(), true, "ensure"); await i;
+});
+
+// frameLog
+const logHarness = (over = {}, deps = {}) => {
+    const h = { files: new Set(), renames: [], appends: [], switches: {}, mkdirs: [] };
+    const c = load();
+    const d = { platform: "linux", env: {}, home: "/home/u", gamescope: false,
+        hasSwitch: n => n in h.switches, switchValue: n => h.switches[n] ?? "", appendSwitch: (n, v = "") => (h.switches[n] = v),
+        exists: f => h.files.has(f), mkdirp: x => h.mkdirs.push(x), rename: (a, b) => { h.renames.push([a, b]); h.files.delete(a); h.files.add(b); },
+        append: (f, t) => h.appends.push([f, t]), ...over, ...deps };
+    h.log = new c.FrameLog(d);
+    return h;
+};
+test("log: not in gamescope, no switch, no FRAME_CORD_LOG -> no file logging, nothing forced", () => {
+    const h = logHarness();
+    eq(h.log.setup(), false, "setup"); eq(h.switches, {}, "no switches appended");
+    h.log.line("log", "x"); h.log.start(); eq(h.appends, [], "nothing written");
+});
+test("log: FRAME_CORD_LOG=1 or gamescope without the switch -> default file; FRAME_CORD_LOG=0 / non-Linux -> off", () => {
+    for (const over of [{ env: { FRAME_CORD_LOG: "1" } }, { gamescope: true }]) {
+        const h = logHarness(over);
+        eq(h.log.setup(), true, "setup"); eq(h.switches["log-file"], "/home/u/.local/share/frame-cord/app.log", "switch value");
+        eq(h.switches["enable-logging"], "file", "enable-logging");
+    }
+    assert(!logHarness({ gamescope: true, env: { FRAME_CORD_LOG: "0" } }).log.setup(), "off");
+    assert(!logHarness({ gamescope: true, platform: "win32" }).log.setup(), "non-linux");
+});
+test("log: launcher's --log-file is used as is and never renamed, with or without start()", () => {
+    const h = logHarness({ gamescope: true });
+    h.switches["log-file"] = "/x/app.log"; h.files.add("/x/app.log");
+    eq(h.log.setup(), true, "setup"); eq(h.log.file, "/x/app.log", "file");
+    h.log.line("log", "hello"); h.log.start();
+    eq(h.renames, [], "never renamed (the launcher owns rotation)");
+    eq(h.appends.length, 1, "line written");
+});
+test("log: default file is rotated only when start() is called (we hold the lock); a second instance never renames", () => {
+    const second = logHarness({ gamescope: true });
+    const file = "/home/u/.local/share/frame-cord/app.log";
+    second.files.add(file);
+    second.log.setup(); second.log.line("log", "Vesktop is already running. Quitting...");
+    eq(second.renames, [], "no rename without start()"); eq(second.appends, [], "no write without start()");
+    const first = logHarness({ gamescope: true });
+    first.files.add(file);
+    first.log.setup(); first.log.line("log", "early line");
+    eq(first.renames, [], "not rotated before start()");
+    first.log.start();
+    eq(first.renames, [[file, file + ".1"]], "rotated at start()");
+    eq(first.appends.length, 1, "held-back line written after the rotation");
+    assert(first.appends[0][1].includes("early line"), "content");
+    first.log.line("warn", "later"); eq(first.appends.length, 2, "later lines go straight to the file");
+    first.log.start(); eq(first.renames.length, 1, "start() twice rotates once");
+});
+test("log: lines held back are capped", () => {
+    const h = logHarness({ gamescope: true }); h.log.setup();
+    for (let i = 0; i < 2000; i++) h.log.line("log", "x" + i);
+    h.log.start(); eq(h.appends.length, 500, "cap");
+});
+
+// stream id router (preload)
+test("StreamRouter: listeners per stream id; an older stream's cleanup leaves the newer one alone", () => {
+    const c = load();
+    let attached = 0; const r = new c.StreamRouter(() => attached++);
+    const got = [];
+    const offA = r.add("A", (d, k) => got.push(["A", d, k]), (code) => got.push(["A-end", code]));
+    const offB = r.add("B", (d, k) => got.push(["B", d, k]), (code) => got.push(["B-end", code]));
+    eq(attached, 1, "attached once");
+    r.unit(new Uint8Array(1), true, "A"); r.unit(new Uint8Array(2), false, "B"); r.ended(1, "x", "B");
+    eq(got.map(g => g[0]), ["A", "B", "B-end"], "routed by id");
+    offA(); r.unit(new Uint8Array(1), true, "A"); eq(got.length, 3, "A removed");
+    r.unit(new Uint8Array(1), true, "B"); eq(got.length, 4, "B untouched by A's cleanup");
+    r.unit(new Uint8Array(1), true); eq(got.length, 5, "id-less event goes to the only stream");
+    offB(); r.unit(new Uint8Array(1), true, "B"); eq(got.length, 5, "B removed");
+    // same id re-added: the old cleanup must not remove the new listeners
+    const off1 = r.add("C", () => got.push("c1"), () => {}); r.add("C", () => got.push("c2"), () => {});
+    off1(); r.unit(new Uint8Array(1), true, "C"); eq(got.slice(5), ["c2"], "stale unsubscribe is a no-op");
+});
+test("frame info: the sync IPC answers whether we run in gamescope", () => {
+    let c = load({ XDG_CURRENT_DESKTOP: "gamescope" }); c.registerFrameInfo();
+    eq(c.syncHandlers.get("FC_IS_GAMESCOPE")(), true, "gamescope");
+    c = load({ XDG_CURRENT_DESKTOP: "KDE" }); c.registerFrameInfo();
+    eq(c.syncHandlers.get("FC_IS_GAMESCOPE")(), false, "KDE");
+});
+test("static: vaapi worker is forced only on the Frame, Vesktop's setting decides elsewhere", () => {
+    const t = fs.readFileSync(path.join(src, "src/renderer/patches/vaapiH264.ts"), "utf8");
+    assert(/predicate:\s*\(\)\s*=>\s*isLinux\s*&&\s*\(isFrame\(\)\s*\|\|\s*Settings\.store\.hardwareVideoEncoding\)/.test(t), "predicate");
+    const f = fs.readFileSync(path.join(src, "src/renderer/patches/screenShareFixes.ts"), "utf8");
+    assert(/if \(isFrame\(\)\) \{\s*installStreamStats\(\);/.test(f), "stream stats only on the Frame");
+});
+
+// worker: stream ids and progress reports
+test("worker: a stale 'off' (older stream id) does not stop the newer stream; stale AUs are ignored", async () => {
+    const w = loadWorker();
+    w.msg({ frameCordHw: true, ssrc: 5, id: "A" });
+    w.msg({ frameCordHw: true, ssrc: 5, id: "B" });
+    w.msg({ frameCordHw: false, id: "A" }); // late stop of the first stream
+    w.msg({ frameCordAu: AU(true, 1), key: true, id: "A" });
+    w.msg({ frameCordAu: AU(true, 2), key: true, id: "B" });
+    const out = await w.run([mkFrame(5, "video/H264", "key")]);
+    eq(out.length, 1, "frame passed"); eq(tagOf(out[0]), 2, "swapped with the B unit, not the stale A unit");
+    w.msg({ frameCordHw: false, id: "B" });
+    w.msg({ frameCordAu: AU(true, 3), key: true, id: "B" });
+    const out2 = await w.run([mkFrame(5, "video/H264", "key")]);
+    eq(tagOf(out2[0]), 0x41 === 0x41 ? 0xaa : 0, "stopped by its own id: frame untouched");
+});
+test("worker: confirm and codec messages carry the stream id; swap progress is reported at most once a second", async () => {
+    const w = loadWorker();
+    w.msg({ frameCordHw: true, ssrc: 5, id: "A" });
+    for (let i = 0; i < 6; i++) w.msg({ frameCordAu: AU(i === 0, i), key: i === 0, id: "A" });
+    const frames = []; for (let i = 0; i < 6; i++) frames.push(mkFrame(5, "video/H264", i === 0 ? "key" : "delta"));
+    await w.run(frames);
+    const conf = w.posted.filter(m => m.frameCordConfirmed); eq(conf, [{ frameCordConfirmed: true, id: "A" }], "confirmed once, with id");
+    const swaps = w.posted.filter(m => "frameCordSwaps" in m);
+    eq(swaps.length, 1, "one progress report for 6 swaps in under a second"); eq(swaps[0].id, "A", "report id");
+    await sleep(1100);
+    for (let i = 0; i < 2; i++) w.msg({ frameCordAu: AU(i === 0, 9), key: i === 0, id: "A" });
+    await w.run([mkFrame(5, "video/H264", "key"), mkFrame(5)]);
+    const s2 = w.posted.filter(m => "frameCordSwaps" in m);
+    eq(s2.length, 2, "next report a second later"); eq(s2[1].frameCordSwaps, 7, "cumulative count");
+    w.msg({ frameCordHw: true, ssrc: 6, id: "B" });
+    const w2 = await w.run([mkFrame(6, "video/VP8")]);
+    eq(w.posted.filter(m => m.frameCordCodec).map(m => m.id), ["B"], "codec message carries the id");
 });
 
 // ---- run ---------------------------------------------------------------------------------

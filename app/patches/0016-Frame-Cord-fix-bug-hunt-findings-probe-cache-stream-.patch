@@ -1,0 +1,1275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 01:42:10 +0000
+Subject: [PATCH 16/16] Frame Cord: fix bug-hunt findings (probe cache, stream
+ ownership, worker resync and stall fallback, camera races, log rotation,
+ off-Frame parity)
+
+- probe only caches yes or 'ffmpeg has no encoder'
+- encoder stops when its page is destroyed, crashes or navigates; stream ids on start/stop/events/worker messages
+- SSRC re-check every 2 s, state sent to new workers, swap progress reports, fall back when swaps stall, failed start cleans up, fallback camera failure ends the stream, blank frames respect backpressure
+- camera ensure() waits for init and for an in-flight stop; sender listeners registered once
+- log rotation only after the single instance lock is held; default file only in gamescope or FRAME_CORD_LOG=1
+- clamp/picker options/vaapi worker force/stream stats gated on the Frame (preload flag); stats timer only while connected
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts                             |   7 +-
+ src/main/frameCamera.ts                       |  23 +--
+ src/main/frameCameraCore.ts                   |  22 ++-
+ src/main/frameEncoder.ts                      |  54 +++++-
+ src/main/frameEncoderCore.ts                  |   2 +
+ src/main/frameLog.ts                          |  61 +++---
+ src/main/frameLogCore.ts                      | 104 ++++++++++
+ src/main/frameSenders.ts                      |  35 ++++
+ src/main/main.ts                              |   6 +-
+ src/preload/VesktopNative.ts                  |  29 ++-
+ src/renderer/components/ScreenSharePicker.tsx |  26 ++-
+ src/renderer/frame/hwStream.ts                | 182 +++++++++++++++---
+ src/renderer/frame/sources.ts                 |  28 ++-
+ src/renderer/frame/streamStats.ts             |  20 +-
+ src/renderer/patches/screenShareFixes.ts      |  11 +-
+ src/renderer/patches/vaapiH264.ts             |   6 +-
+ src/renderer/workers/vaapiH264.js             |  25 ++-
+ src/shared/IpcEvents.ts                       |   1 +
+ src/shared/frameStreams.ts                    |  48 +++++
+ 19 files changed, 570 insertions(+), 120 deletions(-)
+ create mode 100644 src/main/frameLogCore.ts
+ create mode 100644 src/main/frameSenders.ts
+ create mode 100644 src/shared/frameStreams.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index cfdc49e..5a324b9 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -9,7 +9,7 @@
+ import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+-import { handle } from "./utils/ipcWrappers";
++import { handle, handleSync } from "./utils/ipcWrappers";
+ 
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURRENT_DESKTOP === "gamescope";
+@@ -39,6 +39,11 @@ export function registerUpdaterStub() {
+     handle(IpcEvents.UPDATER_OPEN, () => {});
+ }
+ 
++/** The renderer asks (from the preload, synchronously) whether it runs on the Frame, to keep Vesktop's behaviour elsewhere. */
++export function registerFrameInfo() {
++    handleSync(IpcEvents.FRAME_IS_GAMESCOPE, () => IS_GAMESCOPE);
++}
++
+ /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
+ export function logGpuStatus() {
+     try {
+diff --git a/src/main/frameCamera.ts b/src/main/frameCamera.ts
+index 7bb63ed..6c153b1 100644
+--- a/src/main/frameCamera.ts
++++ b/src/main/frameCamera.ts
+@@ -17,6 +17,7 @@ import { IpcEvents } from "shared/IpcEvents";
+ import { IS_GAMESCOPE } from "./frame";
+ import { CameraOnDemand, findDeviceUsers } from "./frameCameraCore";
+ import { findHeadsetCameraDevice } from "./frameEncoderCore";
++import { onSenderGone } from "./frameSenders";
+ import { handle } from "./utils/ipcWrappers";
+ 
+ /** The launcher looks for this file, too (tools/install.sh). */
+@@ -84,19 +85,15 @@ const holds = new Map<number, number>();
+ function track(sender: WebContents, delta: 1 | -1) {
+     const { id } = sender;
+     const n = (holds.get(id) ?? 0) + delta;
+-    if (n <= 0) return void holds.delete(id);
+-    if (!holds.has(id)) {
+-        const drop = () => {
+-            for (let i = holds.get(id) ?? 0; i > 0; i--) camera.release();
+-            holds.delete(id);
+-        };
+-        sender.once("destroyed", drop);
+-        sender.once("render-process-gone", drop);
+-        sender.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
+-            if (isMainFrame && !isInPlace) drop();
+-        });
+-    }
+-    holds.set(id, n);
++    if (n <= 0) holds.delete(id);
++    else holds.set(id, n);
++    // the listeners are registered once per page, not once per hold
++    onSenderGone(sender, "camera", () => dropHolds(id));
++}
++
++function dropHolds(id: number) {
++    for (let i = holds.get(id) ?? 0; i > 0; i--) camera.release();
++    holds.delete(id);
+ }
+ 
+ export function registerFrameCamera() {
+diff --git a/src/main/frameCameraCore.ts b/src/main/frameCameraCore.ts
+index 89ce34a..378cffe 100644
+--- a/src/main/frameCameraCore.ts
++++ b/src/main/frameCameraCore.ts
+@@ -66,6 +66,9 @@ export class CameraOnDemand {
+     private refs = 0;
+     private graceTimer: unknown = null;
+     private starting: Promise<boolean> | null = null;
++    /** init() while it runs, and a service stop while one is in flight: ensure() waits for both. */
++    private initializing: Promise<void> | null = null;
++    private stopping: Promise<void> | null = null;
+ 
+     private grace: number;
+     private waitMs: number;
+@@ -105,7 +108,11 @@ export class CameraOnDemand {
+     }
+ 
+     /** At app start: decide whether on-demand applies here, and stop an idle camera. */
+-    async init() {
++    init(): Promise<void> {
++        return (this.initializing ??= this.doInit().finally(() => (this.initializing = null)));
++    }
++
++    private async doInit() {
+         if (this.o.disabled) return this.log("on demand: off (FRAME_CORD_CAMERA_ONDEMAND=0)");
+         if (!this.o.gamescope) return this.log("on demand: off (not in gamescope)");
+         if ((await this.d.exec("systemctl", ["--user", "cat", `${CAMERA_UNIT}.service`])).code !== 0)
+@@ -126,7 +133,14 @@ export class CameraOnDemand {
+         await this.stopService("idle at start");
+     }
+ 
+-    private async stopService(why: string) {
++    private stopService(why: string): Promise<void> {
++        const p = this.doStopService(why).finally(() => {
++            if (this.stopping === p) this.stopping = null;
++        });
++        return (this.stopping = p);
++    }
++
++    private async doStopService(why: string) {
+         const r = await this.d.exec("systemctl", ["--user", "stop", CAMERA_UNIT]);
+         if (r.code !== 0) return this.log(`stop failed (${r.code}), leaving it`);
+         this.owned = this.stopped = true;
+@@ -136,6 +150,8 @@ export class CameraOnDemand {
+ 
+     /** A user needs the camera: start it if we had stopped it, and wait until it delivers. */
+     async ensure(): Promise<boolean> {
++        // before init() has decided anything we don't know whether the camera is ours to manage
++        if (this.initializing) await this.initializing.catch(() => {});
+         if (!this.enabled) return true;
+         this.refs++;
+         if (this.graceTimer) {
+@@ -143,6 +159,8 @@ export class CameraOnDemand {
+             this.graceTimer = null;
+             this.log("kept running (used again within the grace period)");
+         }
++        // a stop that is already running can't be cancelled: let it finish, then start again
++        while (this.stopping) await this.stopping.catch(() => {});
+         if (!this.stopped && !this.starting) return true;
+         this.starting ??= this.startService().finally(() => (this.starting = null));
+         return this.starting;
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 76a2eca..e184193 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -24,16 +24,33 @@ import {
+     HwEncodeOptions,
+     streamBitrate
+ } from "./frameEncoderCore";
++import { onSenderGone } from "./frameSenders";
+ import { handle } from "./utils/ipcWrappers";
+ 
+ const FFMPEG = process.env.FRAME_CORD_FFMPEG || "ffmpeg";
+ const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
+ 
+-let probeResult: Promise<{ ok: boolean; reason?: string }> | null = null;
++type ProbeResult = { ok: boolean; reason?: string };
++let probeResult: Promise<ProbeResult> | null = null;
+ 
+-/** Whether hardware Go Live can run here: a headset camera and an ffmpeg with the encoder. */
++/**
++ * Whether hardware Go Live can run here: a headset camera and an ffmpeg with the encoder.
++ * Only a yes, or "ffmpeg has no such encoder", is remembered; anything else (camera feed
++ * switched off, ffmpeg briefly unusable) may be different next time.
++ */
+ export function probe() {
+-    probeResult ??= new Promise(resolve => {
++    if (probeResult) return probeResult;
++    const p: Promise<ProbeResult> = probeOnce();
++    probeResult = p;
++    p.then(r => {
++        const definitive = r.ok || !!r.reason?.startsWith("ffmpeg has no ");
++        if (!definitive && probeResult === p) probeResult = null;
++    });
++    return p;
++}
++
++function probeOnce() {
++    return new Promise<ProbeResult>(resolve => {
+         if (process.platform !== "linux") return resolve({ ok: false, reason: "not Linux" });
+         if (process.env.FRAME_CORD_HWENC === "0") return resolve({ ok: false, reason: "turned off" });
+         if (!process.env.FRAME_CORD_HWENC_INPUT && !findHeadsetCameraDevice())
+@@ -45,7 +62,6 @@ export function probe() {
+             resolve({ ok: true });
+         });
+     });
+-    return probeResult;
+ }
+ 
+ const SETPRIV = process.env.FRAME_CORD_SETPRIV || "setpriv";
+@@ -77,6 +93,9 @@ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+ 
+ let current: { proc: ChildProcess; target: WebContents } | null = null;
+ let holdsCamera = false;
++/** The stream (id and page) the latest start request belongs to, also while it is still starting. */
++let currentId: string | undefined;
++let owner: WebContents | null = null;
+ 
+ function releaseHeldCamera() {
+     if (!holdsCamera) return;
+@@ -97,6 +116,8 @@ function stopProcess() {
+ }
+ 
+ export function stop() {
++    currentId = undefined;
++    owner = null;
+     stopProcess();
+     releaseHeldCamera();
+ }
+@@ -121,7 +142,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     let units = 0;
+     const splitter = new AnnexBSplitter(au => {
+         units++;
+-        if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key);
++        if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId);
+     });
+     proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
+     // A GPU path that hangs without output: give up on it and use CPU scaling
+@@ -149,19 +170,31 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         if (current !== me) return;
+         current = null;
+         releaseHeldCamera();
+-        if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim());
++        if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim(), o.streamId);
+     });
+ }
+ 
+ let startToken = 0;
+ 
++/** The page that owns the encoder is gone (closed, crashed, reloaded): nothing may keep running for it. */
++function senderGone(sender: WebContents) {
++    if (owner !== sender) return;
++    console.log("[FrameCord] hw-encode: the page is gone, stopping");
++    startToken++;
++    stop();
++}
++
+ export function registerFrameEncoder() {
+     app.on("before-quit", killNow);
+     app.on("will-quit", killNow);
+     handle(IpcEvents.FRAME_HWENC_PROBE, () => probe());
+     handle(IpcEvents.FRAME_HWENC_START, async (e, o: HwEncodeOptions) => {
+         if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
++        const { sender } = e;
+         stop();
++        currentId = typeof o.streamId === "string" ? o.streamId : undefined;
++        owner = sender;
++        onSenderGone(sender, "encoder", () => senderGone(sender));
+         // the headset camera may be switched off while nobody uses it
+         const token = ++startToken;
+         await ensureCamera();
+@@ -170,15 +203,18 @@ export function registerFrameEncoder() {
+             return false;
+         }
+         holdsCamera = true;
+-        start(e.sender, {
++        start(sender, {
+             width: o.width,
+             height: o.height,
+             fps: o.fps,
+-            bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps)
++            bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps),
++            streamId: currentId
+         });
+         return true;
+     });
+-    handle(IpcEvents.FRAME_HWENC_STOP, () => {
++    handle(IpcEvents.FRAME_HWENC_STOP, (_e, id?: string) => {
++        // a late stop from an older stream must not end the one that replaced it
++        if (id !== undefined && id !== currentId) return;
+         startToken++;
+         stop();
+     });
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index b220257..f2e94a4 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -24,6 +24,8 @@ export interface HwEncodeOptions {
+     bitrate: number;
+     /** where to shrink the camera picture: on the GPU (Vulkan) or the CPU */
+     scaler?: "vulkan" | "cpu";
++    /** the renderer's id for this stream; events carry it and a stop for another id is ignored */
++    streamId?: string;
+ }
+ 
+ export interface AccessUnit {
+diff --git a/src/main/frameLog.ts b/src/main/frameLog.ts
+index 7ad6921..2bdfb33 100644
+--- a/src/main/frameLog.ts
++++ b/src/main/frameLog.ts
+@@ -5,50 +5,49 @@
+  */
+ 
+ // One log file for everything: ~/.local/share/frame-cord/app.log (the launcher passes
+-// --log-file; started any other way, e.g. straight from Steam, we set it up here).
+-// Chromium writes renderer console lines ([FrameCord] stream-stats etc.) to it, but not the
+-// main process's console, so main console output is appended here too.
++// --log-file; started any other way inside gamescope, e.g. straight from Steam, we set it
++// up here). Chromium writes renderer console lines ([FrameCord] stream-stats etc.) to it,
++// but not the main process's console, so main console output is appended here too.
++// See frameLogCore.ts for the rules; main.ts calls startFrameLog() once it holds the
++// single instance lock.
+ 
+ import { appendFileSync, existsSync, mkdirSync, renameSync } from "fs";
+ import { homedir } from "os";
+-import { dirname, join } from "path";
+ import { format } from "util";
+ 
+ import { app } from "electron";
+ 
+-export function defaultLogFile(env: NodeJS.ProcessEnv = process.env, home = homedir()) {
+-    return join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frame-cord", "app.log");
+-}
++import { FrameLog } from "./frameLogCore";
+ 
+-export let LOG_FILE: string | null = null;
+-
+-function setup() {
+-    if (process.platform !== "linux" || process.env.FRAME_CORD_LOG === "0") return;
+-    try {
+-        if (app.commandLine.hasSwitch("log-file")) {
+-            LOG_FILE = app.commandLine.getSwitchValue("log-file") || null;
+-        } else {
+-            const file = defaultLogFile();
+-            mkdirSync(dirname(file), { recursive: true });
+-            if (existsSync(file)) renameSync(file, file + ".1");
+-            app.commandLine.appendSwitch("enable-logging", "file");
+-            app.commandLine.appendSwitch("log-file", file);
+-            LOG_FILE = file;
+-        }
+-    } catch {
+-        return;
+-    }
+-    if (!LOG_FILE) return;
+-    const file = LOG_FILE;
++export { defaultLogFile } from "./frameLogCore";
++
++const log = new FrameLog({
++    platform: process.platform,
++    env: process.env,
++    home: homedir(),
++    gamescope: process.platform === "linux" && process.env.XDG_CURRENT_DESKTOP === "gamescope",
++    hasSwitch: n => app.commandLine.hasSwitch(n),
++    switchValue: n => app.commandLine.getSwitchValue(n),
++    appendSwitch: (n, v) => (v === undefined ? app.commandLine.appendSwitch(n) : app.commandLine.appendSwitch(n, v)),
++    exists: existsSync,
++    mkdirp: dir => void mkdirSync(dir, { recursive: true }),
++    rename: renameSync,
++    append: appendFileSync
++});
++
++export const LOG_FILE = log.setup() ? log.file : null;
++
++if (LOG_FILE) {
+     for (const level of ["log", "info", "warn", "error"] as const) {
+         const orig = console[level].bind(console);
+         console[level] = (...args: unknown[]) => {
+             orig(...args);
+-            try {
+-                appendFileSync(file, `[main ${new Date().toISOString()} ${level}] ${format(...args)}\n`);
+-            } catch {}
++            log.line(level, format(...args));
+         };
+     }
+ }
+ 
+-setup();
++/** Call once this process is the one running instance. */
++export function startFrameLog() {
++    log.start();
++}
+diff --git a/src/main/frameLogCore.ts b/src/main/frameLogCore.ts
+new file mode 100644
+index 0000000..9629f10
+--- /dev/null
++++ b/src/main/frameLogCore.ts
+@@ -0,0 +1,104 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Log file logic for frameLog.ts, with every outside effect injected so it can be tested.
++//
++// Rules: the launcher passes --log-file, so that file is used as it is. Without the switch
++// we only set up file logging inside gamescope (the Frame) or with FRAME_CORD_LOG=1; on
++// a normal desktop Vesktop's behaviour stays. The previous log is rotated to app.log.1
++// only once we know we are the only instance (see start()), because a second instance
++// must never rename a file the first one is writing.
++
++import { join } from "path";
++
++export function defaultLogFile(env: NodeJS.ProcessEnv, home: string) {
++    return join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frame-cord", "app.log");
++}
++
++export interface LogDeps {
++    platform: string;
++    env: NodeJS.ProcessEnv;
++    home: string;
++    gamescope: boolean;
++    hasSwitch(name: string): boolean;
++    switchValue(name: string): string;
++    appendSwitch(name: string, value?: string): void;
++    exists(file: string): boolean;
++    mkdirp(dir: string): void;
++    rename(from: string, to: string): void;
++    append(file: string, text: string): void;
++}
++
++const MAX_BUFFERED = 500;
++
++export class FrameLog {
++    file: string | null = null;
++    /** Our own default file (not the launcher's): rotated at start(), never otherwise touched. */
++    private ours = false;
++    private buffer: string[] | null = [];
++    private decided = false;
++
++    constructor(private d: LogDeps) {}
++
++    /** Before app ready: pick the file and the Chromium switches. Returns whether main console output is captured. */
++    setup() {
++        const { d } = this;
++        if (d.platform !== "linux" || d.env.FRAME_CORD_LOG === "0") return false;
++        try {
++            if (d.hasSwitch("log-file")) {
++                this.file = d.switchValue("log-file") || null;
++            } else if (d.gamescope || d.env.FRAME_CORD_LOG === "1") {
++                const file = defaultLogFile(d.env, d.home);
++                d.mkdirp(join(file, ".."));
++                d.appendSwitch("enable-logging", "file");
++                d.appendSwitch("log-file", file);
++                this.file = file;
++                this.ours = true;
++            }
++        } catch {
++            this.file = null;
++        }
++        return !!this.file;
++    }
++
++    /** One console line from the main process. Held back until start() says the file is ours. */
++    line(level: string, text: string, when = new Date()) {
++        if (!this.file) return;
++        const line = `[main ${when.toISOString()} ${level}] ${text}\n`;
++        if (this.buffer) {
++            if (this.buffer.length < MAX_BUFFERED) this.buffer.push(line);
++            return;
++        }
++        this.write(line);
++    }
++
++    private write(line: string) {
++        try {
++            this.d.append(this.file!, line);
++        } catch {
++            // logging must never break the app
++        }
++    }
++
++    /**
++     * We hold the single instance lock: rotate the old log (our default file only), then write
++     * what was held back. Without calling this (a second instance that quits at once) nothing
++     * is written and nothing is renamed.
++     */
++    start() {
++        if (this.decided) return;
++        this.decided = true;
++        const pending = this.buffer ?? [];
++        this.buffer = null;
++        if (!this.file) return;
++        try {
++            if (this.ours && this.d.exists(this.file)) this.d.rename(this.file, this.file + ".1");
++        } catch {
++            // keep appending to the old file
++        }
++        for (const l of pending) this.write(l);
++    }
++}
+diff --git a/src/main/frameSenders.ts b/src/main/frameSenders.ts
+new file mode 100644
+index 0000000..2e43dbe
+--- /dev/null
++++ b/src/main/frameSenders.ts
+@@ -0,0 +1,35 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Pure helper (no Electron): runs a callback when a page that asked us for something
++// (camera, encoder) is gone: closed, crashed or navigated away (reload, not pushState).
++
++export interface SenderLike {
++    once(event: string, cb: (...args: any[]) => void): unknown;
++    on(event: string, cb: (...args: any[]) => void): unknown;
++}
++
++const watched = new WeakMap<object, Set<string>>();
++
++/**
++ * Registers the three WebContents listeners once per sender and key, however often it is
++ * asked (every request from the same page would otherwise add three more). The first
++ * callback given for a key stays.
++ */
++export function onSenderGone(sender: SenderLike, key: string, cb: () => void) {
++    let set = watched.get(sender);
++    if (!set) watched.set(sender, (set = new Set()));
++    if (set.has(key)) return;
++    set.add(key);
++    sender.once("destroyed", cb);
++    sender.on("render-process-gone", cb);
++    // Electron passes details on the event; older versions positional (url, isInPlace, isMainFrame)
++    sender.on("did-start-navigation", (e: any, _url?: string, isInPlace?: boolean, isMainFrame?: boolean) => {
++        const main = e?.isMainFrame ?? isMainFrame;
++        const same = e?.isSameDocument ?? isInPlace;
++        if (main && !same) cb();
++    });
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 53c1071..76405d3 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -16,9 +16,10 @@ import { parseShortcutCommand } from "shared/utils/keybind";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerUpdaterStub } from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerFrameInfo, registerUpdaterStub } from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
++import { startFrameLog } from "./frameLog";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, mainWin, openDeepLink } from "./mainWindow";
+@@ -31,6 +32,7 @@ import { isDeckGameMode } from "./utils/steamOS";
+ 
+ console.log("Frame Cord v" + app.getVersion() + " (based on Vesktop)");
+ registerUpdaterStub();
++registerFrameInfo();
+ 
+ // Make the Vencord files use our DATA_DIR
+ process.env.VENCORD_USER_DATA_DIR = DATA_DIR;
+@@ -40,6 +42,8 @@ const isLinux = process.platform === "linux";
+ export let enableHardwareAcceleration = true;
+ 
+ function init() {
++    // we hold the single instance lock (or replace the old instance in dev): now the log file is ours
++    startFrameLog();
+     setAsDefaultProtocolClient("discord");
+ 
+     const { disableSmoothScroll, hardwareAcceleration, hardwareVideoAcceleration, hardwareVideoEncoding } =
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index e280123..04e9735 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -10,6 +10,7 @@ import type { IpcMessage, IpcResponse } from "main/ipcCommands";
+ import type { Settings } from "shared/settings";
+ import type { KeybindStatus } from "shared/utils/keybind";
+ 
++import { StreamRouter } from "../shared/frameStreams";
+ import { IpcEvents } from "../shared/IpcEvents";
+ import { invoke, sendSync } from "./typedIpc";
+ 
+@@ -27,6 +28,15 @@ let onDevtoolsClose = () => {};
+ ipcRenderer.on(IpcEvents.DEVTOOLS_OPENED, () => onDevtoolsOpen());
+ ipcRenderer.on(IpcEvents.DEVTOOLS_CLOSED, () => onDevtoolsClose());
+ 
++const frameStreams = new StreamRouter(router => {
++    ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean, id?: string) =>
++        router.unit(data, key, id)
++    );
++    ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string, id?: string) =>
++        router.ended(code, log, id)
++    );
++});
++
+ export const VesktopNative = {
+     app: {
+         relaunch: () => invoke<void>(IpcEvents.RELAUNCH),
+@@ -96,22 +106,23 @@ export const VesktopNative = {
+         unmute: () => invoke<void>(IpcEvents.VIRT_MIC_UNMUTE),
+         stop: () => invoke<void>(IpcEvents.VIRT_MIC_STOP)
+     },
++    /** Frame Cord: whether we run on the Steam Frame (gamescope); elsewhere Vesktop's behaviour stays. */
++    frame: {
++        isGamescope: sendSync<boolean>(IpcEvents.FRAME_IS_GAMESCOPE)
++    },
+     /** Frame Cord: hardware-encoded Go Live (Steam Frame). */
+     frameEncoder: {
+         probe: () => invoke<{ ok: boolean; reason?: string }>(IpcEvents.FRAME_HWENC_PROBE),
+-        start: (o: { width: number; height: number; fps: number; bitrate?: number }) =>
++        start: (o: { width: number; height: number; fps: number; bitrate?: number; streamId?: string }) =>
+             invoke<boolean>(IpcEvents.FRAME_HWENC_START, o),
+-        stop: () => invoke<void>(IpcEvents.FRAME_HWENC_STOP),
+-        /** Only one listener at a time; a new one replaces the old. */
++        /** With a stream id, only stops that stream (a stale stop doesn't end a newer stream). */
++        stop: (streamId?: string) => invoke<void>(IpcEvents.FRAME_HWENC_STOP, streamId),
++        /** Listeners are kept per stream id; returns a function that removes just these. */
+         onFrames: (
++            streamId: string,
+             onUnit: (data: Uint8Array, key: boolean) => void,
+             onEnded: (code: number | null, log: string) => void
+-        ) => {
+-            ipcRenderer.removeAllListeners(IpcEvents.FRAME_HWENC_AU);
+-            ipcRenderer.removeAllListeners(IpcEvents.FRAME_HWENC_ENDED);
+-            ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean) => onUnit(data, key));
+-            ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string) => onEnded(code, log));
+-        }
++        ) => frameStreams.add(streamId, onUnit, onEnded)
+     },
+     /** Frame Cord: the headset camera feed runs only while something uses it. */
+     frameCamera: {
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index f0710cc..d8aa1d9 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -30,21 +30,29 @@ import {
+ } from "@vencord/types/webpack/common";
+ import { Node } from "@vencord/venmic";
+ import type { Dispatch, SetStateAction } from "react";
+-import { clampQuality, DEFAULT_QUALITY, FRAME_FPS, FRAME_RESOLUTIONS, isHeadsetSource } from "renderer/frame/sources";
++import {
++    clampQuality,
++    defaultQuality,
++    isFrame,
++    isHeadsetSource,
++    streamFps,
++    streamResolutionLabels,
++    streamResolutions
++} from "renderer/frame/sources";
+ import { State, useSettings, useVesktopState } from "renderer/settings";
+ import { isLinux, isWindows } from "renderer/utils";
+ 
+ import { SimpleErrorBoundary } from "./SimpleErrorBoundary";
+ 
+-// Frame Cord: only what the Steam Frame can stream without the game lagging
+-const StreamResolutions = FRAME_RESOLUTIONS;
+-const StreamResolutionLabels = ["480", "720"];
+-const StreamFps = FRAME_FPS;
++// Frame Cord: on the Steam Frame only what it can stream without the game lagging; Vesktop's options elsewhere
++const StreamResolutions = streamResolutions();
++const StreamResolutionLabels = streamResolutionLabels();
++const StreamFps = streamFps();
+ 
+ const cl = classNameFactory("vcd-screen-picker-");
+ 
+-export type StreamResolution = (typeof StreamResolutions)[number];
+-export type StreamFps = (typeof StreamFps)[number];
++export type StreamResolution = ReturnType<typeof streamResolutions>[number];
++export type StreamFps = ReturnType<typeof streamFps>[number];
+ 
+ type SpecialSource = "None" | "Entire System";
+ 
+@@ -696,8 +704,8 @@ function ModalComponent({
+         includeSources: "None"
+     });
+     const vesktopState = useVesktopState();
+-    vesktopState.screenshareQuality ??= { ...DEFAULT_QUALITY };
+-    {
++    vesktopState.screenshareQuality ??= { ...defaultQuality() };
++    if (isFrame()) {
+         // settings saved by older versions may hold options we no longer offer
+         const { resolution, frameRate } = vesktopState.screenshareQuality;
+         const q = clampQuality(Number(resolution), Number(frameRate));
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 5183d25..6028d00 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -27,19 +27,34 @@ const log = (msg: string, extra?: unknown) =>
+     console.log(`[FrameCord] hw-encode ${msg}${extra === undefined ? "" : " " + JSON.stringify(extra)}`);
+ 
+ const workers = new Set<Worker>();
+-const workerListeners = new Set<(data: any) => void>();
++const workerListeners = new Set<(data: any, worker: Worker) => void>();
++/** The stream workers must swap for. A worker Discord creates later is told right away. */
++let activeStream: { id: string; ssrc: number } | null = null;
+ 
+ /** Called for every encryption worker Discord creates (see patches/vaapiH264). */
+ export function registerEncryptionWorker(worker: Worker) {
+     workers.add(worker);
++    worker.addEventListener("error", () => workers.delete(worker));
+     // Runs before Discord's own onmessage; our messages stop here
+     worker.addEventListener("message", e => {
+         const d = e.data;
+-        if (d && typeof d === "object" && ("frameCordConfirmed" in d || "frameCordCodec" in d)) {
++        if (
++            d &&
++            typeof d === "object" &&
++            ("frameCordConfirmed" in d || "frameCordCodec" in d || "frameCordSwaps" in d)
++        ) {
+             e.stopImmediatePropagation();
+-            workerListeners.forEach(l => l(d));
++            workerListeners.forEach(l => l(d, worker));
+         }
+     });
++    // Discord re-creates the worker (e.g. when the connection restarts) while we stream
++    if (activeStream) {
++        try {
++            worker.postMessage({ frameCordHw: true, ssrc: activeStream.ssrc, id: activeStream.id });
++        } catch {
++            workers.delete(worker);
++        }
++    }
+ }
+ 
+ function broadcast(msg: any) {
+@@ -52,8 +67,16 @@ function broadcast(msg: any) {
+     }
+ }
+ 
+-/** Find the SSRC Chromium uses for our track, via getStats on every open connection. */
+-export async function findSsrc(track: MediaStreamTrack, connections = getConnections()): Promise<number | null> {
++export interface OutboundInfo {
++    ssrc: number;
++    framesEncoded: number;
++}
++
++/** Find the SSRC Chromium uses for our track (and how many frames it encoded), via getStats on every open connection. */
++export async function findOutbound(
++    track: MediaStreamTrack,
++    connections = getConnections()
++): Promise<OutboundInfo | null> {
+     for (const pc of connections) {
+         try {
+             const report = await pc.getStats();
+@@ -62,11 +85,12 @@ export async function findSsrc(track: MediaStreamTrack, connections = getConnect
+                 if (s.type === "media-source" && s.trackIdentifier === track.id) sourceId = s.id;
+             });
+             if (!sourceId) continue;
+-            let ssrc: number | null = null;
++            let found: OutboundInfo | null = null;
+             report.forEach((s: any) => {
+-                if (s.type === "outbound-rtp" && s.mediaSourceId === sourceId) ssrc = s.ssrc;
++                if (s.type === "outbound-rtp" && s.mediaSourceId === sourceId && s.ssrc != null)
++                    found = { ssrc: s.ssrc, framesEncoded: s.framesEncoded ?? 0 };
+             });
+-            if (ssrc != null) return ssrc;
++            if (found) return found;
+         } catch {
+             // closed meanwhile
+         }
+@@ -74,6 +98,10 @@ export async function findSsrc(track: MediaStreamTrack, connections = getConnect
+     return null;
+ }
+ 
++export async function findSsrc(track: MediaStreamTrack, connections = getConnections()): Promise<number | null> {
++    return (await findOutbound(track, connections))?.ssrc ?? null;
++}
++
+ export interface HwStreamOptions {
+     width: number;
+     height: number;
+@@ -82,6 +110,12 @@ export interface HwStreamOptions {
+     cameraDeviceId: string;
+     /** How long to wait for the worker to confirm the swap before falling back. */
+     confirmTimeoutMs?: number;
++    /** How often to re-check the SSRC and the swap progress once streaming (default 2 s). */
++    pollMs?: number;
++    /** Fall back to the camera when Chromium keeps encoding but nothing is swapped for this long (default 3 s). */
++    stallMs?: number;
++    /** For tests: how to look up the track's outbound stream. */
++    find?: typeof findOutbound;
+ }
+ 
+ export async function hardwareEncodingAvailable() {
+@@ -94,11 +128,19 @@ export async function hardwareEncodingAvailable() {
+     }
+ }
+ 
++let streamCounter = 0;
++
+ /** Starts the hardware encoder and returns the placeholder stream to hand to Discord. */
+ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStream> {
+     const { width, height, fps } = o;
++    const id = `hw${Date.now().toString(36)}-${++streamCounter}`;
++    const find = o.find ?? findOutbound;
++    const pollMs = o.pollMs ?? 2000;
++    const stallMs = o.stallMs ?? 3000;
+     const generator = new MediaStreamTrackGenerator({ kind: "video" });
+     const writer = generator.writable.getWriter();
++    // the track's real stop(), kept before it is replaced below
++    const stopGenerator = generator.stop.bind(generator);
+ 
+     // One blank I420 frame, reused: black Y, neutral chroma
+     const { width: pw, height: ph } = PLACEHOLDER_SIZE;
+@@ -110,16 +152,37 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     let fallbackCamera: MediaStream | null = null;
+     let ssrc: number | null = null;
+     let timestamp = 0;
++    let unsubscribe: () => void = () => {};
++    let monitor: ReturnType<typeof setTimeout> | null = null;
++    // progress bookkeeping for the stall check
++    let lastAuAt = 0;
++    let lastSwapAt = 0;
++    let lastEncoded = 0;
++    let lastEncodedAt = 0;
++    const swapCounts = new WeakMap<Worker, number>();
+ 
+     const writeBlank = () => {
++        // the sink is behind: skip this frame instead of queueing up
++        if (writer.desiredSize !== null && writer.desiredSize <= 0) return;
+         timestamp += Math.round(1e6 / fps);
+         const frame = new VideoFrame(blank, { format: "I420", codedWidth: pw, codedHeight: ph, timestamp });
+         writer.write(frame).catch(() => frame.close());
+     };
+ 
+     const stopHardware = () => {
+-        VesktopNative.frameEncoder.stop().catch(() => {});
+-        broadcast({ frameCordHw: false });
++        VesktopNative.frameEncoder.stop(id).catch(() => {});
++        broadcast({ frameCordHw: false, id });
++        if (activeStream?.id === id) activeStream = null;
++    };
++
++    /** Everything this stream registered, so a failed or finished stream leaves nothing behind. */
++    const release = () => {
++        mode = "stopped";
++        unsubscribe();
++        workerListeners.delete(onWorker);
++        if (monitor) clearTimeout(monitor);
++        monitor = null;
++        if (activeStream?.id === id) activeStream = null;
+     };
+ 
+     async function fallBack(reason: string, extra?: unknown) {
+@@ -149,25 +212,46 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+                 await writer.write(value).catch(() => value.close());
+             }
+         } catch (e) {
+-            log("fallback camera failed", String(e));
++            log("fallback camera failed, ending the stream", String(e));
++            // no picture can be delivered: end the stream rather than freeze on the last frame
++            if (mode === "fallback") endStream();
+         }
+     }
+ 
+-    const onWorker = (d: any) => {
++    /** Ends the track on our side and tells its consumers, like a device that went away. */
++    function endStream() {
++        release();
++        stopTracks(fallbackCamera);
++        stopGenerator();
++        try {
++            generator.dispatchEvent(new Event("ended"));
++        } catch {
++            // nobody listening
++        }
++    }
++
++    function onWorker(d: any, worker?: Worker) {
++        if (d.id !== undefined && d.id !== id) return;
+         if (d.frameCordConfirmed && mode === "starting") {
+             mode = "hardware";
++            lastSwapAt = Date.now();
+             log("streaming with the hardware encoder", { width, height, fps, ssrc });
++        } else if (d.frameCordSwaps !== undefined && worker) {
++            if (d.frameCordSwaps > (swapCounts.get(worker) ?? 0)) lastSwapAt = Date.now();
++            swapCounts.set(worker, d.frameCordSwaps);
+         } else if (d.frameCordCodec) {
+             fallBack("Discord isn't sending H.264", d.frameCordCodec);
+         }
+-    };
++    }
+     workerListeners.add(onWorker);
+ 
+-    VesktopNative.frameEncoder.onFrames(
++    unsubscribe = VesktopNative.frameEncoder.onFrames(
++        id,
+         (data, key) => {
+             if (mode === "fallback" || mode === "stopped") return;
++            lastAuAt = Date.now();
+             // the unit goes to the worker first, so it is queued when the placeholder arrives
+-            if (ssrc != null) broadcast({ frameCordAu: data, key });
++            if (ssrc != null) broadcast({ frameCordAu: data, key, id });
+             writeBlank();
+         },
+         (code, stderr) => {
+@@ -176,30 +260,64 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         }
+     );
+ 
+-    const ok = await VesktopNative.frameEncoder.start({ width, height, fps });
+-    if (!ok) throw new Error("hardware encoder did not start");
++    let ok = false;
++    try {
++        ok = await VesktopNative.frameEncoder.start({ width, height, fps, streamId: id });
++    } catch (e) {
++        log("hardware encoder start failed", String(e));
++    }
++    if (!ok) {
++        // nothing of this stream may stay registered
++        release();
++        VesktopNative.frameEncoder.stop(id).catch(() => {});
++        stopGenerator();
++        throw new Error("hardware encoder did not start");
++    }
+ 
+-    // Learn the SSRC of our track once Discord has added it to a connection
+-    (async () => {
+-        const deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
+-        while (mode === "starting" && ssrc == null && Date.now() < deadline) {
+-            await new Promise(r => setTimeout(r, 250));
+-            ssrc = await findSsrc(generator);
+-            if (ssrc != null) broadcast({ frameCordHw: true, ssrc });
++    // Learn the SSRC of our track once Discord has added it to a connection, then keep
++    // checking: the SSRC changes when the connection is renegotiated or the worker re-created.
++    const deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
++    async function check() {
++        monitor = null;
++        let info: OutboundInfo | null = null;
++        try {
++            info = await find(generator);
++        } catch {
++            // closed meanwhile
++        }
++        if (mode !== "starting" && mode !== "hardware") return;
++        const t = Date.now();
++        if (info) {
++            if (info.ssrc !== ssrc) {
++                if (ssrc != null) log("track SSRC changed", { from: ssrc, to: info.ssrc });
++                ssrc = info.ssrc;
++                activeStream = { id, ssrc };
++                broadcast({ frameCordHw: true, ssrc, id });
++                lastSwapAt = Math.max(lastSwapAt, t);
++            }
++            if (info.framesEncoded > lastEncoded) {
++                lastEncoded = info.framesEncoded;
++                lastEncodedAt = t;
++            }
++        }
++        if (mode === "starting" && t > deadline) {
++            return fallBack(ssrc == null ? "stream not found in any connection" : "worker never swapped a frame");
+         }
+-        while (mode === "starting" && Date.now() < deadline) await new Promise(r => setTimeout(r, 250));
+-        if (mode === "starting")
+-            fallBack(ssrc == null ? "stream not found in any connection" : "worker never swapped a frame");
+-    })();
++        // Chromium keeps encoding placeholders and units keep coming, yet none is swapped:
++        // the worker is gone or confused. The camera is the safe picture.
++        if (mode === "hardware" && t - lastSwapAt > stallMs && t - lastEncodedAt <= stallMs && t - lastAuAt < 1000) {
++            return fallBack("encoder frames are not being swapped in", { stalledMs: t - lastSwapAt });
++        }
++        monitor = setTimeout(check, ssrc == null || mode === "starting" ? 250 : pollMs);
++    }
++    monitor = setTimeout(check, 250);
+ 
+-    const stop = generator.stop.bind(generator);
+     generator.stop = () => {
+         const wasHardware = mode !== "fallback";
+-        mode = "stopped";
+-        workerListeners.delete(onWorker);
++        release();
+         if (wasHardware) stopHardware();
+         stopTracks(fallbackCamera);
+-        stop();
++        stopGenerator();
+     };
+     generator.contentHint = "motion";
+     return new MediaStream([generator]);
+diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
+index 722c7dd..48dce5a 100644
+--- a/src/renderer/frame/sources.ts
++++ b/src/renderer/frame/sources.ts
+@@ -9,6 +9,15 @@ export const HEADSET_SOURCE_PREFIX = "framecord:";
+ 
+ export const isHeadsetSource = (id: string | undefined) => !!id?.startsWith(HEADSET_SOURCE_PREFIX);
+ 
++/**
++ * Whether we run on the Steam Frame (gamescope). Everywhere else Frame Cord keeps Vesktop's
++ * behaviour: the full list of stream options, no clamping, stats and the worker as upstream.
++ * The main process tells the preload (VesktopNative.frame.isGamescope).
++ */
++export function isFrame(): boolean {
++    return (globalThis as any).VesktopNative?.frame?.isGamescope === true;
++}
++
+ /**
+  * Go Live options offered on the Frame. Higher sizes make games lag and 15 fps is
+  * unwatchable, so only these are offered and anything else is clamped to them.
+@@ -17,8 +26,23 @@ export const FRAME_RESOLUTIONS = ["480", "720"] as const;
+ export const FRAME_FPS = ["30", "60"] as const;
+ export const DEFAULT_QUALITY = { resolution: "480", frameRate: "30" } as const;
+ 
+-/** Clamp any resolution (height, 0 = source) and frame rate to the Frame's options. */
+-export function clampQuality(resolution: number, frameRate: number) {
++/** Vesktop's own options and default, used off the Frame. */
++export const VESKTOP_RESOLUTIONS = ["480", "720", "1080", "1440", "2160", "0"] as const;
++export const VESKTOP_RESOLUTION_LABELS = ["480", "720", "1080", "1440", "2160", "Source"];
++export const VESKTOP_FPS = ["15", "30", "60"] as const;
++export const VESKTOP_DEFAULT_QUALITY = { resolution: "720", frameRate: "30" } as const;
++
++export const streamResolutions = (frame = isFrame()) => (frame ? FRAME_RESOLUTIONS : VESKTOP_RESOLUTIONS);
++export const streamResolutionLabels = (frame = isFrame()) => (frame ? ["480", "720"] : VESKTOP_RESOLUTION_LABELS);
++export const streamFps = (frame = isFrame()) => (frame ? FRAME_FPS : VESKTOP_FPS);
++export const defaultQuality = (frame = isFrame()) => (frame ? DEFAULT_QUALITY : VESKTOP_DEFAULT_QUALITY);
++
++/**
++ * Clamp any resolution (height, 0 = source) and frame rate to the Frame's options.
++ * Off the Frame nothing is clamped (Vesktop's behaviour).
++ */
++export function clampQuality(resolution: number, frameRate: number, frame = isFrame()) {
++    if (!frame) return { resolution, frameRate };
+     const res = !resolution || resolution > 600 ? 720 : 480;
+     const fps = frameRate > 45 ? 60 : 30;
+     return { resolution: res, frameRate: fps };
+diff --git a/src/renderer/frame/streamStats.ts b/src/renderer/frame/streamStats.ts
+index 633a252..62d2e5a 100644
+--- a/src/renderer/frame/streamStats.ts
++++ b/src/renderer/frame/streamStats.ts
+@@ -64,22 +64,40 @@ async function tick() {
+     }
+ }
+ 
++const isActive = (pc: RTCPeerConnection) => pc.connectionState === "connected" || pc.connectionState === "connecting";
++
+ /** Peer connections created since startup that are still open. */
+ export function getConnections(): RTCPeerConnection[] {
+     return [...connections].filter(pc => pc.connectionState !== "closed");
+ }
+ 
++/**
++ * Wraps RTCPeerConnection to track connections. The 10 s timer only runs while a connection
++ * is open (a call or stream), not for the whole life of the app.
++ */
+ export function installStreamStats(win: typeof globalThis = globalThis) {
+     const Original = win.RTCPeerConnection;
+     if (!Original || (Original as any).__frameCord) return;
+     const Wrapped = function (this: any, ...args: any[]) {
+         const pc = new Original(...(args as [RTCConfiguration?]));
+         connections.add(pc);
++        pc.addEventListener("connectionstatechange", startTimer);
++        startTimer();
+         return pc;
+     } as any;
+     Wrapped.prototype = Original.prototype;
+     Object.setPrototypeOf(Wrapped, Original);
+     Wrapped.__frameCord = true;
+     win.RTCPeerConnection = Wrapped;
+-    setInterval(tick, INTERVAL_MS);
++
++    let timer: ReturnType<typeof setInterval> | null = null;
++    function startTimer() {
++        timer ??= win.setInterval(async () => {
++            await tick();
++            if (!getConnections().some(isActive) && timer !== null) {
++                win.clearInterval(timer);
++                timer = null;
++            }
++        }, INTERVAL_MS);
++    }
+ }
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index 2c895dd..eab4bce 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -9,7 +9,7 @@ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+-import { clampQuality, DEFAULT_QUALITY } from "renderer/frame/sources";
++import { clampQuality, defaultQuality, isFrame } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+@@ -22,7 +22,7 @@ const PRESET_CUSTOM = 3;
+ 
+ // resolution 0 means source resolution
+ function getStreamQuality() {
+-    const { resolution = DEFAULT_QUALITY.resolution, frameRate = DEFAULT_QUALITY.frameRate } =
++    const { resolution = defaultQuality().resolution, frameRate = defaultQuality().frameRate } =
+         State.store.screenshareQuality ?? {};
+     return clampQuality(Number(resolution), Number(frameRate));
+ }
+@@ -190,8 +190,11 @@ async function getVirtmic() {
+     }
+ }
+ 
+-installStreamStats();
+-installCameraOnDemand();
++// Frame Cord extras only on the Frame; elsewhere Vesktop's behaviour is untouched
++if (isFrame()) {
++    installStreamStats();
++    installCameraOnDemand();
++}
+ 
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+ navigator.mediaDevices.getDisplayMedia = async function (opts) {
+diff --git a/src/renderer/patches/vaapiH264.ts b/src/renderer/patches/vaapiH264.ts
+index 15da833..3407526 100644
+--- a/src/renderer/patches/vaapiH264.ts
++++ b/src/renderer/patches/vaapiH264.ts
+@@ -6,6 +6,8 @@
+ 
+ import script from "file://../workers/vaapiH264.js";
+ import { registerEncryptionWorker } from "renderer/frame/hwStream";
++import { isFrame } from "renderer/frame/sources";
++import { Settings } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+ 
+ import { addPatch } from "./shared";
+@@ -14,8 +16,8 @@ addPatch({
+     patches: [
+         {
+             find: '"Encoded transforms not supported"',
+-            // Frame Cord: always on Linux, Go Live hardware encoding on the Frame needs the worker
+-            predicate: () => isLinux,
++            // Frame Cord: on the Frame always (hardware Go Live needs the worker), elsewhere as in Vesktop
++            predicate: () => isLinux && (isFrame() || Settings.store.hardwareVideoEncoding),
+             group: true,
+             replacement: [
+                 {
+diff --git a/src/renderer/workers/vaapiH264.js b/src/renderer/workers/vaapiH264.js
+index 6cb868b..3d61871 100644
+--- a/src/renderer/workers/vaapiH264.js
++++ b/src/renderer/workers/vaapiH264.js
+@@ -44,26 +44,37 @@ function fixKeyframeHeaders(frame) {
+ // encryption transform, like the fix above.
+ const frameCordSwap = {
+     active: false,
++    /** the stream these settings belong to; messages for another stream are stale and ignored */
++    id: undefined,
+     ssrc: 0,
+     queue: [],
+     waitingForKey: true,
+     confirmed: false,
+     swapped: 0,
+-    dropped: 0
++    dropped: 0,
++    lastReport: 0
+ };
+ 
++const frameCordStale = d => d.id !== undefined && frameCordSwap.id !== undefined && d.id !== frameCordSwap.id;
++
+ function frameCordMessage(event) {
+     const d = event.data;
+     if (!d || typeof d !== "object") return;
+     if ("frameCordHw" in d) {
++        // a late "off" from an older stream must not switch a newer stream off
++        if (!d.frameCordHw && frameCordStale(d)) {
++            event.stopImmediatePropagation();
++            return;
++        }
+         frameCordSwap.active = !!d.frameCordHw;
++        frameCordSwap.id = d.frameCordHw ? d.id : undefined;
+         frameCordSwap.ssrc = d.ssrc >>> 0;
+         frameCordSwap.queue = [];
+         frameCordSwap.waitingForKey = true;
+         frameCordSwap.confirmed = false;
+         event.stopImmediatePropagation();
+     } else if ("frameCordAu" in d) {
+-        if (frameCordSwap.active) {
++        if (frameCordSwap.active && !frameCordStale(d)) {
+             frameCordSwap.queue.push({ data: d.frameCordAu, key: !!d.key });
+             // fell behind (Chromium skipped placeholder frames): restart at the next keyframe
+             if (frameCordSwap.queue.length > 8) {
+@@ -84,7 +95,7 @@ function frameCordSwapFrame(frame) {
+     // only the Go Live sender; a webcam in the same call keeps its own picture
+     if (meta.synchronizationSource !== frameCordSwap.ssrc) return true;
+     if (meta.mimeType !== "video/H264") {
+-        self.postMessage({ frameCordCodec: meta.mimeType });
++        self.postMessage({ frameCordCodec: meta.mimeType, id: frameCordSwap.id });
+         return true;
+     }
+     let unit = frameCordSwap.queue.shift();
+@@ -99,7 +110,13 @@ function frameCordSwapFrame(frame) {
+     frameCordSwap.swapped++;
+     if (!frameCordSwap.confirmed) {
+         frameCordSwap.confirmed = true;
+-        self.postMessage({ frameCordConfirmed: true });
++        self.postMessage({ frameCordConfirmed: true, id: frameCordSwap.id });
++    }
++    // progress report (at most once a second) so the page can tell when swapping stops
++    const now = Date.now();
++    if (now - frameCordSwap.lastReport >= 1000) {
++        frameCordSwap.lastReport = now;
++        self.postMessage({ frameCordSwaps: frameCordSwap.swapped, id: frameCordSwap.id });
+     }
+     return true;
+ }
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 551b4ae..1d6dd8c 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -61,6 +61,7 @@ export const enum IpcEvents {
+ 
+     FRAME_CAMERA_ENSURE = "FC_CAMERA_ENSURE",
+     FRAME_CAMERA_RELEASE = "FC_CAMERA_RELEASE",
++    FRAME_IS_GAMESCOPE = "FC_IS_GAMESCOPE",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+diff --git a/src/shared/frameStreams.ts b/src/shared/frameStreams.ts
+new file mode 100644
+index 0000000..e464f74
+--- /dev/null
++++ b/src/shared/frameStreams.ts
+@@ -0,0 +1,48 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Routes the hardware encoder's IPC events (access units, ended) to the stream they belong
++// to. Listeners are kept per stream id, so a newer stream never loses its listeners to an
++// older one's cleanup. Pure (no Electron) so the tests can load it.
++
++type OnUnit = (data: Uint8Array, key: boolean) => void;
++type OnEnded = (code: number | null, log: string) => void;
++
++export class StreamRouter {
++    private streams = new Map<string, { onUnit: OnUnit; onEnded: OnEnded }>();
++
++    /** `attach` hooks the router up to the IPC channels, once, on the first listener. */
++    constructor(private attach: (router: StreamRouter) => void) {}
++
++    private attached = false;
++
++    add(id: string, onUnit: OnUnit, onEnded: OnEnded) {
++        if (!this.attached) {
++            this.attached = true;
++            this.attach(this);
++        }
++        const entry = { onUnit, onEnded };
++        this.streams.set(id, entry);
++        return () => {
++            // only if it is still ours: a newer add() with the same id keeps its listeners
++            if (this.streams.get(id) === entry) this.streams.delete(id);
++        };
++    }
++
++    /** Events carry the stream id last; events without one go to the only stream there is. */
++    private target(id: string | undefined) {
++        if (id !== undefined) return this.streams.get(id);
++        return this.streams.size === 1 ? [...this.streams.values()][0] : undefined;
++    }
++
++    unit(data: Uint8Array, key: boolean, id?: string) {
++        this.target(id)?.onUnit(data, key);
++    }
++
++    ended(code: number | null, log: string, id?: string) {
++        this.target(id)?.onEnded(code, log);
++    }
++}

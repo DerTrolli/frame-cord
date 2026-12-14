@@ -230,16 +230,18 @@ test("installStreamStats: wraps constructor, instanceof works, new pc tracked + 
     window.setInterval = (f, ms) => { installs++; if (!tick) tick = f; return origSI(() => {}, 1e9); };
     try {
         ss.installStreamStats(window);
-        window.setInterval = origSI;
+        eq(installs, 0, "no timer before any connection exists");
         const Wrapped = window.RTCPeerConnection;
         assert(Wrapped !== Orig, "constructor replaced");
         const probe = new Wrapped();
+        eq(installs, 1, "the first connection starts the timer");
+        window.setInterval = origSI;
         assert(probe instanceof Orig && probe instanceof Wrapped, "instanceof works both ways");
         assert(typeof probe.createOffer === "function", "behaves as a peer connection");
         probe.close();
         ss.installStreamStats(window);
         assert(window.RTCPeerConnection === Wrapped, "second install keeps the same wrapper");
-        eq(installs, 1, "only one polling timer");
+        eq(installs, 1, "still only one polling timer");
         // a connection created after install is polled by the timer callback
         const a = new window.RTCPeerConnection(), b = new Orig();
         const canvas = document.createElement("canvas"); canvas.width = 320; canvas.height = 180;
@@ -269,6 +271,27 @@ test("installStreamStats: wraps constructor, instanceof works, new pc tracked + 
     } finally { window.RTCPeerConnection = Orig; window.setInterval = origSI; console.log = origLog; }
 });
 
+test("installStreamStats: the timer runs only while a connection is active, and comes back with the next one", async () => {
+    class FakePC extends EventTarget { constructor() { super(); this.connectionState = "new"; } async getStats() { return new Map(); } }
+    const timers = [];
+    const win = { RTCPeerConnection: FakePC, setInterval: f => timers.push({ f, cleared: false }) - 1, clearInterval: i => { timers[i].cleared = true; } };
+    ss.installStreamStats(win);
+    eq(timers.length, 0, "nothing runs before a connection exists");
+    const a = new win.RTCPeerConnection();
+    eq(timers.length, 1, "started by the first connection");
+    a.connectionState = "connected"; await timers[0].f();
+    assert(!timers[0].cleared, "kept while connected");
+    a.connectionState = "closed"; await timers[0].f();
+    assert(timers[0].cleared, "stopped once nothing is connected");
+    const b = new win.RTCPeerConnection();
+    eq(timers.length, 2, "a new connection starts it again");
+    b.connectionState = "new"; await timers[1].f();
+    assert(timers[1].cleared, "a connection that never connects doesn't keep it alive");
+    b.connectionState = "connected"; b.dispatchEvent(new Event("connectionstatechange"));
+    eq(timers.length, 3, "connecting later restarts it");
+    b.connectionState = "closed"; await timers[2].f();
+});
+
 test("Go Live options: only 480/720 and 30/60, default 480p 30", () => {
     eq([...src.FRAME_RESOLUTIONS], ["480", "720"], "resolutions");
     eq([...src.FRAME_FPS], ["30", "60"], "fps");
@@ -276,7 +299,7 @@ test("Go Live options: only 480/720 and 30/60, default 480p 30", () => {
 });
 
 test("clampQuality maps every old or Discord option onto the Frame's options", () => {
-    const c = (r, f) => src.clampQuality(r, f);
+    const c = (r, f) => src.clampQuality(r, f, true);
     eq(c(480, 30), { resolution: 480, frameRate: 30 }, "480p30");
     eq(c(720, 60), { resolution: 720, frameRate: 60 }, "720p60");
     eq(c(1080, 60), { resolution: 720, frameRate: 60 }, "1080 -> 720");
@@ -285,4 +308,31 @@ test("clampQuality maps every old or Discord option onto the Frame's options", (
     eq(c(360, 15), { resolution: 480, frameRate: 30 }, "15 fps -> 30");
     eq(c(720, 5), { resolution: 720, frameRate: 30 }, "5 fps -> 30");
     eq(c(NaN, NaN), { resolution: 720, frameRate: 30 }, "garbage -> safe values");
+});
+
+test("off the Frame: Vesktop's options, default and no clamping", () => {
+    const c = (r, f) => src.clampQuality(r, f, false);
+    eq(c(1080, 60), { resolution: 1080, frameRate: 60 }, "1080p60 kept");
+    eq(c(0, 15), { resolution: 0, frameRate: 15 }, "source / 15 fps kept");
+    eq(c(2160, 30), { resolution: 2160, frameRate: 30 }, "4K kept");
+    eq([...src.streamResolutions(false)], ["480", "720", "1080", "1440", "2160", "0"], "resolution options");
+    eq(src.streamResolutionLabels(false), ["480", "720", "1080", "1440", "2160", "Source"], "labels");
+    eq([...src.streamFps(false)], ["15", "30", "60"], "fps options");
+    eq({ ...src.defaultQuality(false) }, { resolution: "720", frameRate: "30" }, "default 720p30");
+    eq([...src.streamResolutions(true)], ["480", "720"], "Frame options");
+    eq([...src.streamFps(true)], ["30", "60"], "Frame fps");
+    eq({ ...src.defaultQuality(true) }, { resolution: "480", frameRate: "30" }, "Frame default");
+});
+test("isFrame() follows VesktopNative.frame.isGamescope; clampQuality's default uses it", () => {
+    const saved = window.VesktopNative;
+    try {
+        window.VesktopNative = { ...saved, frame: { isGamescope: true } };
+        eq(src.isFrame(), true, "gamescope");
+        eq(src.clampQuality(1080, 15), { resolution: 720, frameRate: 30 }, "clamped on the Frame");
+        window.VesktopNative = { ...saved, frame: { isGamescope: false } };
+        eq(src.isFrame(), false, "not gamescope");
+        eq(src.clampQuality(1080, 15), { resolution: 1080, frameRate: 15 }, "untouched elsewhere");
+        window.VesktopNative = { ...saved };
+        eq(src.isFrame(), false, "no flag at all (older preload) counts as not the Frame");
+    } finally { window.VesktopNative = saved; }
 });
