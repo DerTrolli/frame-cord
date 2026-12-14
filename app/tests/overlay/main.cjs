@@ -1,12 +1,12 @@
 // Electron main for the overlay end-to-end test (run under xvfb by e2e.mjs).
 // The real frameOverlay.ts (bundled) drives an offscreen window; the real fc-overlay helper runs
 // against the mock libopenvr. The mock's "SteamVR side" is scripted by appending to an events file.
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, ipcMain } = require("electron");
 const fs = require("fs");
 const path = require("path");
 
 const cfg = JSON.parse(process.env.OVERLAY_E2E);
-const { FrameOverlay } = require(cfg.bundle);
+const { FrameOverlay, IpcEvents } = require(cfg.bundle);
 app.commandLine.appendSwitch("no-sandbox");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-gpu");
@@ -24,6 +24,7 @@ async function waitFor(fn, ms, what) {
     }
 }
 const assert = (c, m) => { if (!c) throw new Error("assertion failed: " + m); };
+const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
 const read = p => { try { return fs.readFileSync(p, "utf8"); } catch { return ""; } };
 const mock = () => read(cfg.mockLog);
 const tex = () => mock().split("\n").filter(l => l.startsWith("TEX handle=4096 ")).length;
@@ -31,14 +32,20 @@ const script = line => fs.appendFileSync(cfg.events, line + "\n");
 
 app.whenReady().then(async () => {
     const logs = [];
+    // what ipc.ts does in the app: tell the preload that the overlay is on
+    ipcMain.on(IpcEvents.FRAME_OVERLAY_IS, e => { e.returnValue = true; });
     const win = new BrowserWindow({ show: false, width: 1280, height: 800, useContentSize: true, frame: false,
-        webPreferences: { offscreen: true, sandbox: false, backgroundThrottling: false } });
+        webPreferences: { offscreen: true, sandbox: false, backgroundThrottling: false, preload: cfg.preload, contextIsolation: true } });
+    win.webContents.on("console-message", (...a) => { const m = a[0] && a[0].message !== undefined ? a[0].message : a[2]; logs.push("page: " + m); });
     await win.loadFile(cfg.page);
+    await win.webContents.executeJavaScript(read(cfg.renderer));  // the real renderer scripts (keyboard focus tracking, call bar)
     const overlay = new FrameOverlay(win.webContents, {
-        helper: cfg.helper, socketPath: cfg.socket, shmPath: cfg.shm, backoff: [200, 400],
+        helper: cfg.helper, socketPath: cfg.socket, shmPath: cfg.shm, backoff: [200, 400], launcher: cfg.fakeLauncher,
+        helperArgs: ["--launcher", cfg.fakeLauncher, "--restart-timeout", "2000", "--bar-dump", cfg.ppm],
         helperEnv: { OPENVR_MOCK_LOG: cfg.mockLog, OPENVR_MOCK_EVENTS: cfg.events, OPENVR_MOCK_TEXLOG: "1", FC_OVERLAY_DEBUG: "1" },
         log: m => { logs.push(m); if (process.env.E2E_VERBOSE) console.log("[overlay]", m); }
     });
+    const js = code => win.webContents.executeJavaScript(code);
     const events = () => win.webContents.executeJavaScript("window.__ev");
     const clearEvents = () => win.webContents.executeJavaScript("window.__ev.length = 0");
     const results = [];
@@ -111,9 +118,150 @@ app.whenReady().then(async () => {
         await waitFor(async () => (await win.webContents.executeJavaScript("scrollY")) < y1, 5000, "scrolled back up");
     });
 
+    // ---- phase 2 -----------------------------------------------------------------------------
+    const mockLines = re => mock().split("\n").filter(l => re.test(l));
+    const shows = () => mockLines(/^ShowKeyboardForOverlay /);
+    const hides = () => mockLines(/^HideKeyboard$/).length;
+    // click at page coordinates (y from the top); OpenVR's y goes up from the bottom
+    const click = (x, y) => { script(`down ${x} ${800 - y} 1`); script(`up ${x} ${800 - y} 1`); };
+    const ppm = () => { const b = fs.readFileSync(cfg.ppm); const m = /^P6\n(\d+) (\d+)\n255\n/.exec(b.toString("latin1", 0, 30)); return (x, y) => [...b.subarray(m[0].length + (y * +m[1] + x) * 3, m[0].length + (y * +m[1] + x) * 3 + 3)].join(); };
+    const barColor = async (x, want, what) => waitFor(() => { try { return ppm()(x, 10) === want; } catch { return false; } }, 5000, what);
+    const GREY = "56,58,64", RED = "218,55,60", DIM = "43,45,49", GREY_HOVER = "78,80,88", RED_HOVER = "240,71,71";  // the pointer stays on the button it clicked
+    const launches = () => (fs.existsSync(cfg.marker) ? fs.readFileSync(cfg.marker, "utf8").trim().split("\n").filter(Boolean) : []);
+
+    await test("keyboard: click into an input -> ShowKeyboardForOverlay (single line, placeholder, 256 chars, not modal); a read-only input does not", async () => {
+        click(100, 320);  // #inp
+        await waitFor(() => shows().length >= 1, 5000, "ShowKeyboardForOverlay\nactive=" + (await js("document.activeElement.id + ' hasFocus=' + document.hasFocus() + ' api=' + JSON.stringify(Object.keys(VesktopNative.frameOverlay))")) + "\n" + logs.filter(l => !/helper: .*frame n=/.test(l)).join("\n"));
+        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=0 desc=Type here max=256 text= uv=0$/.test(shows()[0]), shows()[0]);
+        assert(overlay.status().keyboardOpen, "status");
+        click(100, 540);  // #ro, read only: leaves the input, takes no keyboard
+        await waitFor(() => hides() >= 1, 5000, "HideKeyboard after leaving for a read-only field");
+        assert(shows().length === 1, "no show for the read-only field");
+    });
+
+    await test("keyboard: scripted characters reach the input, Backspace removes, Enter arrives as a key", async () => {
+        click(100, 320);
+        await waitFor(() => shows().length >= 2, 5000, "shown again");
+        await js("window.__keys.length = 0");
+        script("char 68"); script("char 69"); script("char e282ac"); script("char 08"); script("char 0a");
+        await waitFor(async () => (await js("window.__keys")).includes("inp:Enter"), 5000, "Enter key");
+        eq(await js("inp.value"), "hi", "typed h, i, euro; backspace removed the euro");
+        const keys = await js("window.__keys");
+        assert(keys.includes("inp:Backspace"), "Backspace key event: " + keys);
+    });
+
+    await test("keyboard: textarea gets multi-line mode, its maxlength, newline from Enter; moving between fields does not flicker the keyboard", async () => {
+        const h0 = hides();
+        click(100, 400);  // #ta
+        await waitFor(() => shows().length >= 3, 5000, "shown for the textarea");
+        assert(/line=1 flags=0 desc=Notes max=500 /.test(shows()[2]), shows()[2]);
+        await sleep(500);
+        assert(hides() === h0, "no HideKeyboard between two fields");
+        script("char 61"); script("char 0a"); script("char 62"); script("char 63"); script("char 08");
+        await waitFor(async () => (await js("ta.value")) === "a\nb", 5000, "textarea text a, newline, b: " + (await js("JSON.stringify(ta.value)")));
+    });
+
+    await test("keyboard: contenteditable (Slate-like) box: multi line, aria-label, text typed, Enter is a key (sends), Backspace edits", async () => {
+        click(100, 480);  // #ce
+        await waitFor(() => shows().length >= 4, 5000, "shown for the message box");
+        assert(/line=1 flags=0 desc=Message #general max=2000 /.test(shows()[3]), shows()[3]);
+        script("char 68"); script("char 656c6c6f"); script("char 08"); script("char 0a");
+        await waitFor(async () => (await js("window.__sent")).length === 1, 5000, "Enter sent the message");
+        eq(await js("window.__sent"), ["hell"], "h + ello, backspace removed the o");
+        eq(await js("ce.textContent"), "", "box cleared by the page's own Enter handler");
+    });
+
+    await test("keyboard: closed by the user, then a tap into the same box shows it again; clicking elsewhere hides it", async () => {
+        script("kclosed");
+        await waitFor(() => !overlay.status().keyboardOpen, 5000, "closed state");
+        const n = shows().length;
+        click(100, 480);
+        await waitFor(() => shows().length === n + 1, 5000, "shown again after the tap");
+        const h = hides();
+        click(900, 700);  // nothing focusable
+        await waitFor(() => hides() === h + 1, 5000, "HideKeyboard on blur");
+        assert(!overlay.status().keyboardOpen, "closed");
+        script("kdone"); await sleep(100);  // harmless
+    });
+
+    await test("call bar: the bar texture is submitted (512x96), the bar is shown with the dashboard", async () => {
+        await waitFor(() => /TEX handle=4098 n=1 512x96/.test(mock()), 5000, "bar texture\n" + mock());
+        assert(/^ShowOverlay handle=4098/m.test(mock()), "bar shown while the dashboard tab is visible");
+        assert(/^SetOverlayTransformAbsolute handle=4098 /m.test(mock()), "bar placed under the dashboard");
+        await barColor(64, GREY, "idle mute button");
+        assert(ppm()(320, 10) === DIM, "leave dimmed outside a call");
+    });
+
+    await test("call bar: the call state of the page (joined a call) is drawn", async () => {
+        await js('window.__setVoice({ ch: "123" })');
+        await barColor(320, RED, "leave red in a call");
+    });
+
+    await test("call bar: Mute click -> the page's toggleSelfMute runs -> state comes back and Mute turns red; again toggles back", async () => {
+        script("bar move 64 48"); script("bar down 64 48"); script("bar up 64 48");
+        await waitFor(async () => (await js("window.__voice.calls")).includes("mute"), 5000, "toggleSelfMute called");
+        await barColor(64, RED_HOVER, "mute button red");
+        assert((await js("window.__voice.mute")) === true, "muted");
+        script("bar down 64 48"); script("bar up 64 48");
+        await barColor(64, GREY_HOVER, "mute button idle again");
+        eq(await js("window.__voice.calls"), ["mute", "mute"], "two toggles");
+    });
+
+    await test("call bar: Deafen click -> toggleSelfDeaf; deafened shows muted too", async () => {
+        script("bar move 192 48"); script("bar down 192 48"); script("bar up 192 48");
+        await waitFor(async () => (await js("window.__voice.calls")).includes("deafen"), 5000, "toggleSelfDeaf called");
+        await barColor(192, RED_HOVER, "deafen red");
+        await barColor(64, RED, "mute red while deafened");
+        script("bar down 192 48"); script("bar up 192 48");
+        await barColor(192, GREY_HOVER, "deafen idle again");
+        await barColor(64, GREY, "mute idle again");
+    });
+
+    await test("call bar: Leave click -> voice disconnect (selectVoiceChannel(null)) -> Leave dims; a second click does nothing", async () => {
+        script("bar move 320 48"); script("bar down 320 48"); script("bar up 320 48");
+        await waitFor(async () => (await js("window.__voice.calls")).includes("leave:null"), 5000, "left the call");
+        await barColor(320, DIM, "leave dimmed again");
+        script("bar down 320 48"); script("bar up 320 48");
+        await sleep(400);
+        eq((await js("window.__voice.calls")).filter(c => c.startsWith("leave")).length, 1, "no second leave");
+    });
+
+    await test("call bar: missing Discord internals are logged, never crash the page", async () => {
+        await js("(() => { const w = window.Vencord.Webpack; window.__saved = w.findByProps; w.findByProps = () => undefined; return 1; })()");
+        const before = (await js("window.__voice.calls")).length;
+        script("bar move 64 48"); script("bar down 64 48"); script("bar up 64 48");
+        await sleep(600);
+        eq((await js("window.__voice.calls")).length, before, "nothing was toggled");
+        eq(await js("1 + 1"), 2, "page alive");
+        await js("window.Vencord.Webpack.findByProps = window.__saved; 0");
+    });
+
+    await test("restart: click -> Electron answers and runs the launcher once; the helper does not start a second one", async () => {
+        const n0 = launches().length;
+        script("bar move 448 48"); script("bar down 448 48"); script("bar up 448 48");
+        await waitFor(() => launches().length === n0 + 1, 5000, "launcher run by Electron");
+        assert(overlay.status().restarts === 1, "status restarts");
+        await sleep(3200);  // past the helper's 2 s restart timeout
+        assert(launches().length === n0 + 1, "no second launch from the helper, got " + launches().length);
+        assert(logs.some(l => /restart requested/.test(l)), "logged");
+    });
+
+    await test("restart with Electron's main process hung (3.2 s): the helper starts the launcher itself after its timeout", async () => {
+        const n0 = launches().length;
+        script("bar move 448 48"); script("bar down 448 48"); script("bar up 448 48");
+        // block this process right away: no socket reads, no answer
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3200);
+        const during = launches().length;  // read before the event loop sees the click
+        assert(during === n0 + 1, "the helper ran the launcher while Electron was blocked: " + during + " vs " + n0);
+        const [, , ppid] = launches()[n0].split(" ");
+        assert(+ppid !== process.pid && +ppid !== overlay.status().helperPid, "the helper's launcher is detached (parent " + ppid + ", not Electron " + process.pid + " or the helper)");
+        await waitFor(() => launches().length === n0 + 2, 5000, "Electron handles the late click too");
+    });
+
     await test("hidden: painting and texture submits stop; shown again resumes", async () => {
         script("hidden");
         await waitFor(() => !overlay.status().visible && !overlay.status().painting, 5000, "hidden + not painting");
+        await waitFor(() => { const m = mock(); return m.lastIndexOf("HideOverlay handle=4098") > m.lastIndexOf("ShowOverlay handle=4098"); }, 5000, "the call bar is hidden with the dashboard");
         await sleep(300);
         const n = overlay.status().framesSent, t = tex();
         await sleep(800);
@@ -127,6 +275,7 @@ app.whenReady().then(async () => {
     await test("helper dies (SIGKILL): restarted with backoff, frames and input work again", async () => {
         const pid = overlay.status().helperPid;
         assert(pid, "helper pid");
+        await js('window.__setVoice({ mute: true, ch: "9" })');  // the new helper must be told
         const t = tex();
         const inits = () => (mock().match(/VR_InitInternal2/g) || []).length;
         assert(inits() === 1, "one VR_Init so far");
@@ -139,6 +288,8 @@ app.whenReady().then(async () => {
         await waitFor(() => tex() > t, 10000, "a texture from the new helper\n" + logs.join("\n"));
         script("shown");
         await waitFor(() => overlay.status().visible, 5000, "visible again");
+        await barColor(64, RED, "the new helper draws the current call state (muted)");
+        await barColor(320, RED, "... in a call");
         await clearEvents();
         script("down 300 600 1"); script("up 300 600 1");
         await waitFor(async () => (await events()).some(e => e.type === "click"), 5000, "click after the restart");

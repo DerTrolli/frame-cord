@@ -17,6 +17,16 @@
 //   shown | hidden | move X Y | down X Y [button] | up X Y [button] | scroll DX DY | quit
 // X Y are raw OpenVR mouse coordinates (GL space, origin bottom left). IsOverlayVisible follows
 // shown/hidden. $OPENVR_MOCK_TEXLOG=1 logs every SetOverlayTexture call ("TEX handle=.. n=.. WxH").
+// Phase 2 additions (events mode only):
+//   char HEX      VREvent_KeyboardCharInput on the dashboard overlay with the bytes HEX (e.g. 68 = "h", 08 = backspace)
+//   kdone         VREvent_KeyboardDone, kclosed: VREvent_KeyboardClosed (overlay), kclosedglobal: VREvent_KeyboardClosed_Global
+//   bar move|down|up X Y [button]   the same mouse events for the second overlay "framecord.callbar" (created by fc-overlay)
+// ShowKeyboardForOverlay/HideKeyboard are only recorded in events mode (no canned characters).
+// GetTransformForOverlayCoordinates answers for a fake dashboard plane (centre 0.3,1.2,-1.5, yawed 20 degrees about Y,
+// width/height from SetOverlayWidthInMeters and the mouse scale) with the rotation turned 180 degrees about Y, like the
+// "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error, $OPENVR_MOCK_XFORM_UNITS=norm
+// makes it treat the coordinates as 0..1 (so that pixel coordinates give nonsense). SetOverlayTransformAbsolute and
+// SetOverlayTransformTrackedDeviceRelative log the full matrix (m=...).
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
 #include <openvr.h>
 
@@ -25,7 +35,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <cmath>
 #include <fstream>
+#include <sstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -67,12 +79,22 @@ int g_quit_delay = -1;  // PollNextEvent calls left before Quit is delivered (-1
 
 // ---- scripted events from a file ($OPENVR_MOCK_EVENTS)
 VROverlayHandle_t g_fc_dash = 0;  // the dashboard overlay that receives them
-bool g_fc_visible = false;
+VROverlayHandle_t g_fc_bar = 0;   // fc-overlay's call bar (events mode)
+bool g_fc_visible = false, g_bar_visible = false;
+std::map<VROverlayHandle_t, float> g_width;
+std::map<VROverlayHandle_t, HmdVector2_t> g_scale;
 long g_events_pos = 0;
 
 long file_size(const char *p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     return f ? (long)f.tellg() : 0;
+}
+
+std::string mat_str(const HmdMatrix34_t &m) {
+    char b[256];
+    snprintf(b, sizeof b, "%.4f,%.4f,%.4f,%.4f/%.4f,%.4f,%.4f,%.4f/%.4f,%.4f,%.4f,%.4f", m.m[0][0], m.m[0][1], m.m[0][2], m.m[0][3], m.m[1][0], m.m[1][1], m.m[1][2],
+             m.m[1][3], m.m[2][0], m.m[2][1], m.m[2][2], m.m[2][3]);
+    return b;
 }
 
 VREvent_t ev(EVREventType t);
@@ -88,14 +110,25 @@ void pump_events() {
     while (std::getline(f, line)) {
         if (f.eof()) break;  // incomplete last line: read it again next time
         g_events_pos = (long)f.tellg();
-        char cmd[16] = {};
+        std::istringstream is(line);
+        std::string c;
+        if (!(is >> c)) continue;
+        bool to_bar = false;
+        if (c == "bar") {
+            to_bar = true;
+            if (!(is >> c)) continue;
+        }
         float a = 0, b = 0;
         unsigned btn = 1;
-        int n = sscanf(line.c_str(), "%15s %f %f %u", cmd, &a, &b, &btn);
-        if (n < 1) continue;
-        std::string c = cmd;
+        std::string hex;
+        if (c == "char") is >> hex;
+        else {
+            is >> a >> b;
+            if (!(is >> btn)) btn = 1;
+        }
         std::lock_guard<std::recursive_mutex> l(g_mu);
-        auto &q = g_ov[g_fc_dash].events;
+        if (to_bar && !g_fc_bar) continue;
+        auto &q = g_ov[to_bar ? g_fc_bar : g_fc_dash].events;
         if (c == "shown") {
             g_fc_visible = true;
             q.push_back(ev(VREvent_OverlayShown));
@@ -105,9 +138,9 @@ void pump_events() {
         } else if (c == "move") {
             q.push_back(mouse(VREvent_MouseMove, a, b, 0));
         } else if (c == "down") {
-            q.push_back(mouse(VREvent_MouseButtonDown, a, b, n >= 4 ? btn : 1));
+            q.push_back(mouse(VREvent_MouseButtonDown, a, b, btn));
         } else if (c == "up") {
-            q.push_back(mouse(VREvent_MouseButtonUp, a, b, n >= 4 ? btn : 1));
+            q.push_back(mouse(VREvent_MouseButtonUp, a, b, btn));
         } else if (c == "scroll") {
             VREvent_t s = ev(VREvent_ScrollSmooth);
             s.data.scroll.xdelta = a;
@@ -115,6 +148,19 @@ void pump_events() {
             q.push_back(s);
         } else if (c == "quit") {
             g_global.push_back(ev(VREvent_Quit));
+        } else if (c == "char") {
+            VREvent_t k = ev(VREvent_KeyboardCharInput);
+            size_t n = 0;
+            for (size_t i = 0; i + 1 < hex.size() && n < 7; i += 2, n++) k.data.keyboard.cNewInput[n] = (char)std::stoi(hex.substr(i, 2), nullptr, 16);
+            q.push_back(k);
+        } else if (c == "kdone") {
+            q.push_back(ev(VREvent_KeyboardDone));
+        } else if (c == "kclosed") {
+            q.push_back(ev(VREvent_KeyboardClosed));
+        } else if (c == "kclosedglobal") {
+            VREvent_t k = ev(VREvent_KeyboardClosed_Global);
+            k.data.keyboard.overlayHandle = g_fc_dash;
+            g_global.push_back(k);
         }
         rec("EVENTS script: %s", line.c_str());
     }
@@ -201,6 +247,7 @@ public:
         std::lock_guard<std::recursive_mutex> l(g_mu);
         *h = g_next++;
         g_ov[*h].key = key;
+        if (getenv("OPENVR_MOCK_EVENTS") && !strcmp(key, "framecord.callbar")) g_fc_bar = *h;
         rec("CreateOverlay key=%s name=%s handle=%llu", key, name, (unsigned long long)*h);
         // world overlays only get "shown"
         g_ov[*h].events.push_back(ev(VREvent_OverlayShown));
@@ -239,6 +286,7 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayWidthInMeters(VROverlayHandle_t h, float w) override {
+        g_width[h] = w;
         rec("SetOverlayWidthInMeters handle=%llu width=%.2f", (unsigned long long)h, w);
         return VROverlayError_None;
     }
@@ -247,6 +295,7 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayMouseScale(VROverlayHandle_t h, const HmdVector2_t *s) override {
+        g_scale[h] = *s;
         rec("SetOverlayMouseScale handle=%llu scale=%.0fx%.0f", (unsigned long long)h, s->v[0], s->v[1]);
         return VROverlayError_None;
     }
@@ -293,38 +342,57 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayTransformAbsolute(VROverlayHandle_t h, ETrackingUniverseOrigin o, const HmdMatrix34_t *m) override {
-        rec("SetOverlayTransformAbsolute handle=%llu origin=%d pos=%.2f,%.2f,%.2f", (unsigned long long)h, (int)o,
-            m->m[0][3], m->m[1][3], m->m[2][3]);
+        rec("SetOverlayTransformAbsolute handle=%llu origin=%d pos=%.2f,%.2f,%.2f m=%s", (unsigned long long)h, (int)o,
+            m->m[0][3], m->m[1][3], m->m[2][3], mat_str(*m).c_str());
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayTransformTrackedDeviceRelative(VROverlayHandle_t h, TrackedDeviceIndex_t d, const HmdMatrix34_t *m) override {
-        rec("SetOverlayTransformTrackedDeviceRelative handle=%llu device=%u pos=%.2f,%.2f,%.2f", (unsigned long long)h, d,
-            m->m[0][3], m->m[1][3], m->m[2][3]);
+        rec("SetOverlayTransformTrackedDeviceRelative handle=%llu device=%u pos=%.2f,%.2f,%.2f m=%s", (unsigned long long)h, d,
+            m->m[0][3], m->m[1][3], m->m[2][3], mat_str(*m).c_str());
         return VROverlayError_None;
     }
     EVROverlayError ShowOverlay(VROverlayHandle_t h) override {
         rec("ShowOverlay handle=%llu", (unsigned long long)h);
+        if (h == g_fc_bar) g_bar_visible = true;
         return VROverlayError_None;
     }
     EVROverlayError HideOverlay(VROverlayHandle_t h) override {
         rec("HideOverlay handle=%llu", (unsigned long long)h);
+        if (h == g_fc_bar) g_bar_visible = false;
         return VROverlayError_None;
     }
-    bool IsOverlayVisible(VROverlayHandle_t h) override { return h == g_fc_dash && g_fc_visible; }
+    bool IsOverlayVisible(VROverlayHandle_t h) override { return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible); }
+    EVROverlayError GetTransformForOverlayCoordinates(VROverlayHandle_t h, ETrackingUniverseOrigin o, HmdVector2_t c, HmdMatrix34_t *m) override {
+        rec("GetTransformForOverlayCoordinates handle=%llu origin=%d at=%.1f,%.1f", (unsigned long long)h, (int)o, c.v[0], c.v[1]);
+        if (getenv("OPENVR_MOCK_XFORM_FAIL")) return VROverlayError_InvalidParameter;
+        float w = g_width.count(h) ? g_width[h] : 1.0f;
+        HmdVector2_t sc = g_scale.count(h) ? g_scale[h] : HmdVector2_t{{1280, 800}};
+        float hm = w * sc.v[1] / sc.v[0];
+        bool norm = getenv("OPENVR_MOCK_XFORM_UNITS") && !strcmp(getenv("OPENVR_MOCK_XFORM_UNITS"), "norm");
+        float xm = norm ? (c.v[0] - 0.5f) * w : (c.v[0] / sc.v[0] - 0.5f) * w;
+        float ym = norm ? (c.v[1] - 0.5f) * hm : (c.v[1] / sc.v[1] - 0.5f) * hm;
+        const float yaw = 20.0f * 3.14159265f / 180.0f, cs = std::cos(yaw), sn = std::sin(yaw);
+        // plane axes: right (cs,0,-sn), up (0,1,0), normal (sn,0,cs); centre 0.3,1.2,-1.5
+        float px = 0.3f + cs * xm, py = 1.2f + ym, pz = -1.5f - sn * xm;
+        // rotation: the plane's, turned 180 degrees about Y (x and z negated)
+        *m = {{{-cs, 0, -sn, px}, {0, 1, 0, py}, {sn, 0, -cs, pz}}};
+        return VROverlayError_None;
+    }
     bool PollNextOverlayEvent(VROverlayHandle_t h, VREvent_t *e, uint32_t) override {
-        if (h == g_fc_dash) pump_events();
+        if (h == g_fc_dash || h == g_fc_bar) pump_events();
         std::lock_guard<std::recursive_mutex> l(g_mu);
         auto it = g_ov.find(h);
         if (it == g_ov.end() || it->second.events.empty()) return false;
         *e = it->second.events.front();
         it->second.events.pop_front();
-        if (e->eventType == VREvent_OverlayHidden && !getenv("OPENVR_MOCK_NOQUIT")) g_quit_delay = 15;  // let ~0.5 s of frames go by first
+        if (e->eventType == VREvent_OverlayHidden && !getenv("OPENVR_MOCK_NOQUIT") && !getenv("OPENVR_MOCK_EVENTS")) g_quit_delay = 15;  // let ~0.5 s of frames go by first
         return true;
     }
     EVROverlayError ShowKeyboardForOverlay(VROverlayHandle_t h, EGamepadTextInputMode mode, EGamepadTextInputLineMode line,
-                                           uint32_t flags, const char *desc, uint32_t, const char *, uint64_t) override {
-        rec("ShowKeyboardForOverlay handle=%llu mode=%d line=%d flags=%u desc=%s", (unsigned long long)h, (int)mode, (int)line,
-            flags, desc ? desc : "");
+                                           uint32_t flags, const char *desc, uint32_t max, const char *text, uint64_t uv) override {
+        rec("ShowKeyboardForOverlay handle=%llu mode=%d line=%d flags=%u desc=%s max=%u text=%s uv=%llu", (unsigned long long)h, (int)mode, (int)line,
+            flags, desc ? desc : "", max, text ? text : "", (unsigned long long)uv);
+        if (getenv("OPENVR_MOCK_EVENTS")) return VROverlayError_None;  // events mode: only what the script sends
         std::lock_guard<std::recursive_mutex> l(g_mu);
         auto &q = g_ov[h].events;
         q.push_back(chr("h"));

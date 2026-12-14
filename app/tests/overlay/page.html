@@ -4,8 +4,16 @@
   body { margin: 0; height: 6000px; background: #0a64c8; font: 24px monospace; color: #fff; }
   #btn { position: fixed; left: 280px; top: 180px; width: 120px; height: 60px; background: #fa0; }
   #tick { position: fixed; left: 20px; top: 20px; }
+  .f { position: fixed; left: 20px; width: 300px; font: 18px monospace; box-sizing: border-box; background: #fff; color: #000; }
+  #inp { top: 300px; height: 40px; } #ta { top: 360px; height: 80px; } #ce { top: 460px; height: 40px; overflow: hidden; }
+  #ro { top: 520px; height: 40px; } #cb { position: fixed; left: 20px; top: 580px; width: 30px; height: 30px; }
 </style></head><body>
 <div id="btn">click me</div><div id="tick"></div>
+<input id="inp" class="f" placeholder="Type here">
+<textarea id="ta" class="f" maxlength="500" aria-label="Notes"></textarea>
+<div id="ce" class="f" contenteditable="true" role="textbox" aria-label="Message #general"></div>
+<input id="ro" class="f" readonly value="read only">
+<input id="cb" type="checkbox">
 <script>
   window.__ev = [];
   const rec = (e, extra) => window.__ev.push(Object.assign({ type: e.type, x: e.clientX, y: e.clientY, button: e.button, detail: e.detail, buttons: e.buttons }, extra));
@@ -14,4 +22,35 @@
   // something that keeps changing in a small rectangle, so that paints (with dirty rectangles) keep coming
   let n = 0;
   setInterval(() => { document.getElementById("tick").textContent = "tick " + (++n); }, 40);
+
+  // keyboard test: record key presses; the Slate-like box sends on Enter (like Discord), the textarea keeps its newline
+  window.__keys = [];
+  window.__sent = [];
+  addEventListener("keydown", e => { if (e.target.id) window.__keys.push(e.target.id + ":" + e.key); }, true);
+  document.getElementById("ce").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); window.__sent.push(e.target.textContent); e.target.textContent = ""; }
+  });
+
+  // call bar test: stand-ins for Discord's stores and actions as Vencord.Webpack would find them
+  const voice = window.__voice = { mute: false, deaf: false, ch: null, calls: [] };
+  const listeners = [];
+  const emit = () => listeners.forEach(f => f());
+  const store = o => Object.assign(o, { addChangeListener: f => listeners.push(f) });
+  const MediaEngineStore = store({ isSelfMute: () => voice.mute || voice.deaf, isSelfDeaf: () => voice.deaf });
+  const SelectedChannelStore = store({ getVoiceChannelId: () => voice.ch });
+  const MediaEngineActions = {
+    toggleSelfMute() { voice.calls.push("mute"); voice.mute = !voice.mute; emit(); },
+    toggleSelfDeaf() { voice.calls.push("deafen"); voice.deaf = !voice.deaf; emit(); }
+  };
+  const VoiceActions = { selectVoiceChannel(id) { voice.calls.push("leave:" + id); voice.ch = id; emit(); } };
+  window.__setVoice = (o) => { Object.assign(voice, o); emit(); };
+  window.Vencord = { Webpack: {
+    Common: { SelectedChannelStore: undefined },  // not in Common here: found through findStore
+    findByProps(...p) {
+      if (p.includes("toggleSelfMute")) return MediaEngineActions;
+      if (p.includes("selectVoiceChannel")) return VoiceActions;
+      throw new Error("no such module " + p.join());
+    },
+    findStore(n) { const s = { MediaEngineStore, SelectedChannelStore }[n]; if (!s) throw new Error("no store " + n); return s; }
+  } };
 </script></body></html>

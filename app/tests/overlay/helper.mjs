@@ -144,7 +144,7 @@ test("socket close: clean exit 0 with the safe shutdown order, no SetOverlayRaw"
         const at = re => { const i = m.search(re); assert(i >= 0, "missing " + re + "\n" + m); return i; };
         const hide = at(/^HideOverlay handle=4096/m), clr = at(/^ClearOverlayTexture handle=4096/m), des = at(/^DestroyOverlay handle=4096/m), shut = at(/^VR_ShutdownInternal/m);
         assert(hide < clr && clr < des && des < shut, "order HideOverlay < Clear < Destroy < VR_Shutdown");
-        assert(/TOTAL SetOverlayTexture=\d+ errors=0 ClearOverlayTexture=2 SetOverlayRaw=0/.test(m), "totals\n" + m);
+        assert(/TOTAL SetOverlayTexture=\d+ errors=0 ClearOverlayTexture=3 SetOverlayRaw=0/.test(m), "totals\n" + m);
         assert(/Clean exit/.test(s.out), "Clean exit logged");
     } finally { await s.close(); }
 });
@@ -217,6 +217,265 @@ test("bad shared memory header: logged, no upload, no crash", async () => {
         await waitFor(() => /bad header/.test(s.out), 3000, "bad header logged");
         eq(texCount(s.mocklog(), DASH), 0, "nothing uploaded");
         assert(s.proc.exitCode === null, "helper still running");
+    } finally { await s.close(); }
+});
+
+// ---- phase 2: keyboard, call bar, restart ---------------------------------------------------------------
+
+const BAR = 4098;  // the call bar is created right after the dashboard overlay (4096) and its thumbnail (4097)
+const BTN_X = { mute: 64, deafen: 192, leave: 320, restart: 448 };  // button centres, image pixels (y 48 of 96, flipped: also 48)
+const rgb = c => [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+function readPpm(p) {
+    const b = fs.readFileSync(p);
+    const m = /^P6\n(\d+) (\d+)\n255\n/.exec(b.toString("latin1", 0, 30));
+    const off = m[0].length;
+    return { w: +m[1], h: +m[2], at: (x, y) => [...b.subarray(off + (y * +m[1] + x) * 3, off + (y * +m[1] + x) * 3 + 3)] };
+}
+const ppmWait = async (s, pred, what) => waitFor(() => { try { const i = readPpm(s.ppm); return pred(i) ? i : null; } catch { return null; } }, 5000, what);
+const clickBar = (s, name, x = BTN_X[name], y = 48) => { s.event(`bar move ${x} ${y}`); s.event(`bar down ${x} ${y}`); s.event(`bar up ${x} ${y}`); };
+const dashSession = async (name, o = {}) => {
+    const dir = path.join(work, name + "-x");
+    fs.mkdirSync(dir, { recursive: true });
+    const ppm = path.join(dir, "bar.ppm");
+    const s = await session(name, { ...o, args: ["--bar-dump", ppm, ...(o.args ?? [])] });
+    s.ppm = ppm;
+    return s;
+};
+
+test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> ShowKeyboardForOverlay/HideKeyboard, not modal", async () => {
+    const s = await session("kbd");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        assert(/SetOverlayFlag handle=4096 flag=16777216 on=1/.test(s.mocklog()), "VROverlayFlags_EnableControlBarKeyboard (1<<24) on the dashboard overlay\n" + s.mocklog());
+        s.send({ t: "kbd", show: 1, multi: 0, max: 300, desc: "Message #general" });
+        await waitFor(() => /ShowKeyboardForOverlay/.test(s.mocklog()), 3000, "ShowKeyboardForOverlay");
+        // handle 4096, Normal (0), single line (0), flags 0 (Modal off), description, max chars, existing text empty
+        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=0 desc=Message #general max=300 text= uv=0$/m.test(s.mocklog()), "arguments\n" + s.mocklog());
+        s.send({ t: "kbd", show: 1, multi: 1, max: 2000, desc: "Write" });
+        await waitFor(() => /line=1 flags=0 desc=Write max=2000/.test(s.mocklog()), 3000, "multi line");
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => /^HideKeyboard$/m.test(s.mocklog()), 3000, "HideKeyboard");
+    } finally { await s.close(); }
+    const s2 = await session("kbdflags", { env: { FC_OVERLAY_KBD_FLAGS: "5" } });
+    try {
+        await s2.msg(m => m.t === "hello", "hello");
+        s2.send({ t: "kbd", show: 1, multi: 0, max: 10, desc: "x" });
+        await waitFor(() => /flags=5 /.test(s2.mocklog()), 3000, "flags override");
+    } finally { await s2.close(); }
+});
+
+test("keyboard: characters (letters, backspace, newline, UTF-8) and done/closed come back; closed globally only for our overlay", async () => {
+    const s = await session("kbdchars");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        for (const l of ["char 68", "char 08", "char 0a", "char e282ac", "char 6162", "kdone", "kclosed", "kclosedglobal"]) s.event(l);
+        await s.msg(m => m.t === "kbd_closed", "kbd_closed");
+        await waitFor(() => s.msgs.filter(m => m.t === "kbd_closed").length >= 2, 3000, "global close");
+        eq(s.msgs.filter(m => m.t === "key").map(m => m.h), ["68", "08", "0a", "e282ac", "6162"], "key messages are hex of the bytes, in order");
+        assert(s.msgs.some(m => m.t === "kbd_done"), "done");
+        // Closed after a manual close: HideKeyboard is not called again for a keyboard that is gone
+        s.send({ t: "kbd", show: 0 });
+        await sleep(200);
+        assert(!/^HideKeyboard$/m.test(s.mocklog()), "no HideKeyboard when it is already closed");
+    } finally { await s.close(); }
+});
+
+test("call bar: second overlay with a 512x96 texture, mouse scale, flags; hidden until the dashboard shows; pose under the dashboard; hidden again", async () => {
+    const s = await dashSession("barpose", { args: ["--bar-gap", "0.10"] });
+    try {
+        const hello = await s.msg(m => m.t === "hello", "hello");
+        eq(hello.bar, 1, "hello says the bar exists");
+        await waitFor(() => texCount(s.mocklog(), BAR) >= 1, 5000, "bar texture");
+        const m0 = s.mocklog();
+        for (const [re, what] of [
+            [/CreateOverlay key=framecord\.callbar name=Frame Cord Call bar handle=4098/, "created"],
+            [/TEX handle=4098 n=1 512x96/, "512x96 texture"],
+            [/SetOverlayTexture handle=4098 vulkan format=(37|44) size=512x96/, "Vulkan texture"],
+            [/SetOverlayMouseScale handle=4098 scale=512x96/, "mouse scale"],
+            [/SetOverlayInputMethod handle=4098 method=1/, "mouse input"],
+            [/SetOverlayWidthInMeters handle=4098 width=0\.56/, "width 0.56 m (512 of the 1280 px of the 1.4 m dashboard)"],
+            [/SetOverlayFlag handle=4098 flag=32768 on=1/, "VisibleInDashboard"]
+        ]) assert(re.test(m0), what + "\n" + m0);
+        assert(!/^ShowOverlay handle=4098/m.test(m0), "not shown while the dashboard is hidden");
+        s.event("shown");
+        await waitFor(() => /^ShowOverlay handle=4098/m.test(s.mocklog()), 5000, "bar shown with the dashboard");
+        const m1 = s.mocklog();
+        assert(/GetTransformForOverlayCoordinates handle=4096 origin=1 at=640\.0,0\.0/.test(m1), "dashboard sampled at its bottom centre\n" + m1);
+        const pose = /^SetOverlayTransformAbsolute handle=4098 origin=1 pos=\S+ m=(\S+)$/m.exec(m1);
+        assert(pose, "absolute transform for the bar\n" + m1);
+        // expected, derived independently: mock plane centre (0.3,1.2,-1.5), yaw 20 deg, dashboard 1.4 x 0.875 m
+        const yaw = 20 * Math.PI / 180, cs = Math.cos(yaw), sn = Math.sin(yaw);
+        const bottom = [0.3, 1.2 - 0.4375, -1.5];
+        const c = [bottom[0] + 0.004 * sn, bottom[1] - (0.10 + 0.105 / 2), bottom[2] + 0.004 * cs];
+        const want = [cs, 0, sn, c[0], 0, 1, 0, c[1], -sn, 0, cs, c[2]];
+        const got = pose[1].split(/[/,]/).map(Number);
+        assert(got.length === 12 && got.every((v, i) => Math.abs(v - want[i]) < 2e-3), `bar pose ${got.map(v => v.toFixed(3))} expected ${want.map(v => v.toFixed(3))}`);
+        const poses = () => (s.mocklog().match(/^SetOverlayTransformAbsolute handle=4098/gm) || []).length;
+        await sleep(700);
+        eq(poses(), 1, "the pose is not re-sent while the dashboard stays where it is");
+        s.event("hidden");
+        await waitFor(() => /^HideOverlay handle=4098/m.test(s.mocklog().split("ShowOverlay handle=4098")[1] ?? ""), 5000, "bar hidden with the dashboard");
+    } finally { await s.close(); }
+});
+
+test("call bar: pose falls back to the headset when the dashboard transform fails or makes no sense (wrong units)", async () => {
+    for (const [name, env] of [["xfail", { OPENVR_MOCK_XFORM_FAIL: "1" }], ["xunits", { OPENVR_MOCK_XFORM_UNITS: "norm" }]]) {
+        const s = await dashSession("bar" + name, { env });
+        try {
+            await s.msg(m => m.t === "hello", "hello");
+            s.event("shown");
+            await waitFor(() => /^SetOverlayTransformTrackedDeviceRelative handle=4098 device=0 /m.test(s.mocklog()), 5000, name + ": headset relative");
+            assert(/placing the bar relative to the headset/.test(s.out), name + ": logged");
+            assert(!/^SetOverlayTransformAbsolute handle=4098/m.test(s.mocklog()), name + ": no absolute pose from nonsense samples");
+            assert(/^ShowOverlay handle=4098/m.test(s.mocklog()), name + ": bar still shown");
+        } finally { await s.close(); }
+    }
+});
+
+test("call bar: --no-bar creates no second overlay", async () => {
+    const s = await session("nobar", { args: ["--no-bar"] });
+    try {
+        const hello = await s.msg(m => m.t === "hello", "hello");
+        eq(hello.bar, 0, "hello bar=0");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        assert(!/framecord\.callbar/.test(s.mocklog()), "no call bar overlay\n" + s.mocklog());
+    } finally { await s.close(); }
+});
+
+test("call bar: buttons and states are drawn (muted/deafened red, hover, dim Leave), uploads only when something changed", async () => {
+    const s = await dashSession("barstate");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        const px = (i, x, y) => i.at(x, y);
+        // initial: all idle grey (0x383A40), Leave dimmed (0x2B2D31); y 10 is inside the button, above the icon
+        let img = await ppmWait(s, i => i.w === 512 && i.h === 96, "bar image");
+        eq([0, 1, 2, 3].map(b => px(img, BTN_X[["mute", "deafen", "leave", "restart"][b]], 10)), [rgb(0x383A40), rgb(0x383A40), rgb(0x2B2D31), rgb(0x383A40)], "idle colours");
+        eq(px(img, 3, 3), rgb(0x1E1F22), "background outside the buttons");
+        assert(Array.from({ length: 40 }, (_, i) => px(img, 40 + i, 64)).some(v => v.every(c => c > 200)), "the MUTE label is drawn in white under the icon");
+        s.event("shown");  // a hidden bar is not redrawn (power): it catches up when the dashboard shows
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        const ups = () => texCount(s.mocklog(), BAR);
+        const n0 = ups();
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 0 });
+        await sleep(300);
+        eq(ups(), n0, "same state: no new texture");
+        s.send({ t: "bar", muted: 1, deaf: 0, call: 1 });
+        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(0xDA373C).join(), "muted button red");
+        eq([px(img, 192, 10), px(img, 320, 10)], [rgb(0x383A40), rgb(0xDA373C)], "deafen idle, leave red while in a call");
+        // the slash over the muted microphone: white pixels on the diagonal (button centre is x 64, icon centre y 38)
+        assert(px(img, 64, 38).every(v => v > 240), "slash drawn across the muted mic: " + px(img, 64, 38));
+        s.send({ t: "bar", muted: 1, deaf: 1, call: 1 });
+        img = await ppmWait(s, i => i.at(192, 10).join() === rgb(0xDA373C).join(), "deafened button red");
+        assert(ups() >= n0 + 2, "uploads for the two changes");
+        // hover only changes the colour of that button
+        s.event("bar move 448 48");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x4E5058).join(), "hovered button lighter");
+        s.event("bar down 448 48");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x2B2D31).join(), "pressed button darker");
+        s.event("bar up 448 48");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x4E5058).join(), "released: hover colour again");
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 0 });
+        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(0x383A40).join() && i.at(320, 10).join() === rgb(0x2B2D31).join(), "back to idle");
+    } finally { await s.close(); }
+});
+
+test("call bar: clicks (y flipped) on each button become bar_click; press and release on different buttons, or in the gaps, do not click", async () => {
+    const s = await dashSession("barclick");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        for (const id of ["mute", "deafen", "leave"]) clickBar(s, id);
+        // GL y 80 is image y 16 (inside the button); y 2 is image y 94 (in the padding)
+        clickBar(s, "mute", 64, 80);
+        s.event("bar move 64 48"); s.event("bar down 64 48"); s.event("bar move 192 48"); s.event("bar up 192 48");  // dragged off
+        clickBar(s, "x", 4, 48);   // left padding
+        clickBar(s, "x", 64, 2);   // bottom padding
+        s.event("bar down 64 48 2"); s.event("bar up 64 48 2");  // right button
+        await waitFor(() => s.msgs.filter(m => m.t === "bar_click").length >= 4, 5000, "clicks");
+        await sleep(300);
+        eq(s.msgs.filter(m => m.t === "bar_click").map(m => m.id), ["mute", "deafen", "leave", "mute"], "clicks in order, nothing for drags, gaps and the right button");
+    } finally { await s.close(); }
+});
+
+// A fake launcher: records its pid and parent pid
+function fakeLauncher(dir) {
+    const l = path.join(dir, "fake-launcher.sh"), marker = path.join(dir, "launcher-ran");
+    fs.writeFileSync(l, `#!/bin/sh\necho "run $$ $PPID $(date +%s%N)" >> "${marker}"\n`, { mode: 0o755 });
+    return { launcher: l, marker, lines: () => (fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim().split("\n") : []) };
+}
+
+test("restart: Electron answers (restart_ack) -> the helper does not start the launcher", async () => {
+    const dir = fs.mkdtempSync(path.join(work, "fl-"));
+    const fl = fakeLauncher(dir);
+    const s = await dashSession("restartack", { args: ["--launcher", fl.launcher, "--restart-timeout", "1200"] });
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        clickBar(s, "restart");
+        await s.msg(m => m.t === "bar_click" && m.id === "restart", "restart click");
+        await sleep(300);
+        s.send({ t: "restart_ack" });
+        await sleep(2200);
+        eq(fl.lines().length, 0, "launcher not started");
+        assert(s.proc.exitCode === null, "helper still running");
+    } finally { await s.close(); }
+});
+
+test("restart: no answer from Electron within 5 s (default) -> the helper starts the launcher detached, once", async () => {
+    const dir = fs.mkdtempSync(path.join(work, "fl-"));
+    const fl = fakeLauncher(dir);
+    const s = await dashSession("restartnoack", { args: ["--launcher", fl.launcher] });
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        const t0 = Date.now();
+        clickBar(s, "restart");
+        await sleep(3500);
+        eq(fl.lines().length, 0, "not yet after 3.5 s");
+        await waitFor(() => fl.lines().length >= 1, 5000, "launcher started");
+        const dt = Date.now() - t0;
+        assert(dt >= 4800 && dt < 7500, "after about 5 s, took " + dt + " ms");
+        const [, pid, ppid] = fl.lines()[0].split(" ");
+        assert(+pid !== s.proc.pid && +ppid !== s.proc.pid, `detached: not a child of the helper (pid ${pid}, parent ${ppid}, helper ${s.proc.pid})`);
+        await sleep(500);
+        eq(fl.lines().length, 1, "started once");
+        assert(s.proc.exitCode === null, "helper keeps running until the launcher replaces it");
+        assert(/did not answer the restart request within 5000 ms/.test(s.out), "logged");
+    } finally { await s.close(); }
+});
+
+test("restart: a launcher that does not exist is logged and does not hurt the helper", async () => {
+    const s = await dashSession("restartbad", { args: ["--launcher", "/nonexistent/frame-cord", "--restart-timeout", "300"] });
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        clickBar(s, "restart");
+        await waitFor(() => /not executable/.test(s.out), 4000, "logged");
+        assert(s.proc.exitCode === null, "helper still running");
+    } finally { await s.close(); }
+});
+
+test("exit order with the keyboard open and the bar: HideKeyboard, hide dashboard + bar, clear, destroy bar then dashboard, VR_Shutdown", async () => {
+    const s = await session("exitkbd");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        s.send({ t: "kbd", show: 1, multi: 0, max: 100, desc: "x" });
+        await waitFor(() => /ShowKeyboardForOverlay/.test(s.mocklog()), 3000, "keyboard");
+        s.send({ t: "quit" });
+        eq(await Promise.race([s.exited, sleep(5000).then(() => "timeout")]), { code: 0, sig: null }, "exit");
+        const m = s.mocklog();
+        const at = re => { const i = m.search(re); assert(i >= 0, "missing " + re + "\n" + m); return i; };
+        const order = [/^HideKeyboard$/m, /^HideOverlay handle=4096/m, /^ClearOverlayTexture handle=4096/m, /^ClearOverlayTexture handle=4098/m, /^DestroyOverlay handle=4098/m, /^DestroyOverlay handle=4096/m, /^VR_ShutdownInternal/m].map(at);
+        assert(order.every((v, i) => i === 0 || order[i - 1] < v), "order " + order);
+        assert(/^HideOverlay handle=4098/m.test(m) && at(/^HideOverlay handle=4098/m) < at(/^ClearOverlayTexture handle=4096/m), "bar hidden before anything is cleared");
+        assert(/SetOverlayRaw=0/.test(m), "no SetOverlayRaw");
     } finally { await s.close(); }
 });
 

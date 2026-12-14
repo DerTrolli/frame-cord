@@ -19,12 +19,25 @@ if (!fs.existsSync(path.join(binDir, "fc-overlay"))) { console.log("FAIL overlay
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "fc-ov-e2e-"));
 const esbuild = loader(src)("esbuild");
 await esbuild.build({
-    stdin: { contents: `export * from "./src/main/frameOverlay"; export * from "./src/main/frameOverlayCore";`, resolveDir: src, loader: "ts" },
+    stdin: { contents: `export * from "./src/main/frameOverlay"; export * from "./src/main/frameOverlayCore"; export { IpcEvents } from "./src/shared/IpcEvents";`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "node", format: "cjs", outfile: path.join(work, "overlay.cjs"), external: ["electron"], logLevel: "silent"
 });
+// the real preload part (frameOverlayNative) exposed as VesktopNative.frameOverlay, and the real renderer scripts, injected into the test page
+await esbuild.build({
+    stdin: { contents: `import { contextBridge } from "electron/renderer"; import { frameOverlayNative } from "./src/preload/frameOverlay"; contextBridge.exposeInMainWorld("VesktopNative", { frameOverlay: frameOverlayNative });`, resolveDir: src, loader: "ts" },
+    bundle: true, platform: "node", format: "cjs", outfile: path.join(work, "preload.cjs"), external: ["electron", "electron/renderer"], logLevel: "silent"
+});
+await esbuild.build({
+    stdin: { contents: `import "./src/renderer/frame/overlayKeyboard"; import "./src/renderer/frame/overlayCallBar";`, resolveDir: src, loader: "ts" },
+    bundle: true, platform: "browser", format: "iife", outfile: path.join(work, "renderer.js"), logLevel: "silent"
+});
+const fakeLauncher = path.join(work, "fake-launcher.sh");
+const marker = path.join(work, "launcher-ran");
+fs.writeFileSync(fakeLauncher, `#!/bin/sh\necho "run $$ $PPID" >> "${marker}"\n`, { mode: 0o755 });
 fs.writeFileSync(path.join(work, "events"), "");
 const cfg = {
     bundle: path.join(work, "overlay.cjs"), page: path.join(here, "page.html"), helper: path.join(binDir, "fc-overlay"),
+    preload: path.join(work, "preload.cjs"), renderer: path.join(work, "renderer.js"), fakeLauncher, marker, ppm: path.join(work, "bar.ppm"),
     socket: path.join(work, "overlay.sock"), shm: path.join(work, "overlay-shm"), mockLog: path.join(work, "mock.log"), events: path.join(work, "events")
 };
 const env = { ...process.env, OVERLAY_E2E: JSON.stringify(cfg), ELECTRON_DISABLE_SECURITY_WARNINGS: "1" };

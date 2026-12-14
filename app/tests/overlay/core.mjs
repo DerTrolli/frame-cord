@@ -103,6 +103,66 @@ test("input: smooth scroll becomes a precise wheel event at the last pointer pos
     eq(m.map({ t: "hello", pid: 1, w: 1, h: 1 }), [], "other messages ignored");
 });
 
+test("keyboard: key ops (backspace, enter, tab, arrows, grouped text, dropped controls, UTF-8)", () => {
+    eq(c.keyOps("h"), [{ kind: "text", text: "h" }], "one char");
+    eq(c.keyOps("ab\bc\n"), [{ kind: "text", text: "ab" }, { kind: "key", key: "Backspace" }, { kind: "text", text: "c" }, { kind: "key", key: "Enter" }], "text, backspace, text, enter");
+    eq(c.keyOps("\r"), [{ kind: "key", key: "Enter" }], "CR is Enter too");
+    eq(c.keyOps("\x7f"), [{ kind: "key", key: "Backspace" }], "DEL is Backspace");
+    eq(c.keyOps("a\tb"), [{ kind: "text", text: "a" }, { kind: "key", key: "Tab" }, { kind: "text", text: "b" }], "tab");
+    eq(c.keyOps("\x1b[D\x1b[C\x1b[A\x1b[B\x1b[3~").map(o => o.key), ["Left", "Right", "Up", "Down", "Delete"], "ANSI arrow sequences from the minimal keyboard");
+    eq(c.keyOps("\x01x\x1bz"), [{ kind: "text", text: "xz" }], "other control characters and a lone ESC are dropped");
+    eq(c.keyOps("€😀"), [{ kind: "text", text: "€😀" }], "euro and an emoji stay whole");
+    eq(c.keyOps(""), [], "empty");
+});
+
+test("keyboard: hex payload of a key message decodes to UTF-8; bad payloads give nothing", () => {
+    eq(c.decodeKeyHex("68"), "h", "h");
+    eq(c.decodeKeyHex("08"), "\b", "backspace");
+    eq(c.decodeKeyHex("e282ac"), "€", "euro (3 bytes)");
+    eq(c.decodeKeyHex("f09f9880"), "😀", "emoji (4 bytes)");
+    for (const bad of ["", "6", "zz", "68 69", undefined, 5, "00".repeat(40)]) eq(c.decodeKeyHex(bad), "", "bad " + String(bad));
+});
+
+test("keyboard: lines for the helper (show with properties, hide), description sanitized, max chars bounded", () => {
+    eq(c.keyboardLine({ editing: false }), '{"t":"kbd","show":0}\n', "hide");
+    eq(c.keyboardLine({ editing: true, multi: false, max: 300, desc: "Message" }), '{"t":"kbd","show":1,"multi":0,"max":300,"desc":"Message"}\n', "show");
+    eq(c.keyboardLine({ editing: true, multi: true }), '{"t":"kbd","show":1,"multi":1,"max":2000,"desc":""}\n', "defaults");
+    for (const max of [0, -5, NaN, 1e9]) eq(JSON.parse(c.keyboardLine({ editing: true, max })).max, 2000, "max " + max + " falls back");
+    eq(c.sanitizeDesc('a "quoted"\\ \n text\u0007'), "a quoted text", "quotes, backslashes and control characters become spaces");
+    eq(c.sanitizeDesc("x".repeat(100)).length, 60, "cut at 60");
+    for (const d of ['"', "\\", "\n\t", "  odd", "plain ä€"]) JSON.parse(c.keyboardLine({ editing: true, desc: d }));
+    eq(c.sanitizeDesc(undefined), "", "undefined");
+});
+
+test("keyboard state: show on focus, no repeat, hide on blur, show again after the user closed it, new helper asks again", () => {
+    const k = new c.KeyboardState();
+    const a = { editing: true, multi: false, max: 256, desc: "A" };
+    assert(k.report(a)?.includes('"show":1'), "focus shows");
+    eq(k.report({ ...a }), null, "same field again: nothing");
+    assert(k.report({ ...a, multi: true })?.includes('"multi":1'), "a different kind of field updates it");
+    assert(k.isOpen(), "open");
+    eq(k.report({ editing: false }), '{"t":"kbd","show":0}\n', "blur hides");
+    eq(k.report({ editing: false }), null, "blur again: nothing");
+    k.report(a); k.closed();
+    assert(!k.isOpen(), "closed by the user");
+    assert(k.report({ ...a })?.includes('"show":1'), "a tap into the same field shows it again");
+    assert(k.reset()?.includes('"show":1') && k.isOpen(), "a new helper while a field has focus: show again");
+    k.report({ editing: false });
+    eq(k.reset(), null, "a new helper with no field focused: nothing");
+});
+
+test("call bar and restart messages: state line, actions, launcher path, helper messages parse", () => {
+    eq(c.barLine({ muted: true, deafened: false, inCall: true }), '{"t":"bar","muted":1,"deaf":0,"call":1}\n', "bar line");
+    eq([c.isCallAction("mute"), c.isCallAction("deafen"), c.isCallAction("leave"), c.isCallAction("restart"), c.isCallAction("x"), c.isCallAction(undefined)], [true, true, true, false, false, false], "page actions (restart is handled by the main process)");
+    eq(c.overlayLauncherPath({}, "/home/u"), "/home/u/.local/bin/frame-cord", "default launcher");
+    eq(c.overlayLauncherPath({ FRAME_CORD_LAUNCHER: "/x/l" }, "/home/u"), "/x/l", "override");
+    eq(c.RESTART_ACK_LINE, '{"t":"restart_ack"}\n', "ack line");
+    const got = [];
+    const p = new c.LineParser(m => got.push(m));
+    p.push('{"t":"key","h":"08"}\n{"t":"kbd_done"}\n{"t":"kbd_closed"}\n{"t":"bar_click","id":"mute"}\n');
+    eq(got.map(m => m.t), ["key", "kbd_done", "kbd_closed", "bar_click"], "phase 2 messages");
+});
+
 let failed = 0;
 for (const [name, fn] of cases) {
     try { fn(); console.log("PASS  overlay core: " + name); }

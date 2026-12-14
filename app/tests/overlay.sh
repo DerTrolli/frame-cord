@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# Tests the SteamVR overlay (phase 1): app/fc-overlay (C++ helper) and src/main/frameOverlay*.ts.
+# Tests the SteamVR overlay (phases 1 and 2): app/fc-overlay (C++ helper), src/main/frameOverlay*.ts and the page side
+# (src/renderer/frame/overlay*.ts).
 #   app/tests/overlay.sh <patched-source-dir>
 # Builds the helper against the mock libopenvr_api.so (needs cmake, g++, python3, curl for the pinned
 # OpenVR header, libvulkan-dev; the Vulkan path runs on Mesa lavapipe: apt install mesa-vulkan-drivers),
 # then runs, from app/tests/overlay/:
-#   core.mjs    pure logic of frameOverlayCore.ts (layout, protocol, backoff, input mapping, gating)
-#   helper.mjs  the helper alone, with a script playing Electron (frames, dirty rectangles, hidden,
-#               input, exit order, failure exit codes)
-#   e2e.mjs     real Electron (offscreen window, xvfb) + the helper + the mock: frames arrive, a scripted
-#               click and scroll reach the page, hidden stops painting, helper death -> restart, stop
-# PARTS="core helper e2e" selects parts. FC_OVERLAY_BIN_DIR=<dir> reuses an existing mock build.
+#   core.mjs      pure logic of frameOverlayCore.ts (layout, protocol, backoff, input mapping, keyboard ops, gating)
+#   renderer.mjs  the page side in plain Node: focus tracking for the keyboard, Discord lookups for the call bar
+#   helper.mjs    the helper alone, with a script playing Electron (frames, dirty rectangles, hidden, input,
+#                 keyboard, call bar drawing and clicks, restart, exit order, failure exit codes)
+#   e2e.mjs       real Electron (offscreen window, xvfb) + the helper + the mock: frames arrive, a scripted
+#                 click and scroll reach the page, keyboard show/hide and typed characters, call bar state and
+#                 button actions, restart (also with a hung main process), hidden stops painting, helper death
+#                 -> restart, stop
+# PARTS="core renderer helper e2e" selects parts. FC_OVERLAY_BIN_DIR=<dir> reuses an existing mock build.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: overlay.sh <patched vesktop source dir>}" && pwd)
-parts=${PARTS:-"core helper e2e"}
+parts=${PARTS:-"core renderer helper e2e"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -41,6 +45,7 @@ for p in $parts; do
     echo "=== overlay $p"
     case $p in
         core) node "$here/overlay/core.mjs" "$src" || rc=1 ;;
+        renderer) node "$here/overlay/renderer.mjs" "$src" || rc=1 ;;
         helper) node "$here/overlay/helper.mjs" "$bin" || rc=1 ;;
         e2e) node "$here/overlay/e2e.mjs" "$src" "$bin" 2>&1 | grep -v -E 'dbus|ERROR:|agent-proxy|redirector.gvt1|Don.t test which|Use the Read tool|If a host that'; [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1 ;;
         *) echo "unknown overlay part $p"; rc=1 ;;
