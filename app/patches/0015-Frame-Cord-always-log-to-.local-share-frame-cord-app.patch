@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frame Cord build <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 01:16:24 +0000
-Subject: [PATCH 15/22] Frame Cord: always log to
+Subject: [PATCH 15/23] Frame Cord: always log to
  ~/.local/share/frame-cord/app.log, main process included
 
 Started without the launcher (e.g. from Steam) there was no log file at all,

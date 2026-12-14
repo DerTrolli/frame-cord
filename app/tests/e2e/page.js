@@ -330,8 +330,8 @@ test("fallback camera fails: the stream ends (track ended, listeners gone) inste
     } finally { gumFailsForCamera = false; S.close(); }
 });
 
-test("backpressure: placeholder frames are skipped while the track's writer has no room", async () => {
-    const Real = window.MediaStreamTrackGenerator, writes = []; let room = 0;
+test("backpressure: frames are written while the queue is short (desiredSize 0/-1), skipped only when badly backed up", async () => {
+    const Real = window.MediaStreamTrackGenerator, writes = []; let room = -hw.MAX_QUEUED_PLACEHOLDERS;
     window.MediaStreamTrackGenerator = function (init) {
         const g = new Real(init), rw = g.writable.getWriter();
         Object.defineProperty(g, "writable", { value: { getWriter: () => ({ get desiredSize() { return room; }, write: f => { writes.push(f); return rw.write(f); } }) } });
@@ -343,9 +343,11 @@ test("backpressure: placeholder frames are skipped while the track's writer has 
         stream = await hw.startHardwareStream({ width: 1280, height: 720, fps: 30, cameraDeviceId: "x", confirmTimeoutMs: 60000, find: async () => null });
         await sleep(700);
         assert(fe.sent >= 10, "units arrived: " + fe.sent);
-        eq(writes.length, 0, "no frame written while desiredSize is 0");
-        room = 1;
-        await waitFor(() => writes.length >= 3, 3000, "frames written once there is room");
+        eq(writes.length, 0, "no frame written while the queue is " + hw.MAX_QUEUED_PLACEHOLDERS + " behind");
+        room = 0; // one frame in flight: normal, must keep writing (skipping loses access units)
+        await waitFor(() => writes.length >= 3, 3000, "frames written at desiredSize 0");
+        const n = writes.length; room = -1;
+        await waitFor(() => writes.length >= n + 3, 3000, "frames written at desiredSize -1");
     } finally { window.MediaStreamTrackGenerator = Real; stream?.getVideoTracks()[0].stop(); }
 });
 

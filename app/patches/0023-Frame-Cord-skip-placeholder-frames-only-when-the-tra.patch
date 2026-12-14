@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 11:17:08 +0000
+Subject: [PATCH 23/23] Frame Cord: skip placeholder frames only when the track
+ is far behind
+
+desiredSize is often 0 while one frame is in flight; skipping then loses
+that frame's access unit and viewers freeze until the next keyframe. Skip
+only at MAX_QUEUED_PLACEHOLDERS (8) behind.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/renderer/frame/hwStream.ts | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 9dde4cd..0aa6b97 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -23,6 +23,9 @@ declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack })
+ /** Size of the placeholder frames Chromium sees; the real size only goes to the hardware encoder. */
+ export const PLACEHOLDER_SIZE = { width: 128, height: 72 };
+ 
++/** How far the placeholder track may fall behind before frames are skipped. */
++export const MAX_QUEUED_PLACEHOLDERS = 8;
++
+ const log = (msg: string, extra?: unknown) =>
+     console.log(`[FrameCord] hw-encode ${msg}${extra === undefined ? "" : " " + JSON.stringify(extra)}`);
+ 
+@@ -163,7 +166,10 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+ 
+     const writeBlank = () => {
+         // the sink is behind: skip this frame instead of queueing up
+-        if (writer.desiredSize !== null && writer.desiredSize <= 0) return;
++        // Skip only when the track is badly backed up: every skipped placeholder loses its access
++        // unit, and viewers then freeze until the next keyframe. desiredSize is often 0 or -1
++        // in normal operation (the queue holds one frame), so 0 must not mean "skip".
++        if (writer.desiredSize !== null && writer.desiredSize <= -MAX_QUEUED_PLACEHOLDERS) return;
+         timestamp += Math.round(1e6 / fps);
+         const frame = new VideoFrame(blank, { format: "I420", codedWidth: pw, codedHeight: ph, timestamp });
+         writer.write(frame).catch(() => frame.close());
