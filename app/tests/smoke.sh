@@ -64,6 +64,7 @@ for p in pages:
 done
 
 check "main process logs as Frame Cord" 'grep -q "Frame Cord v" "$log"'
+check "GPU feature status is logged" 'grep -q "\[FrameCord\] gpu {" "$log"'
 check "own data folder (~/.config/frame-cord), not Vesktop's" '[ -d "$work/home/.config/frame-cord/settings" ] && [ ! -e "$work/home/.config/vesktop" ]'
 check "Discord window opened" '[ -n "$page_ws" ]'
 

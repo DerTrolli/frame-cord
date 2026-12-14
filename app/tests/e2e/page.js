@@ -132,10 +132,14 @@ test("H.264: hardware frames reach the receiver at the injected size, worker con
         const a = look(S.hwVideo());
         await sleep(1000);
         const b = look(S.hwVideo());
-        eq([b.w, b.h], [INJ.w, INJ.h], "received size (not the 1280x720 placeholder)");
+        eq([b.w, b.h], [INJ.w, INJ.h], "received size (not the 128x72 placeholder)");
         assert(nonBlack(b), `non-black content: ${JSON.stringify(b)}`);
         assert(b.frames - a.frames >= 10, `frames still flowing: ${a.frames} -> ${b.frames}`);
         assert(logs.some(l => l.includes("streaming with the hardware encoder")), "hwStream logged hardware mode");
+        // Chromium only ever encodes the small placeholder; the real size goes to the hardware encoder
+        eq([hw.PLACEHOLDER_SIZE.width, hw.PLACEHOLDER_SIZE.height], [128, 72], "placeholder size const");
+        const ob = await waitFor(async () => [...(await S.pc1.getStats()).values()].find(r => r.type === "outbound-rtp" && r.kind === "video" && r.mid === "0" && r.frameWidth), 5000, "outbound frameWidth");
+        eq([ob.frameWidth, ob.frameHeight], [128, 72], "sent placeholder size (outbound-rtp)");
         eq(S.fe.starts, [{ width: 1280, height: 720, fps: 30 }], "encoder start args");
         eq(S.fe.stops, 0, "encoder not stopped");
         eq(S.fallbackGum().length, 0, "camera not opened for fallback");

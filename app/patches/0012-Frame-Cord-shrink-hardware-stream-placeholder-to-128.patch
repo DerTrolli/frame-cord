@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 00:27:29 +0000
+Subject: [PATCH 12/12] Frame Cord: shrink hardware-stream placeholder to
+ 128x72, log GPU feature status
+
+The MediaStreamTrackGenerator placeholder was written at the full stream size, so Chromium
+software-encoded and the self-preview drew full-size blank frames. It is now a fixed
+PLACEHOLDER_SIZE (128x72) reusing one blank buffer; the real size/fps still go to the
+hardware encoder. Main logs app.getGPUFeatureStatus() once at app ready.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts              | 10 ++++++++++
+ src/main/main.ts               |  3 ++-
+ src/renderer/frame/hwStream.ts | 14 +++++++++-----
+ 3 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 05f4090..cfdc49e 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -6,6 +6,7 @@
+ 
+ // Frame Cord main process bits that differ from upstream Vesktop.
+ 
++import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { handle } from "./utils/ipcWrappers";
+@@ -37,3 +38,12 @@ export function registerUpdaterStub() {
+     handle(IpcEvents.UPDATER_IS_OUTDATED, () => false);
+     handle(IpcEvents.UPDATER_OPEN, () => {});
+ }
++
++/** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
++export function logGpuStatus() {
++    try {
++        console.log("[FrameCord] gpu", JSON.stringify(app.getGPUFeatureStatus()));
++    } catch (e) {
++        console.log("[FrameCord] gpu status unavailable", String(e));
++    }
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 42a859f..e6ed991 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -16,7 +16,7 @@ import { parseShortcutCommand } from "shared/utils/keybind";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { LEAN, LEAN_DISABLED_FEATURES, registerUpdaterStub } from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerUpdaterStub } from "./frame";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+@@ -128,6 +128,7 @@ function init() {
+     app.whenReady().then(async () => {
+         if (process.platform === "win32") app.setAppUserModelId("dev.vencord.vesktop");
+ 
++        logGpuStatus();
+         registerScreenShareHandler();
+         registerFrameEncoder();
+         registerMediaPermissionsHandler();
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 674a437..5183d25 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -6,7 +6,7 @@
+ 
+ // Hardware-encoded Go Live. The main process runs ffmpeg on the Frame's video encoder and
+ // sends H.264 access units here. Discord gets a placeholder track (a blank frame per access
+-// unit, cheap for Chromium to encode), and the encoded-transform worker swaps each encoded
++// unit, tiny so Chromium's software encode and the self-preview stay cheap), and the encoded-transform worker swaps each encoded
+ // placeholder frame for the matching hardware-encoded one.
+ // If the swap can't happen (no encryption worker, codec isn't H.264, encoder stops), the
+ // placeholder is fed from the headset camera instead, i.e. the normal software path.
+@@ -20,6 +20,9 @@ declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack })
+     readable: ReadableStream<VideoFrame>;
+ };
+ 
++/** Size of the placeholder frames Chromium sees; the real size only goes to the hardware encoder. */
++export const PLACEHOLDER_SIZE = { width: 128, height: 72 };
++
+ const log = (msg: string, extra?: unknown) =>
+     console.log(`[FrameCord] hw-encode ${msg}${extra === undefined ? "" : " " + JSON.stringify(extra)}`);
+ 
+@@ -98,9 +101,10 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     const writer = generator.writable.getWriter();
+ 
+     // One blank I420 frame, reused: black Y, neutral chroma
+-    const blank = new Uint8Array(width * height * 1.5);
+-    blank.fill(16, 0, width * height);
+-    blank.fill(128, width * height);
++    const { width: pw, height: ph } = PLACEHOLDER_SIZE;
++    const blank = new Uint8Array(pw * ph * 1.5);
++    blank.fill(16, 0, pw * ph);
++    blank.fill(128, pw * ph);
+ 
+     let mode: "starting" | "hardware" | "fallback" | "stopped" = "starting";
+     let fallbackCamera: MediaStream | null = null;
+@@ -109,7 +113,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+ 
+     const writeBlank = () => {
+         timestamp += Math.round(1e6 / fps);
+-        const frame = new VideoFrame(blank, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
++        const frame = new VideoFrame(blank, { format: "I420", codedWidth: pw, codedHeight: ph, timestamp });
+         writer.write(frame).catch(() => frame.close());
+     };
+ 
