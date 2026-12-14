@@ -64,7 +64,11 @@ for p in pages:
 done
 
 check "main process logs as Frame Cord" 'grep -q "Frame Cord v" "$log"'
-check "GPU feature status is logged" 'grep -q "\[FrameCord\] gpu {" "$log"'
+# shellcheck disable=SC2034 # used inside the check strings (eval)
+applog="$work/home/.local/share/frame-cord/app.log"
+check "app.log written without the launcher" '[ -s "$applog" ]'
+check "app.log has main-process lines" 'grep -q "\] Frame Cord v" "$applog"'
+check "GPU feature status is logged to app.log" 'grep -q "\[FrameCord\] gpu {" "$applog"'
 check "own data folder (~/.config/frame-cord), not Vesktop's" '[ -d "$work/home/.config/frame-cord/settings" ] && [ ! -e "$work/home/.config/vesktop" ]'
 check "Discord window opened" '[ -n "$page_ws" ]'
 
@@ -110,6 +114,7 @@ fi
 sleep_left=$((30 - SECONDS))
 [ "$sleep_left" -gt 0 ] && sleep "$sleep_left"
 check "still running after 30 s" 'kill -0 "$pid" 2>/dev/null'
+check "app.log has renderer console lines" 'grep -q "INFO:CONSOLE" "$applog"'
 
 # Memory of the whole app (Electron + helpers), as PSS so shared pages are counted once
 mem_kb=0 nproc=0

@@ -685,13 +685,33 @@ SHIM
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
+case_interrupted_update() {
+  # The Frame was switched off while the launcher's background update was downloading.
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  echo 3 >"$MOCK/delay"
+  ( setsid bash "$BASE/install.sh" --background-update >/dev/null 2>&1 & echo $! >"$T/bgpid" )
+  sleep 1
+  pkill -KILL -f "$BASE/install.sh --background-update" 2>/dev/null   # the script only, like OOM
+  mkdir -p "$APPS/.unpack.DEAD01/vesktop-1.1.0-arm64"; echo half >"$APPS/.unpack.DEAD01/vesktop-1.1.0-arm64/frame-cord"
+  wait_for 5 bg_done
+  rm -f "$MOCK/delay"
+  expect "still on the old version after the interruption" eq "$(cur)" 1.0.0
+  expect "old version still runs" test -x "$APPS/current/frame-cord"
+  FRAME_CORD_RESTARTS=0 "$LAUNCHER" >/dev/null 2>&1
+  settle
+  expect "next start installs the update" eq "$(cur)" 1.1.0
+  expect "interrupted unpack dir cleaned up" no_unpack
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
   fresh_install launcher_args no_token bad_checksum background_update_ordering
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
-  public_no_token stale_vesktop_autostart crash_restart camera_restore
+  public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update
 )
 
 FAILED=0 RAN=0

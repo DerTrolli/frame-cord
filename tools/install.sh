@@ -198,7 +198,8 @@ gh_get() {
     printf 'header = "X-GitHub-Api-Version: 2022-11-28"\n'
     [ -n "${FRAME_CORD_TOKEN:-}" ] && printf 'header = "Authorization: Bearer %s"\n' "$FRAME_CORD_TOKEN"
   } >"$cfg"
-  curl -fsSL --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null
+  # 9>&-: a killed installer must not leave its update lock held by a lingering curl
+  curl -fsSL --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null 9>&-
   local rc=$?
   rm -f "$cfg"
   return $rc

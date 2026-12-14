@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 01:16:24 +0000
+Subject: [PATCH 15/15] Frame Cord: always log to
+ ~/.local/share/frame-cord/app.log, main process included
+
+Started without the launcher (e.g. from Steam) there was no log file at all,
+and Chromium's --log-file never had the main process's console output.
+frameLog sets the logging switches when none were given (rotating app.log
+to app.log.1) and appends main console output to the same file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frameLog.ts | 54 ++++++++++++++++++++++++++++++++++++++++++++
+ src/main/index.ts    |  1 +
+ 2 files changed, 55 insertions(+)
+ create mode 100644 src/main/frameLog.ts
+
+diff --git a/src/main/frameLog.ts b/src/main/frameLog.ts
+new file mode 100644
+index 0000000..7ad6921
+--- /dev/null
++++ b/src/main/frameLog.ts
+@@ -0,0 +1,54 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// One log file for everything: ~/.local/share/frame-cord/app.log (the launcher passes
++// --log-file; started any other way, e.g. straight from Steam, we set it up here).
++// Chromium writes renderer console lines ([FrameCord] stream-stats etc.) to it, but not the
++// main process's console, so main console output is appended here too.
++
++import { appendFileSync, existsSync, mkdirSync, renameSync } from "fs";
++import { homedir } from "os";
++import { dirname, join } from "path";
++import { format } from "util";
++
++import { app } from "electron";
++
++export function defaultLogFile(env: NodeJS.ProcessEnv = process.env, home = homedir()) {
++    return join(env.XDG_DATA_HOME || join(home, ".local", "share"), "frame-cord", "app.log");
++}
++
++export let LOG_FILE: string | null = null;
++
++function setup() {
++    if (process.platform !== "linux" || process.env.FRAME_CORD_LOG === "0") return;
++    try {
++        if (app.commandLine.hasSwitch("log-file")) {
++            LOG_FILE = app.commandLine.getSwitchValue("log-file") || null;
++        } else {
++            const file = defaultLogFile();
++            mkdirSync(dirname(file), { recursive: true });
++            if (existsSync(file)) renameSync(file, file + ".1");
++            app.commandLine.appendSwitch("enable-logging", "file");
++            app.commandLine.appendSwitch("log-file", file);
++            LOG_FILE = file;
++        }
++    } catch {
++        return;
++    }
++    if (!LOG_FILE) return;
++    const file = LOG_FILE;
++    for (const level of ["log", "info", "warn", "error"] as const) {
++        const orig = console[level].bind(console);
++        console[level] = (...args: unknown[]) => {
++            orig(...args);
++            try {
++                appendFileSync(file, `[main ${new Date().toISOString()} ${level}] ${format(...args)}\n`);
++            } catch {}
++        };
++    }
++}
++
++setup();
+diff --git a/src/main/index.ts b/src/main/index.ts
+index b12c582..dc88473 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++import "./frameLog"; // first, so every later log line reaches the log file
+ import { app } from "electron";
+ 
+ import { CommandLine } from "./cli";
