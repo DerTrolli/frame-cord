@@ -2,7 +2,7 @@
 
 Discord as a standalone app on the Valve Steam Frame: autostarts with the headset, voice calls with the headset mic and speakers, and Go Live streaming of the game you are playing, with no PC needed.
 
-Frame Cord is built from the open-source [Vesktop](https://github.com/Vencord/Vesktop) Discord client (pinned in `app/UPSTREAM`) plus a small patch queue in `app/patches/`. Go Live can stream the headset view (both eyes, left eye or right eye) with the game's audio.
+Frame Cord is built from the open-source [Vesktop](https://github.com/Vencord/Vesktop) Discord client (pinned in `app/UPSTREAM`) plus a small patch queue in `app/patches/`. Go Live streams the headset view, using the Frame's hardware video encoder, together with the game's audio.
 
 > [!WARNING]
 > **Work in progress, early beta.** Frame Cord is being tested on a single Steam Frame right now. Expect rough edges, and keep the regular Vesktop installed as a fallback (`install.sh --remove` restores it).
