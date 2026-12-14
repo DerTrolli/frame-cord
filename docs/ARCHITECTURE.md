@@ -132,6 +132,6 @@ Also in gamescope, closing the window quits the app (there is no tray).
 
 - registers as an overlay app and creates a dashboard overlay and a world overlay,
 - logs every input event (mouse, scroll, keyboard, shown/hidden, quit),
-- measures what re-uploading an image at 30 fps with `SetOverlayRaw` costs.
+- measures what re-uploading an image at 30 fps as a Vulkan texture (`SetOverlayTexture`) costs. `SetOverlayRaw` is never used: it crashed SteamVR's compositor on the Frame.
 
 It only measures. The overlay helper itself is planned, not built yet: a VR window of our own, instead of relying on Steam's detach of the window (see DECISIONS.md). The probe results decide how to build it.

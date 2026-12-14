@@ -760,11 +760,18 @@ int main(int argc, char **argv) {
     else
         logf("SUMMARY CPU%% over the run: vrcompositor=n/a (process not found)");
 
-    // Shutdown order matters: the runtime must let go of the textures before we destroy them
+    // Shutdown order matters (on the Frame, vrcompositor crashed reading a client's overlay
+    // memory after the client left): hide, give the compositor a frame or two, clear and
+    // destroy, wait again, then disconnect. Vulkan images stay alive until after VR_Shutdown.
+    ov->HideOverlay(dash);
+    ov->HideOverlay(world);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     for (Upload &u : gpu.up) ov->ClearOverlayTexture(u.h);
     ov->DestroyOverlay(dash);
     ov->DestroyOverlay(world);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     vr::VR_Shutdown();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     gpu.destroy();
     logf("Clean exit");
     if (g_logfile) fclose(g_logfile);

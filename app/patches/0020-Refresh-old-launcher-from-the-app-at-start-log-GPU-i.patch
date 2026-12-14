@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 10:37:07 +0000
+Subject: [PATCH 20/20] Refresh old launcher from the app at start; log GPU
+ info and child process crashes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main/frame.ts             | 23 ++++++++++
+ src/main/frameLauncher.ts     | 48 +++++++++++++++++++
+ src/main/frameLauncherCore.ts | 86 +++++++++++++++++++++++++++++++++++
+ src/main/frameLogCore.ts      | 39 ++++++++++++++++
+ src/main/main.ts              | 16 ++++++-
+ 5 files changed, 211 insertions(+), 1 deletion(-)
+ create mode 100644 src/main/frameLauncher.ts
+ create mode 100644 src/main/frameLauncherCore.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 5a324b9..63f7be6 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -9,6 +9,7 @@
+ import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
++import { describeChildGone, summarizeGpuInfo } from "./frameLogCore";
+ import { handle, handleSync } from "./utils/ipcWrappers";
+ 
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+@@ -52,3 +53,25 @@ export function logGpuStatus() {
+         console.log("[FrameCord] gpu status unavailable", String(e));
+     }
+ }
++
++/**
++ * Logs what Chromium says about the GPU (devices, driver strings, GL/ANGLE parts) once, and
++ * every child process that dies (GPU process crashes show up as "child-process-gone").
++ * Call after app ready. Never throws.
++ */
++export async function logGpuDiagnostics() {
++    try {
++        app.on("child-process-gone", (_e, details) => {
++            try {
++                console.log("[FrameCord] child-process-gone", describeChildGone(details));
++            } catch {}
++        });
++    } catch (e) {
++        console.log("[FrameCord] child-process-gone hook unavailable", String(e));
++    }
++    try {
++        console.log("[FrameCord] gpu-info", summarizeGpuInfo(await app.getGPUInfo("basic")));
++    } catch (e) {
++        console.log("[FrameCord] gpu-info unavailable", String(e));
++    }
++}
+diff --git a/src/main/frameLauncher.ts b/src/main/frameLauncher.ts
+new file mode 100644
+index 0000000..62ae831
+--- /dev/null
++++ b/src/main/frameLauncher.ts
+@@ -0,0 +1,48 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Wiring for frameLauncherCore.ts: real files, the bundled installer next to the binary.
++
++import { spawn } from "child_process";
++import { chmodSync, readFileSync, renameSync, writeFileSync } from "fs";
++import { homedir } from "os";
++import { dirname, join } from "path";
++
++import { BUNDLED_INSTALLER_NAME, refreshLauncherIfOld } from "./frameLauncherCore";
++
++export function refreshLauncher() {
++    const home = homedir();
++    const copyFile = join(home, ".local/share/frame-cord/install.sh");
++    const bundledFile = join(dirname(process.execPath), BUNDLED_INSTALLER_NAME);
++    refreshLauncherIfOld({
++        platform: process.platform,
++        launcherFile: join(home, ".local/bin/frame-cord"),
++        copyFile,
++        bundledFile,
++        read: f => {
++            try {
++                return readFileSync(f, "utf8");
++            } catch {
++                return null;
++            }
++        },
++        writeCopy: text => {
++            writeFileSync(copyFile + ".new", text, { mode: 0o755 });
++            chmodSync(copyFile + ".new", 0o755);
++            renameSync(copyFile + ".new", copyFile);
++        },
++        runRefresh: done => {
++            const child = spawn("bash", [bundledFile, "--refresh-launcher"], {
++                detached: true,
++                stdio: "ignore"
++            });
++            child.once("error", e => done(null, e));
++            child.once("exit", code => done(code));
++            child.unref();
++        },
++        log: m => console.log(m)
++    });
++}
+diff --git a/src/main/frameLauncherCore.ts b/src/main/frameLauncherCore.ts
+new file mode 100644
+index 0000000..73584a7
+--- /dev/null
++++ b/src/main/frameLauncherCore.ts
+@@ -0,0 +1,86 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Keeps the launcher (~/.local/bin/frame-cord) current from the side that always updates: the app.
++// Background updates replace the app but an old launcher/installer copy never refreshed itself
++// (a 13 Dec `exec` launcher survived for weeks). The tarball ships tools/install.sh next to the
++// binary; at start, if the installed launcher is ours and older than the bundled installer's,
++// run `bash <bundled> --refresh-launcher` detached. Pure logic and injected IO (see frameLauncher.ts).
++
++export const LAUNCHER_MARK = "Frame Cord launcher";
++export const BUNDLED_INSTALLER_NAME = "frame-cord-install.sh";
++
++/** N of the `# frame-cord-launcher-version: N` line, or null. The installer carries it in its launcher template. */
++export function parseLauncherVersion(text: string): number | null {
++    const m = /^# frame-cord-launcher-version: (\d{1,9})[ \t]*$/m.exec(text);
++    return m ? Number(m[1]) : null;
++}
++
++export interface RefreshPlan {
++    /** Installed launcher is ours and older: run the bundled installer's --refresh-launcher. */
++    refreshLauncher: { from: number; to: number } | null;
++    /** The installer copy the launcher uses for updates is missing its version line or older. */
++    replaceCopy: boolean;
++}
++
++/** Each argument is the file's text, or null when the file does not exist. */
++export function planLauncherRefresh(launcher: string | null, bundled: string | null, copy: string | null): RefreshPlan {
++    const none: RefreshPlan = { refreshLauncher: null, replaceCopy: false };
++    if (launcher == null || !launcher.includes(LAUNCHER_MARK) || bundled == null) return none;
++    const to = parseLauncherVersion(bundled);
++    if (to == null) return none;
++    const from = parseLauncherVersion(launcher) ?? 0;
++    return {
++        refreshLauncher: from < to ? { from, to } : null,
++        replaceCopy: copy == null || (parseLauncherVersion(copy) ?? 0) < to
++    };
++}
++
++export interface RefreshDeps {
++    platform: string;
++    /** File text or null when it does not exist / can't be read. */
++    read(file: string): string | null;
++    /** Replace the installer copy atomically (mode 755). */
++    writeCopy(text: string): void;
++    /** Run the installer with --refresh-launcher, detached; call done with its exit code (or an error). */
++    runRefresh(done: (code: number | null, err?: unknown) => void): void;
++    log(msg: string): void;
++    launcherFile: string;
++    copyFile: string;
++    bundledFile: string;
++}
++
++/** Never throws, never waits for the refresh. Returns the plan (for tests). */
++export function refreshLauncherIfOld(d: RefreshDeps): RefreshPlan {
++    const none: RefreshPlan = { refreshLauncher: null, replaceCopy: false };
++    if (d.platform !== "linux") return none;
++    try {
++        const bundled = d.read(d.bundledFile);
++        const plan = planLauncherRefresh(d.read(d.launcherFile), bundled, d.read(d.copyFile));
++        if (plan.replaceCopy && bundled != null) {
++            try {
++                d.writeCopy(bundled);
++                d.log("[FrameCord] installer copy refreshed from the bundled one");
++            } catch (e) {
++                d.log(`[FrameCord] installer copy refresh failed: ${String(e)}`);
++            }
++        }
++        const r = plan.refreshLauncher;
++        if (r) {
++            d.runRefresh((code, err) => {
++                if (code === 0) d.log(`[FrameCord] launcher refreshed v${r.from} -> v${r.to}`);
++                else
++                    d.log(
++                        `[FrameCord] launcher refresh failed (v${r.from} -> v${r.to}): ${err ? String(err) : `exit ${code}`}`
++                    );
++            });
++        }
++        return plan;
++    } catch (e) {
++        d.log(`[FrameCord] launcher refresh failed: ${String(e)}`);
++        return none;
++    }
++}
+diff --git a/src/main/frameLogCore.ts b/src/main/frameLogCore.ts
+index f81d832..5465f03 100644
+--- a/src/main/frameLogCore.ts
++++ b/src/main/frameLogCore.ts
+@@ -103,3 +103,42 @@ export class FrameLog {
+         for (const l of pending) this.write(l);
+     }
+ }
++
++/** GPU info for the log: devices (vendor/device ids, driver strings) and the GL/ANGLE lines, trimmed to `max` chars. */
++export function summarizeGpuInfo(info: any, max = 600): string {
++    const pick = (o: any, keys: string[]) => {
++        const r: Record<string, unknown> = {};
++        for (const k of keys) if (o && o[k] != null && o[k] !== "") r[k] = o[k];
++        return r;
++    };
++    const devices = Array.isArray(info?.gpuDevice)
++        ? info.gpuDevice.map((d: any) =>
++              pick(d, [
++                  "vendorId",
++                  "deviceId",
++                  "vendorString",
++                  "deviceString",
++                  "driverVendor",
++                  "driverVersion",
++                  "active"
++              ])
++          )
++        : [];
++    const aux: Record<string, unknown> = {};
++    for (const [k, v] of Object.entries(info?.auxAttributes ?? {})) {
++        if (/^(glImplementationParts|glRenderer|glVendor|glVersion)$|angle/i.test(k)) aux[k] = v;
++    }
++    const s = JSON.stringify({ gpuDevice: devices, aux });
++    return s.length > max ? s.slice(0, max) + "..." : s;
++}
++
++/** One log line for app.on("child-process-gone"). */
++export function describeChildGone(d: {
++    type?: string;
++    reason?: string;
++    exitCode?: number;
++    name?: string;
++    serviceName?: string;
++}): string {
++    return JSON.stringify({ type: d?.type, reason: d?.reason, exitCode: d?.exitCode, name: d?.name ?? d?.serviceName });
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 17b5ad5..bbdb5d0 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -16,9 +16,17 @@ import { parseShortcutCommand } from "shared/utils/keybind";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { LEAN, LEAN_DISABLED_FEATURES, logGpuStatus, registerFrameInfo, registerUpdaterStub } from "./frame";
++import {
++    LEAN,
++    LEAN_DISABLED_FEATURES,
++    logGpuDiagnostics,
++    logGpuStatus,
++    registerFrameInfo,
++    registerUpdaterStub
++} from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
++import { refreshLauncher } from "./frameLauncher";
+ import { startFrameLog } from "./frameLog";
+ import { registerFramePower } from "./framePower";
+ import { initSocket } from "./ipcSocket";
+@@ -135,6 +143,12 @@ function init() {
+         if (process.platform === "win32") app.setAppUserModelId("dev.vencord.vesktop");
+ 
+         logGpuStatus();
++        void logGpuDiagnostics(); // async, never blocks startup
++        try {
++            refreshLauncher();
++        } catch (e) {
++            console.error("[FrameCord] launcher refresh: setup failed", e);
++        }
+         registerScreenShareHandler();
+         // Frame Cord extras must never keep the window from opening
+         for (const [name, register] of [
