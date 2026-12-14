@@ -4,7 +4,10 @@
 # Builds the probe + mock natively with cmake (needs cmake, g++, python3, curl for the pinned OpenVR
 # header), then checks: overlay creation and flags, event logging (mouse with flipped y, scroll,
 # keyboard, shown/hidden, quit), KEYBOARD click -> ShowKeyboardForOverlay, clean exit on Quit and
-# on SIGINT, the --seconds limit, the VR_Init failure path and the summary.
+# on SIGINT, the --seconds limit, the VR_Init failure path and the summary. The image goes to the
+# overlays as a Vulkan texture (never SetOverlayRaw); the Vulkan path really runs on a software
+# device (Mesa lavapipe: apt install mesa-vulkan-drivers libvulkan-dev). Also covered: no Vulkan
+# device -> exit 5, 10 consecutive SetOverlayTexture errors -> uploads stop, exit 6.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 probe_src="$here/../vr-probe"
@@ -57,7 +60,9 @@ for h in 4096 4098; do
     has "$m" "SetOverlayMouseScale handle=$h scale=1280x800" "overlay $h mouse scale 1280x800"
     has "$m" "SetOverlayFlag handle=$h flag=131072 on=1" "overlay $h flag SendVRSmoothScrollEvents"
     has "$m" "SetOverlayFlag handle=$h flag=134217728 on=1" "overlay $h flag EnableClickStabilization"
-    has "$m" "SetOverlayRaw handle=$h 1280x800 bpp=4 first_pixel=55cc55ff" "overlay $h image 1280x800 RGBA (green top edge first)"
+    has "$m" "SetOverlayTexture handle=$h type=2 handle_nonnull=1 colorspace=0" "overlay $h SetOverlayTexture with TextureType_Vulkan"
+    has "$m" "SetOverlayTexture handle=$h vulkan format=(37|44) size=1280x800 samples=1 image_nonnull=1 device_nonnull=1 instance_nonnull=1 queue_nonnull=1" "overlay $h Vulkan texture 1280x800, R8G8B8A8/B8G8R8A8 UNORM, handles set"
+    has "$m" "ClearOverlayTexture handle=$h" "overlay $h texture cleared"
 done
 has "$m" 'SetOverlayTransformAbsolute handle=4098 origin=1 pos=0\.50,1\.60,-1\.00' "world overlay 1.0 m in front of the HMD"
 has "$m" 'ShowOverlay handle=4098' "world overlay shown"
@@ -65,8 +70,17 @@ has "$m" 'ShowKeyboardForOverlay handle=4096 .*flags=2' "keyboard shown for the 
 has "$m" 'AcknowledgeQuit_Exiting' "Quit acknowledged"
 has "$m" 'DestroyOverlay handle=4096' "dashboard overlay destroyed"
 has "$m" 'VR_ShutdownInternal' "VR_Shutdown called"
-n=$(grep -c 'SetOverlayRaw handle=4096 count=' "$m")
+hasnt "$m" '^SetOverlayRaw' "SetOverlayRaw is never called"
+has "$m" 'TOTAL SetOverlayTexture=[0-9]+ errors=0 ClearOverlayTexture=2 SetOverlayRaw=0' "totals: no errors, 2 clears, 0 SetOverlayRaw"
+n=$(grep -c 'SetOverlayTexture handle=4096 count=' "$m")
 [ "$n" -ge 1 ] && ok "re-uploads continue after the first frame" || bad "no re-uploads"
+has "$m" 'GetVulkanInstanceExtensionsRequired' "Vulkan instance extensions asked from the runtime"
+has "$m" 'GetVulkanDeviceExtensionsRequired physical_device_nonnull=1' "Vulkan device extensions asked for the chosen device"
+has "$m" 'GetOutputDevice type=2 instance_nonnull=1' "GetOutputDevice(TextureType_Vulkan) asked"
+# shutdown order: ClearOverlayTexture, DestroyOverlay, VR_Shutdown
+lastline() { grep -n -E -- "$1" "$m" | tail -1 | cut -d: -f1; }
+c1=$(lastline '^ClearOverlayTexture'); d1=$(lastline '^DestroyOverlay'); v1=$(lastline '^VR_ShutdownInternal')
+[ -n "$c1" ] && [ -n "$d1" ] && [ -n "$v1" ] && [ "$c1" -lt "$d1" ] && [ "$d1" -lt "$v1" ] && ok "shutdown order: ClearOverlayTexture, DestroyOverlay, VR_Shutdown" || bad "shutdown order ($c1 $d1 $v1)"
 o="$work/out.txt"
 has "$o" 'MouseMove overlay=dashboard x=10\.0 y=10\.0 \(flipped y=790\.0\)' "mouse move logged with flipped y"
 has "$o" 'MouseDown overlay=dashboard x=640\.0 y=450\.0 \(flipped y=350\.0\) button=1' "mouse down logged"
@@ -78,7 +92,10 @@ has "$o" 'KeyboardDone overlay=dashboard' "keyboard done logged"
 has "$o" 'OverlayShown overlay=(dashboard|world)' "OverlayShown logged"
 has "$o" 'OverlayHidden overlay=dashboard' "OverlayHidden logged"
 has "$o" 'Quit event received' "Quit logged"
-has "$o" 'SUMMARY SetOverlayRaw ms: avg=[0-9.]+ p95=[0-9.]+ max=[0-9.]+' "summary: SetOverlayRaw avg/p95/max"
+has "$o" 'Vulkan device: .+' "Vulkan device name logged"
+has "$o" 'Vulkan image format: (B8G8R8A8|R8G8B8A8)_UNORM' "Vulkan format logged"
+has "$o" 'SUMMARY SetOverlayTexture ms: avg=[0-9.]+ p95=[0-9.]+ max=[0-9.]+' "summary: SetOverlayTexture avg/p95/max"
+hasnt "$o" 'SUMMARY SetOverlayTexture error' "no overlay errors in a normal run"
 has "$o" 'SUMMARY CPU% over the run: vr-probe=[0-9.]+' "summary: own CPU%"
 has "$o" 'SUMMARY CPU% over the run: vrcompositor=n/a' "summary: vrcompositor n/a when not running"
 has "$o" 'Clean exit' "clean exit logged"
@@ -95,7 +112,7 @@ cpids="$!"
 OPENVR_MOCK_NOQUIT=1 "$probe" --seconds 2 >"$work/out2.txt" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] && ok "exit code 0 at --seconds" || bad "exit code $rc at --seconds"
-has "$work/out2.txt" 'SUMMARY run 2\.[0-9] s, (5[0-9]|6[0-9]) frames' "about 30 fps for 2 s"
+has "$work/out2.txt" 'SUMMARY run 2\.[0-9] s, (5[0-9]|6[0-9]) frames, ([0-9]+) texture uploads' "about 30 fps for 2 s"
 has "$work/out2.txt" 'SUMMARY CPU% over the run: vrcompositor=[0-9.]+ ' "summary: vrcompositor CPU% from /proc"
 has "$work/out2.txt" 'Clean exit' "clean exit at --seconds"
 kill "$cpids" 2>/dev/null; cpids=""
@@ -112,7 +129,7 @@ rc=$?
 cpids=""
 [ "$rc" -eq 0 ] && ok "exit code 0 after SIGINT" || bad "exit code $rc after SIGINT"
 has "$work/out3.txt" 'Signal received' "SIGINT logged"
-has "$work/out3.txt" 'SUMMARY SetOverlayRaw ms' "summary printed after SIGINT"
+has "$work/out3.txt" 'SUMMARY SetOverlayTexture ms' "summary printed after SIGINT"
 has "$work/out3.txt" 'Clean exit' "clean exit after SIGINT"
 has "$m" 'VR_ShutdownInternal' "VR_Shutdown after SIGINT"
 
@@ -124,6 +141,29 @@ has "$work/out4.txt" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp'
 "$probe" --bogus >/dev/null 2>&1
 [ "$?" -eq 2 ] && ok "exit code 2 for a bad option" || bad "exit code for a bad option"
 hasnt "$work/out4.txt" 'SUMMARY' "no summary without VR"
+
+echo "--- SetOverlayTexture keeps failing (error 23): stop after 10 consecutive errors"
+: >"$m"
+OPENVR_MOCK_NOQUIT=1 OPENVR_MOCK_TEXTURE_ERROR=23 "$probe" --seconds 20 >"$work/out5.txt" 2>&1
+rc=$?
+[ "$rc" -eq 6 ] && ok "exit code 6 after repeated errors" || bad "exit code $rc after repeated errors"
+has "$m" 'TOTAL SetOverlayTexture=10 errors=10 ClearOverlayTexture=2 SetOverlayRaw=0' "exactly 10 attempts, no hammering"
+n=$(grep -c 'SetOverlayTexture overlay=.* failed: 23' "$work/out5.txt")
+[ "$n" -eq 1 ] && ok "error 23 logged once" || bad "error 23 logged $n times"
+has "$work/out5.txt" 'SUMMARY SetOverlayTexture error 23 \(.*\): 10 times' "error count summarized"
+has "$work/out5.txt" '10 consecutive SetOverlayTexture errors .*stopping uploads' "stop reason logged"
+has "$work/out5.txt" 'Clean exit' "clean exit after giving up"
+has "$m" 'VR_ShutdownInternal' "VR_Shutdown after giving up"
+
+echo "--- no Vulkan device: clear exit code, no crash"
+: >"$m"
+VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent OPENVR_MOCK_NOQUIT=1 "$probe" --seconds 5 >"$work/out6.txt" 2>&1
+rc=$?
+[ "$rc" -eq 5 ] && ok "exit code 5 without a Vulkan device" || bad "exit code $rc without a Vulkan device"
+has "$work/out6.txt" 'No usable Vulkan device' "clear error message"
+hasnt "$work/out6.txt" 'SUMMARY' "no summary without Vulkan"
+has "$m" 'VR_ShutdownInternal' "VR_Shutdown called on the Vulkan failure path"
+hasnt "$m" 'CreateOverlay|CreateDashboardOverlay' "no overlays created without Vulkan"
 
 [ "$fail" -eq 0 ] && echo "vr-probe: all checks passed" || echo "vr-probe: FAILED"
 exit "$fail"

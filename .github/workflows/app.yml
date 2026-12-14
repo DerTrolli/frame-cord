@@ -24,8 +24,8 @@ jobs:
       - run: corepack enable
       - name: ffmpeg and xvfb for the hardware Go Live tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
-      - name: cmake and g++ for the vr-probe test
-        run: sudo apt-get install -y -qq cmake g++ python3
+      - name: cmake, g++ and Mesa lavapipe (software Vulkan) for the vr-probe test
+        run: sudo apt-get install -y -qq cmake g++ python3 libvulkan-dev mesa-vulkan-drivers
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1
@@ -45,8 +45,8 @@ jobs:
       - run: corepack enable
       - name: ffmpeg and xvfb for the hardware Go Live tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
-      - name: cmake and g++ for the vr-probe test
-        run: sudo apt-get install -y -qq cmake g++ python3
+      - name: cmake, g++ and Mesa lavapipe (software Vulkan) for the vr-probe test
+        run: sudo apt-get install -y -qq cmake g++ python3 libvulkan-dev mesa-vulkan-drivers
       - name: Playwright Chromium for our tests
         run: |
           npm install -g playwright@1

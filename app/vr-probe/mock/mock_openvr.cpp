@@ -6,6 +6,10 @@
 //   dashboard overlay: OverlayShown, mouse move/down/up on the KEYBOARD area, a smooth scroll;
 //   after ShowKeyboardForOverlay: KeyboardCharInput "h" and "i", KeyboardDone, OverlayHidden;
 //   then (unless $OPENVR_MOCK_NOQUIT is set) a global VREvent_Quit.
+// IVRCompositor serves the Vulkan extension lists ($OPENVR_MOCK_VK_INSTANCE_EXT / $OPENVR_MOCK_VK_DEVICE_EXT,
+// space separated, default empty) and IVRSystem::GetOutputDevice (always "none", i.e. 0).
+// SetOverlayTexture records type, handle, format and size; $OPENVR_MOCK_TEXTURE_ERROR=<code> makes it return
+// that EVROverlayError. A "TOTAL ..." line with the call counts is written at VR_ShutdownInternal.
 // $OPENVR_MOCK_INITFAIL=1 makes VR_InitInternal2 fail with VRInitError_Init_NoServerForBackgroundApp.
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
 #include <openvr.h>
@@ -51,6 +55,7 @@ struct Ov {
 std::map<VROverlayHandle_t, Ov> g_ov;
 VROverlayHandle_t g_next = 0x1000;
 std::deque<VREvent_t> g_global;
+int g_tex_calls = 0, g_tex_errors = 0, g_clear_calls = 0, g_raw_calls = 0;
 int g_quit_delay = -1;  // PollNextEvent calls left before Quit is delivered (-1: not scheduled)
 
 VREvent_t ev(EVREventType t) {
@@ -97,6 +102,33 @@ public:
         return true;
     }
     void AcknowledgeQuit_Exiting() override { rec("AcknowledgeQuit_Exiting"); }
+    void GetOutputDevice(uint64_t *d, ETextureType t, VkInstance_T *inst) override {
+        rec("GetOutputDevice type=%d instance_nonnull=%d", (int)t, inst != nullptr);
+        *d = 0;
+    }
+};
+
+uint32_t copy_str(const char *env, char *buf, uint32_t n) {
+    const char *v = getenv(env);
+    std::string s = v ? v : "";
+    if (buf && n) {
+        strncpy(buf, s.c_str(), n - 1);
+        buf[n - 1] = 0;
+    }
+    return s.empty() ? 0 : (uint32_t)s.size() + 1;
+}
+
+class FakeCompositor : public IVRCompositor {
+public:
+#include "stubs_compositor.inc"
+    uint32_t GetVulkanInstanceExtensionsRequired(char *buf, uint32_t n) override {
+        rec("GetVulkanInstanceExtensionsRequired size=%u", n);
+        return copy_str("OPENVR_MOCK_VK_INSTANCE_EXT", buf, n);
+    }
+    uint32_t GetVulkanDeviceExtensionsRequired(VkPhysicalDevice_T *phys, char *buf, uint32_t n) override {
+        rec("GetVulkanDeviceExtensionsRequired physical_device_nonnull=%d size=%u", phys != nullptr, n);
+        return copy_str("OPENVR_MOCK_VK_DEVICE_EXT", buf, n);
+    }
 };
 
 class FakeOverlay : public IVROverlay {
@@ -153,6 +185,7 @@ public:
     }
     EVROverlayError SetOverlayRaw(VROverlayHandle_t h, void *buf, uint32_t w, uint32_t hh, uint32_t bpp) override {
         static std::map<VROverlayHandle_t, int> n;
+        g_raw_calls++;
         int c = ++n[h];
         // log the first call per overlay, and a few pixels to check the RGBA order
         if (c == 1) {
@@ -161,6 +194,31 @@ public:
                 p[0], p[1], p[2], p[3]);
         }
         if (c % 10 == 0) rec("SetOverlayRaw handle=%llu count=%d", (unsigned long long)h, c);
+        return VROverlayError_None;
+    }
+    EVROverlayError SetOverlayTexture(VROverlayHandle_t h, const Texture_t *t) override {
+        static std::map<VROverlayHandle_t, int> n;
+        int c = ++n[h];
+        g_tex_calls++;
+        if (c == 1) {
+            const VRVulkanTextureData_t *vk = t && t->eType == TextureType_Vulkan ? static_cast<const VRVulkanTextureData_t *>(t->handle) : nullptr;
+            rec("SetOverlayTexture handle=%llu type=%d handle_nonnull=%d colorspace=%d", (unsigned long long)h, t ? (int)t->eType : -1,
+                t && t->handle != nullptr, t ? (int)t->eColorSpace : -1);
+            if (vk)
+                rec("SetOverlayTexture handle=%llu vulkan format=%u size=%ux%u samples=%u image_nonnull=%d device_nonnull=%d instance_nonnull=%d queue_nonnull=%d",
+                    (unsigned long long)h, vk->m_nFormat, vk->m_nWidth, vk->m_nHeight, vk->m_nSampleCount, vk->m_nImage != 0,
+                    vk->m_pDevice != nullptr, vk->m_pInstance != nullptr, vk->m_pQueue != nullptr);
+        }
+        if (c % 10 == 0) rec("SetOverlayTexture handle=%llu count=%d", (unsigned long long)h, c);
+        if (const char *e = getenv("OPENVR_MOCK_TEXTURE_ERROR")) {
+            g_tex_errors++;
+            return (EVROverlayError)atoi(e);
+        }
+        return VROverlayError_None;
+    }
+    EVROverlayError ClearOverlayTexture(VROverlayHandle_t h) override {
+        g_clear_calls++;
+        rec("ClearOverlayTexture handle=%llu", (unsigned long long)h);
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayTransformAbsolute(VROverlayHandle_t h, ETrackingUniverseOrigin o, const HmdMatrix34_t *m) override {
@@ -202,6 +260,7 @@ public:
 };
 
 FakeSystem g_sys;
+FakeCompositor g_comp;
 FakeOverlay g_overlay;
 
 }  // namespace
@@ -218,6 +277,7 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
 }
 VR_INTERFACE void VR_CALLTYPE VR_ShutdownInternal() {
     rec("VR_ShutdownInternal");
+    rec("TOTAL SetOverlayTexture=%d errors=%d ClearOverlayTexture=%d SetOverlayRaw=%d", g_tex_calls, g_tex_errors, g_clear_calls, g_raw_calls);
     g_inited = false;
 }
 VR_INTERFACE void *VR_CALLTYPE VR_GetGenericInterface(const char *v, EVRInitError *e) {
@@ -228,11 +288,12 @@ VR_INTERFACE void *VR_CALLTYPE VR_GetGenericInterface(const char *v, EVRInitErro
     }
     if (!strcmp(v, IVRSystem_Version)) return &g_sys;
     if (!strcmp(v, IVROverlay_Version)) return &g_overlay;
+    if (!strcmp(v, IVRCompositor_Version)) return &g_comp;
     *e = VRInitError_Init_InterfaceNotFound;
     return nullptr;
 }
 VR_INTERFACE bool VR_CALLTYPE VR_IsInterfaceVersionValid(const char *v) {
-    return !strcmp(v, IVRSystem_Version) || !strcmp(v, IVROverlay_Version);
+    return !strcmp(v, IVRSystem_Version) || !strcmp(v, IVROverlay_Version) || !strcmp(v, IVRCompositor_Version);
 }
 VR_INTERFACE uint32_t VR_CALLTYPE VR_GetInitToken() { return g_inited ? 42 : 0; }
 VR_INTERFACE bool VR_CALLTYPE VR_IsHmdPresent() { return true; }

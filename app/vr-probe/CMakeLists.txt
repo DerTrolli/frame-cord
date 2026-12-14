@@ -21,26 +21,32 @@ endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations)
+add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-deprecated-declarations)
 # The Frame's SteamOS may have an older libstdc++ than the CI runner
 add_link_options(-static-libstdc++ -static-libgcc)
 
 add_executable(vr-probe src/probe.cpp)
-target_include_directories(vr-probe SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}")
+# Vulkan headers only (the loader is dlopen()ed at run time, so cross builds need no arm64 libvulkan)
+find_path(VR_PROBE_VULKAN_INCLUDE vulkan/vulkan.h)
+if(NOT VR_PROBE_VULKAN_INCLUDE)
+  message(FATAL_ERROR "vulkan/vulkan.h not found (apt install libvulkan-dev)")
+endif()
+target_include_directories(vr-probe SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}" "${VR_PROBE_VULKAN_INCLUDE}")
+target_link_libraries(vr-probe PRIVATE ${CMAKE_DL_LIBS})
 set_target_properties(vr-probe PROPERTIES
   BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN" BUILD_WITH_INSTALL_RPATH ON)
 
 if(VR_PROBE_MOCK)
-  # Generate stub overrides for every pure virtual of IVRSystem / IVROverlay from the pinned header
+  # Generate stub overrides for every pure virtual of IVRSystem / IVROverlay / IVRCompositor from the pinned header
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(GEN "${CMAKE_BINARY_DIR}/gen")
   file(MAKE_DIRECTORY "${GEN}")
   add_custom_command(
-    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc"
+    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc"
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py"
             "${VR_PROBE_OPENVR_DIR}/openvr.h" "${GEN}"
     DEPENDS "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py" "${VR_PROBE_OPENVR_DIR}/openvr.h")
-  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc")
+  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc")
   target_include_directories(openvr_api SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}")
   target_include_directories(openvr_api PRIVATE "${GEN}")
   set_target_properties(openvr_api PROPERTIES CXX_VISIBILITY_PRESET default)
