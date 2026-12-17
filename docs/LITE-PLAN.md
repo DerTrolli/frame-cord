@@ -26,7 +26,7 @@ Calls and streams (biggest):
 1. Stop painting when nobody looks (R): minimise/hide the window when the overlay is hidden,
    and background throttling on battery. Check that a call keeps working (audio pages are exempt).
 2. Discord voice processing off on battery (R), with PipeWire's echo_cancel_source/ns_source as mic.
-3. Go Live on battery: hardware path, 480p30 (R, next stream; never change a live stream).
+3. Go Live on battery: hardware path, 480p30 (R, next stream; never change a live stream). BUILT in frame.24: a stream that starts in Lite is capped at 480p30; the saved choice is kept, a running stream and the user's own change on it are not capped.
 4. Don't auto-watch others' streams / video tiles on battery (decoding is software on Linux).
 Renderer idle (small):
 5. Animation kill-switch CSS and hidden typing dots (R).
