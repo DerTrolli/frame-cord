@@ -19,7 +19,7 @@ Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each
 - The renderer still uses about 53 % of a core while streaming (cause not yet profiled).
 - `vrcompositor` coredumps on every SteamVR restart since Dec 13. It is probably a Valve bug exposed by other SteamVR devices, not Frame Cord (project data: `vrcompositor-restart-crashes.txt`).
 - Never use `SetOverlayRaw` on the Frame (SIGBUS in the compositor); see DECISIONS.
-- `tools/get.sh` downloads `main` without a checksum; the one-line installer should move to tagged releases with SHA-256 checks.
+- `tools/get.sh` (the Phase 0 probe bootstrap, not the installer) downloads `main` without a checksum. Low priority. `tools/install.sh` already checks each release tarball against its `.sha256` asset (integrity only: the asset comes from the same release).
 - Lite plan (`docs/LITE-PLAN.md`): only P1 is built.
 
 ## Required for the v1 beta (user requirements)
@@ -30,7 +30,7 @@ Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each
 1. Interactive overlay checks on the Frame, then drop the opt-in flag if they pass.
 2. Profile the renderer CPU while streaming; fix the game-only audio source.
 3. Hands-free mute and the controller menu once the probe results are read.
-4. Screenshots for the README; tagged-release installer.
+4. Screenshots for the README.
 
 ---
 
