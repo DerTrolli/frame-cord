@@ -46,7 +46,9 @@ Frame Cord is not affiliated with Discord, Valve, or the Vencord/Vesktop project
 - [Testing](docs/TESTING.md): every test suite, what CI runs, what only the Frame can check
 - [Contributing](CONTRIBUTING.md): how to change a patch, release, and bump Vesktop
 - [Decisions](docs/DECISIONS.md)
-- [Status](docs/STATUS.md)
+- [Status](docs/STATUS.md): current state first
+- [Changelog](CHANGELOG.md)
+- [Lite power plan](docs/LITE-PLAN.md)
 
 ## Settings (environment variables)
 
@@ -62,6 +64,11 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The fi
 | `FRAME_CORD_API` | `https://api.github.com` | GitHub API address |
 | `FRAME_CORD_TOKEN` | none | GitHub token with read access, for a private repository (saved with mode 600) |
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
+| `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery |
+| `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
+| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab with keyboard and call bar (opt-in, gamescope only, see docs/ARCHITECTURE.md) |
+| `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |
+| `FRAME_CORD_OVERLAY_BAR_GAP` | 0.14 | Metres between the dashboard tab and the call bar |
 | `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |
 | `FRAME_CORD_HWENC` | on | `0` turns hardware Go Live encoding off |
 | `FRAME_CORD_FFMPEG` | `ffmpeg` | ffmpeg binary for hardware Go Live |
@@ -70,5 +77,7 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The fi
 | `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
 | `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
 | `FRAME_CORD_SETPRIV` | `setpriv` | `setpriv` binary used to make ffmpeg die with the app |
+
+Tests and development also use `FRAME_CORD_OVERLAY_BIN`, `_SHM`, `_SOCKET`, `FRAME_CORD_SYSFS`, `FRAME_CORD_STOP_AFTER`, `FC_OVERLAY_KBD_FLAGS` (set `1` if the SteamVR keyboard doubles characters) and `FC_OVERLAY_DEBUG`; see the patches and tests that read them.
 
 The Phase 0 scripts in `tools/` have a few more (`FRAME_CORD_REF`, `FRAME_CORD_WATCH_MIN`, `FRAME_CORD_REPORT_DIR`, `FC_EYE`, `FC_GOLIVE`); see the comments at the top of each script.
