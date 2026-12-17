@@ -64,7 +64,7 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The fi
 | `FRAME_CORD_API` | `https://api.github.com` | GitHub API address |
 | `FRAME_CORD_TOKEN` | none | GitHub token with read access, for a private repository (saved with mode 600) |
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
-| `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery |
+| `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations, and new Go Live streams capped at 480p30 |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
 | `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab with keyboard and call bar (opt-in, gamescope only, see docs/ARCHITECTURE.md) |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |

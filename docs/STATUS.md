@@ -9,7 +9,7 @@ Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each
 | Voice call, mic, speakers, camera | Verified on the Frame (Dec 13). |
 | Go Live of the headset view | Verified on the Frame. Hardware encode (frame.6): full Beat Saber song at 720p30, about 0.7 core instead of 1.1; call plus stream 20.0 W against 17.2 W with the app closed. |
 | Game-only audio | Not verified: the venmic picker did not list a game-only source (suspect: the game's spatializer filter chain). Open. |
-| Power profiles (Auto/Full/Lite) | Built (frame.13/14). Battery detection reads sysfs; the supply names on the Frame were confirmed by the smoke run (`battery=Charging`). Unplugged behaviour not yet checked. |
+| Power profiles (Auto/Full/Lite) | Built (frame.13/14); frame.24 (draft PR) adds the 480p30 cap for new streams in Lite. Battery detection reads sysfs; the supply names on the Frame were confirmed by the smoke run (`battery=Charging`). Unplugged behaviour not yet checked. |
 | SteamVR overlay, phases 1 and 2 (opt-in) | Built and run on the Frame without crashing the compositor (Dec 14). Interactive checks (pointer, keyboard, call bar, Restart) are still open. See the two device-test lists at the end of this file. |
 | Hands-free mute (fist to face) | `fc-input-probe` ships (frame.22) to decide the design. Not built. |
 | Upstream watch | Weekly `vesktop-bump` workflow; last run Dec 15 found nothing to bump. |
@@ -20,7 +20,7 @@ Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each
 - `vrcompositor` coredumps on every SteamVR restart since Dec 13. It is probably a Valve bug exposed by other SteamVR devices, not Frame Cord (project data: `vrcompositor-restart-crashes.txt`).
 - Never use `SetOverlayRaw` on the Frame (SIGBUS in the compositor); see DECISIONS.
 - `tools/get.sh` (the Phase 0 probe bootstrap, not the installer) downloads `main` without a checksum. Low priority. `tools/install.sh` already checks each release tarball against its `.sha256` asset (integrity only: the asset comes from the same release).
-- Lite plan (`docs/LITE-PLAN.md`): only P1 is built.
+- Lite plan (`docs/LITE-PLAN.md`): P1 and lever 3 are built; levers 1, 2, 4, 8 to 11 are not.
 
 ## Required for the v1 beta (user requirements)
 - Full docs: README (screenshots still missing), CONTRIBUTING, ARCHITECTURE, TESTING, CHANGELOG (added Dec 17).

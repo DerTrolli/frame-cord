@@ -2,6 +2,9 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 1.7.2-frame.24 (Dec 17, unreleased until merged)
+- Lite (on battery) caps a new Go Live at 480p30 (Lite lever 3). The saved quality is kept and comes back when plugged in; a running stream is never changed.
+
 ## 1.7.2-frame.23 to .15 (Dec 14)
 - .23: overlay call bar stays quiet while Vencord starts; every action logs which path worked.
 - .22: `fc-input-probe` for the hands-free mute gesture.
