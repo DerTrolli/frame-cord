@@ -441,7 +441,7 @@ case_reinstall_from() {
   rm -f "$T/dl/frame-cord-3.0.0-arm64.tar.gz.sha256"
   run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
   expect "no sidecar: ok" eq "$RC" 0
-  expect "no sidecar: warns" has "$OUT" "no checksum"
+  expect "no sidecar: warns" has "$OUT" "No checksum"
   # Different version keeps the old one as previous.
   mktar 3.1.0 "$T/dl"
   run_install --from "$T/dl/frame-cord-3.1.0-arm64.tar.gz"
@@ -1123,7 +1123,7 @@ case_style_and_banner() {
   expect "no ANSI codes when not a TTY" not_has_ansi "$OUT"
   expect "banner line 1" has "$OUT" "Frame Cord · Trolli Tools"
   expect "banner line 2" has "$OUT" "Discord for your Steam Frame"
-  expect "success line has a check mark" has "$OUT" "✓ Installed version 1.0.0."
+  expect "success line says Done" has "$OUT" "Done: Installed version 1.0.0."
   expect "next steps block" has "$OUT" "Next steps"
   expect "next steps: open from menu" has "$OUT" "Open Frame Cord from the app menu (or run: frame-cord)"
   expect "next steps: QR login" has "$OUT" "Log in with the QR code. Use the Discord app on your phone."
@@ -1141,6 +1141,7 @@ def rd(fd):
     d = os.read(fd, 4096)
     out.write(d)
     return d
+os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
 pty.spawn(["bash", sys.argv[2], "--check"], rd)
 ' "$o" "$INSTALL" </dev/null >/dev/null 2>&1
   }
@@ -1170,11 +1171,11 @@ case_preflight() {
   expect "SteamOS: no note" not_has "$OUT" "not SteamOS"
   FRAME_CORD_OS_RELEASE="$T/os-other" installed
   expect "other OS: still installs" eq "$RC" 0
-  expect "other OS: note names it" has "$OUT" "this is not SteamOS (Some Linux)"
+  expect "other OS: note names it" has "$OUT" "This is not SteamOS (Some Linux)"
   # Up to date on a nearly full disk: a repair re-run still works (space is needed only to download).
   FRAME_CORD_TEST_FREE_MB=100 installed
   expect "low disk, up to date: exit 0" eq "$RC" 0
-  expect "low disk, up to date: says it is low" has "$OUT" "only 100 MB free"
+  expect "low disk, up to date: says it is low" has "$OUT" "Only 100 MB free"
   expect "low disk, up to date: launcher kept" test -x "$LAUNCHER"
   # A newer version on a nearly full disk: stops before downloading, current version kept.
   publish 1.1.0

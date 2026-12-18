@@ -4,7 +4,7 @@ Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<
 
 ## 1.7.2-frame.25 (Dec 18, unreleased until merged)
 - Ready to share with friends: Frame Cord's own welcome screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
-- Installer: Trolli Tools colours on a terminal (never red), a banner, a free-space and system preflight, and "Next steps" after install. New `--check` prints a health report with personal data removed, for bug reports; `--version` and `--yes` for the Trolli Tools menu.
+- Installer: the shared Trolli Tools terminal style ("Done:", "Note:", "Problem:", never red), a banner, a free-space and system preflight, and "Next steps" after install. New `--check` prints a health report with personal data removed, for bug reports; `--version` and `--yes` for the Trolli Tools menu.
 - The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there.
 - README rewritten for people trying Frame Cord for the first time; bug report template.
 

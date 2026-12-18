@@ -66,29 +66,45 @@ trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 QUIET=0
-# Colour (Trolli Tools style): 24-bit, only on a terminal, never with NO_COLOR or
-# FRAME_CORD_NO_COLOR=1. Accent for the prefix, warnings and errors (red means
-# "recording" in our style, so it is never used here), green for success, dim for hints.
-C_OUT=0 C_ERR=0
-if [ -z "${NO_COLOR:-}" ] && [ "${FRAME_CORD_NO_COLOR:-}" != 1 ]; then
-  [ -t 1 ] && C_OUT=1
-  [ -t 2 ] && C_ERR=1
-fi
-ACC="" GRN="" DIM="" RST="" EACC="" ERST=""
-if [ "$C_OUT" = 1 ]; then
-  ACC=$'\033[38;2;255;153;51m' GRN=$'\033[38;2;62;168;104m' DIM=$'\033[38;2;160;165;178m' RST=$'\033[0m'
-fi
-if [ "$C_ERR" = 1 ]; then
-  EACC=$'\033[38;2;255;153;51m' ERST=$'\033[0m'
-fi
-say() { [ "$QUIET" = 1 ] || printf '%s[frame-cord]%s %s\n' "$ACC" "$RST" "$*"; }
-ok() { [ "$QUIET" = 1 ] || printf '%s[frame-cord]%s %s\xe2\x9c\x93 %s%s\n' "$ACC" "$RST" "$GRN" "$*" "$RST"; }
-warn() { [ "$QUIET" = 1 ] || printf '%s[frame-cord] %s%s\n' "$ACC" "$*" "$RST"; }
-dim() { [ "$QUIET" = 1 ] || printf '%s%s%s\n' "$DIM" "$*" "$RST"; }
+# Output follows the Trolli Tools terminal style (frame-hand-tests docs/STYLE.md, section 14).
+# The block between the markers is a verbatim copy of frame-hand-tests trolli-tools/lib/style.sh
+# (this installer runs as one file through curl | bash, so it cannot source it). Change it there, then copy.
+TT_TAG=frame-cord
+[ "${FRAME_CORD_NO_COLOR:-}" = 1 ] && TT_NO_COLOR=1
+# >>> trolli-tools style v1
+TT_STYLE_VERSION=1
+: "${TT_TAG:=trolli-tools}"
+
+tt_style_init() {
+  TT_B='' TT_D='' TT_A='' TT_G='' TT_N=''
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TT_NO_COLOR:-0}" != 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+    TT_B=$'\033[1m'; TT_D=$'\033[2m'; TT_N=$'\033[0m'
+    case "${COLORTERM:-}" in
+      truecolor|24bit) TT_A=$'\033[38;2;255;153;51m'; TT_G=$'\033[38;2;62;168;104m' ;;
+      *)               TT_A=$'\033[38;5;215m';        TT_G=$'\033[38;5;71m' ;;   # nearest 256-colour entries
+    esac
+  fi
+}
+tt_style_init
+
+tt_say()  { printf '%s\n' "$*"; }
+tt_head() { printf '%s%s%s%s\n' "$TT_B" "$TT_A" "$*" "$TT_N"; }
+tt_info() { printf '%s[%s]%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$*"; }
+tt_dim()  { printf '%s%s%s\n' "$TT_D" "$*" "$TT_N"; }
+tt_ok()   { printf '%s[%s]%s %sDone:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_G" "$TT_N" "$*"; }
+tt_warn() { printf '%s[%s]%s %sNote:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_A" "$TT_N" "$*" >&2; }
+tt_die()  { printf '%s[%s]%s %s%sProblem:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_B" "$TT_A" "$TT_N" "$*" >&2; exit 1; }
+tt_ask()  { printf '%s%s%s' "$TT_A" "$*" "$TT_N"; }
+# <<< trolli-tools style v1
+: "$TT_STYLE_VERSION"   # read by check-sync tooling; keeps shellcheck quiet outside the block
+ACC="$TT_A" GRN="$TT_G" DIM="$TT_D" RST="$TT_N"
+say() { [ "$QUIET" = 1 ] || tt_info "$*"; }
+ok() { [ "$QUIET" = 1 ] || tt_ok "$*"; }
+warn() { [ "$QUIET" = 1 ] || tt_warn "$*"; }
+dim() { [ "$QUIET" = 1 ] || tt_dim "$*"; }
 die() {
-  printf '%s[frame-cord] %s%s\n' "$EACC" "$*" "$ERST" >&2
   log "ERROR: $*"
-  exit 1
+  tt_die "$*"
 }
 log() {
   mkdir -p "$BASE" 2>/dev/null || return 0
@@ -171,7 +187,7 @@ install_tarball() {
     [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded."
     ok "Checksum OK."
   else
-    warn "Warning: no checksum available, skipping verification."
+    warn "No checksum available, skipping verification."
   fi
   if tar -tzf "$tarball" 2>/dev/null | grep -qE '(^/|(^|/)\.\.(/|$))'; then
     die "Tarball contains unsafe paths, refusing to unpack."
@@ -803,9 +819,9 @@ free_mb() {
 preflight() {
   local chat="$1" mb
   [ "$chat" = 1 ] || return 0
-  [ "$(os_field ID)" = steamos ] || dim "Note: this is not SteamOS ($(os_field PRETTY_NAME || true)). Frame Cord is made for the Steam Frame."
+  [ "$(os_field ID)" = steamos ] || dim "This is not SteamOS ($(os_field PRETTY_NAME || true)). Frame Cord is made for the Steam Frame."
   if mb="$(free_mb)" && [ "$mb" -lt "$MIN_FREE_MB" ]; then
-    warn "Note: only $mb MB free. A new version needs $MIN_FREE_MB MB."
+    warn "Only $mb MB free. A new version needs $MIN_FREE_MB MB."
   else
     ok "System looks ready (${mb:-?} MB free)."
   fi
@@ -822,12 +838,12 @@ need_space() {
 }
 
 banner() {
-  printf '%sFrame Cord \xc2\xb7 Trolli Tools%s\n' "$ACC" "$RST"
+  tt_head "Frame Cord · Trolli Tools"
   printf '%sDiscord for your Steam Frame%s\n\n' "$DIM" "$RST"
 }
 
 next_steps() {
-  printf '\n%sNext steps%s\n' "$ACC" "$RST"
+  printf '\n'; tt_head "Next steps"
   printf '  1. Open Frame Cord from the app menu (or run: frame-cord).\n'
   printf '  2. Log in with the QR code. Use the Discord app on your phone.\n'
   printf '  3. To stream your game, click Go Live and pick "Headset view (both eyes)".\n'
@@ -1016,7 +1032,7 @@ main() {
   have tar && have sha256sum || die "tar and sha256sum are required."
   case "$mode" in install|from) [ "$yes" = 1 ] || interactive=1 ;; esac
   [ "$interactive" = 0 ] || banner
-  [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || warn "Warning: this is not an ARM64 system; the release is the ARM64 build."
+  [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || warn "This is not an ARM64 system; the release is the ARM64 build."
   case "$mode" in
     install) have curl || die "curl is missing. Install it and run this again."
              have python3 || die "python3 is missing. Install it and run this again."
@@ -1082,13 +1098,13 @@ main() {
     if fetch_self; then
       :
     elif [ ! -x "$SELF_COPY" ]; then
-      warn "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
+      warn "Could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
     fi
   fi
   write_launcher || die "The new launcher failed its syntax check; kept the old one."
   write_entries "$autostart"
   if [ "$interactive" = 1 ]; then
-    ok "Done. Frame Cord is installed."
+    ok "Frame Cord is installed."
     next_steps
   else
     say "Done. Start Frame Cord from the menu or run: $BIN"
