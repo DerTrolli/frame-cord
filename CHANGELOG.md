@@ -10,6 +10,8 @@ Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<
 
 ## 1.7.2-frame.24 (Dec 17, unreleased until merged)
 - Lite (on battery) caps a new Go Live at 480p30 (Lite lever 3). The saved quality is kept and comes back when plugged in; a running stream is never changed.
+- Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
+- Tools (Dec 18 review): `get.sh` installs the probe into `~/.local/share/frame-cord-probe` and no longer wipes an installed Frame Cord; the probe hides the user name everywhere; `try-vesktop.sh` keeps the Discord page's console lines out of the report; installer downloads are https-only and `~/.local/share/frame-cord` is private to your user; the release job is the only CI step that can write.
 
 ## 1.7.2-frame.23 to .15 (Dec 14)
 - .23: overlay call bar stays quiet while Vencord starts; every action logs which path worked.

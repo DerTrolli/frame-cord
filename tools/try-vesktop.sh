@@ -118,6 +118,9 @@ redact() {
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
     sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"
+    # every other whole-word use too (loginctl and ps print the bare name), except the factory default names,
+    # which say nothing about you and would garble "steamos-readonly" and the like
+    case "$u" in steamos|deck) ;; *) sed -i -E "s#\b$u\b#<user>#g" "$REPORT" ;; esac
   fi
   if [ -n "$h" ]; then
     h="$(printf '%s' "$h" | sed 's/[][\.*^$/]/\\&/g')"
@@ -752,13 +755,20 @@ PYV4L2
   wait "$MON_PID" 2>/dev/null
   {
     printf '\n===== Vesktop exited with code %s at %s =====\n' "$rc" "$(date -u '+%H:%M:%S')"
-    printf '\n===== Vesktop log (errors and warnings, last 300 lines) =====\n'
-    grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox|FrameCord' "$LOG" | tail -300
-    printf '\n===== Vesktop log, last 60 lines =====\n'
-    tail -60 "$LOG"
+    # The Discord page's console lines (Chromium "CONSOLE(") can name channels, people and media: they stay out of
+    # the report unless they are our own [FrameCord] lines.
+    printf '\n===== Vesktop log (errors and warnings, last 300 lines, Discord page console left out) =====\n'
+    vlog_public | grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox|FrameCord' | tail -300
+    printf '\n===== Vesktop log, last 60 lines (Discord page console left out) =====\n'
+    vlog_public | tail -60
   } >>"$REPORT"
   redact
   say "Report written to: $REPORT"
+}
+
+# The Vesktop log without the Discord page's console output (see the report step).
+vlog_public() {
+  awk '!/CONSOLE\(/ || /FrameCord/' "$LOG" 2>/dev/null || true
 }
 
 case "${1:-}" in
