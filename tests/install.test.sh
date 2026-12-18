@@ -1224,15 +1224,20 @@ case_check_report() {
   expect "header" has "$OUT" "Paste this into a GitHub issue. Personal data is removed; please look it over first."
   expect "not installed: no ANSI" not_has_ansi "$OUT"
   expect "not installed: nothing created" absent "$BASE"
-  # Installed: exit 0 (a missing hardware encoder is only a warning).
+  # Installed: exit 0. A fake ffmpeg that lists the Frame's encoder keeps this
+  # independent of the machine (CI runners have no ffmpeg in this job).
   fake_install
+  mkdir -p "$T/ffbin"
+  printf '#!/bin/sh\necho " V....D h264_v4l2m2m  V4L2 mem2mem H.264 encoder wrapper"\n' >"$T/ffbin/ffmpeg"
+  chmod +x "$T/ffbin/ffmpeg"
+  PATH="$T/ffbin:$PATH" run_install --check
+  expect "fake ffmpeg: encoder found" has "$OUT" "✓ Hardware encoder (h264_v4l2m2m): found"
   run_install --check
   expect "installed: exit 0" eq "$RC" 0
   expect "shows current and previous" has "$OUT" "✓ Frame Cord version: 1.0.0 (previous: 0.9.0)"
   expect "launcher present" has "$OUT" "✓ Launcher: present"
   expect "kernel line" has "$OUT" "Kernel: $(uname -r)"
   expect "free space line" has "$OUT" "Free space: 5000 MB"
-  expect "encoder line" has "$OUT" "h264_v4l2m2m"
   expect "report saved" test -s "$BASE/check.txt"
   expect "saved copy has the header" has "$BASE/check.txt" "Paste this into a GitHub issue."
   # No ffmpeg: warning only.
