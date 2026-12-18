@@ -1,17 +1,18 @@
 # Status
 
-Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each release is in [CHANGELOG.md](../CHANGELOG.md).
+Last reviewed: 2026-12-18 on branch `claude/project-thread-axt9ch` (app 1.7.2-frame.25, not yet merged; `main` is at frame.23). Each release is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Where we are
 | Area | State |
 | --- | --- |
-| App build (Vesktop v1.7.2 + 29 patches) | Builds and passes every CI check; CI publishes from `app/VERSION`. Latest release: `app-v1.7.2-frame.23` (Dec 14). |
+| App build (Vesktop v1.7.2 + 31 patches; v1.7.2 is still the newest Vesktop tag on Dec 18) | Builds and passes every CI check; CI publishes from `app/VERSION`. Latest release: `app-v1.7.2-frame.23` (Dec 14). |
 | Voice call, mic, speakers, camera | Verified on the Frame (Dec 13). |
 | Go Live of the headset view | Verified on the Frame. Hardware encode (frame.6): full Beat Saber song at 720p30, about 0.7 core instead of 1.1; call plus stream 20.0 W against 17.2 W with the app closed. |
 | Game-only audio | Not verified: the venmic picker did not list a game-only source (suspect: the game's spatializer filter chain). Open. |
 | Power profiles (Auto/Full/Lite) | Built (frame.13/14); frame.24 (draft PR) adds the 480p30 cap for new streams in Lite. Battery detection reads sysfs; the supply names on the Frame were confirmed by the smoke run (`battery=Charging`). Unplugged behaviour not yet checked. |
 | SteamVR overlay, phases 1 and 2 (opt-in) | Built and run on the Frame without crashing the compositor (Dec 14). Interactive checks (pointer, keyboard, call bar, Restart) are still open. See the two device-test lists at the end of this file. |
 | Hands-free mute (fist to face) | `fc-input-probe` ships (frame.22) to decide the design. Not built. |
+| Ready for friends (frame.25) | Built and tested offline: own welcome screen (patch 0031), installer banner, preflight, next steps, `--check` report with redaction, `--version`/`--yes` for the Trolli Tools menu, README for first-time users, third-party notices in the tarball, bug report template. Not yet seen on the Frame: see "Morning device checks" below. |
 | Upstream watch | Weekly `vesktop-bump` workflow; last run Dec 15 found nothing to bump. |
 
 ## Known problems and open questions
@@ -25,6 +26,14 @@ Last reviewed: 2026-12-17 against `main` at `eca3775` (app 1.7.2-frame.23). Each
 ## Required for the v1 beta (user requirements)
 - Full docs: README (screenshots still missing), CONTRIBUTING, ARCHITECTURE, TESTING, CHANGELOG (added Dec 17).
 - Update check on app start with rollback (done), upstream watch (done).
+
+## Morning device checks (frame.25, after merge and release)
+Over SSH first (headless, time-boxed), then one in-headset step at a time:
+1. SSH: `~/.local/share/frame-cord/install.sh --version` prints `installed=1.7.2-frame.24` or older and `available=1.7.2-frame.25`. Then `--check` exit 0, report has no user or host name, no IP, no path with the home folder.
+2. SSH: update with `~/.local/share/frame-cord/install.sh --yes` (no prompts, no banner); `--version` shows frame.25.
+3. SSH, only while Frame Cord is closed (the launcher closes a running instance), with a throwaway profile: `FRAME_CORD_UPDATE=0 XDG_CONFIG_HOME=$(mktemp -d) timeout -s TERM 60 ~/.local/bin/frame-cord` starts and logs the welcome screen without touching the real login (`app.log`).
+4. In the headset (Trolli): with a fresh profile, the welcome screen is readable at arm's length, the toggle and both buttons work with the laser, Start opens Discord with the QR code.
+5. In Konsole on the Frame: the installer's colours look right (orange prefix, green ticks, no red).
 
 ## Next
 1. Interactive overlay checks on the Frame, then drop the opt-in flag if they pass.

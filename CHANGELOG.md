@@ -2,6 +2,12 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 1.7.2-frame.25 (Dec 18, unreleased until merged)
+- Ready to share with friends: Frame Cord's own welcome screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0031).
+- Installer: Trolli Tools colours on a terminal (never red), a banner, a free-space and system preflight, and "Next steps" after install. New `--check` prints a health report with personal data removed, for bug reports; `--version` and `--yes` for the Trolli Tools menu.
+- The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there.
+- README rewritten for people trying Frame Cord for the first time; bug report template.
+
 ## 1.7.2-frame.24 (Dec 17, unreleased until merged)
 - Lite (on battery) caps a new Go Live at 480p30 (Lite lever 3). The saved quality is kept and comes back when plugged in; a running stream is never changed.
 

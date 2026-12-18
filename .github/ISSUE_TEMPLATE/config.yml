@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Trolli Tools (other Steam Frame add-ons)
+    url: https://github.com/DerTrolli/frame-hand-tests
+    about: Hand tracking, gaze select and the one-link Trolli Tools installer live here.

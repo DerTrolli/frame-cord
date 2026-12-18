@@ -6,9 +6,9 @@ name: app
 on:
   push:
     branches: ["**"]
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   workflow_dispatch:
 permissions:
   contents: read

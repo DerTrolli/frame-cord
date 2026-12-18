@@ -1,0 +1,30 @@
+name: Something does not work
+description: Report a problem with Frame Cord on the Steam Frame
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. This repository is public: never paste tokens, passwords, recordings or your Frame's serial number.
+        Run `~/.local/share/frame-cord/install.sh --check` in Konsole first. It removes personal data, but please look it over.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of install.sh --check
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Install or update, Login, Voice or mic, Go Live, Battery or performance, SteamVR dashboard tab, Other]
+    validations:
+      required: true

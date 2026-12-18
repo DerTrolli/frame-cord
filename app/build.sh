@@ -85,10 +85,17 @@ for tb in dist/*-arm64.tar.gz; do
     [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -e "$top/frame-cord" ] || { echo "unexpected tarball layout" >&2; exit 1; }
     install -m 755 "$here/../tools/install.sh" "$top/frame-cord-install.sh"
     install -m 644 "$here/assets/frame-cord.png" "$top/frame-cord.png"   # menu/Steam icon
+    # Licences travel with the app: ours, the third-party list, and Electron's own files.
+    install -m 644 "$here/../LICENSE" "$top/LICENSE.frame-cord.txt"
+    install -m 644 "$here/../THIRD-PARTY-NOTICES.md" "$top/THIRD-PARTY-NOTICES.md"
+    for lic in LICENSE.electron.txt LICENSES.chromium.html; do
+        [ -e "$top/$lic" ] || { echo "$lic missing from the Electron build" >&2; exit 1; }
+    done
     tar -C "$bundle_tmp" --owner=0 --group=0 -czf "$bundle_tmp/new.tar.gz" "$(basename "$top")"
     mv "$bundle_tmp/new.tar.gz" "$tb"
     tar -tzf "$tb" | grep -x "$(basename "$top")/frame-cord-install.sh" >/dev/null || { echo "installer missing from $tb" >&2; exit 1; }
     tar -tzf "$tb" | grep -x "$(basename "$top")/frame-cord.png" >/dev/null || { echo "icon missing from $tb" >&2; exit 1; }
+    tar -tzf "$tb" | grep -x "$(basename "$top")/THIRD-PARTY-NOTICES.md" >/dev/null || { echo "notices missing from $tb" >&2; exit 1; }
 done
 rm -rf "$bundle_tmp"
 
