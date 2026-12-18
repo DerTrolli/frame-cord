@@ -200,7 +200,10 @@ gh_get() {
     [ -n "${FRAME_CORD_TOKEN:-}" ] && printf 'header = "Authorization: Bearer %s"\n' "$FRAME_CORD_TOKEN"
   } >"$cfg"
   # 9>&-: a killed installer must not leave its update lock held by a lingering curl
-  curl -fsSL --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null 9>&-
+  # https only (the token header must never go out in clear), http only for a loopback test server
+  local proto="=https"
+  case "$API" in http://127.0.0.1:*|http://localhost:*) proto="=http,https" ;; esac
+  curl -fsSL --proto "$proto" --proto-redir "$proto" --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null 9>&-
   local rc=$?
   rm -f "$cfg"
   return $rc
@@ -777,6 +780,7 @@ main() {
   fi
 
   mkdir -p "$BASE" "$APPS"
+  chmod 700 "$BASE" 2>/dev/null || true    # app.log can hold Discord page lines: for your user only
   if have flock; then
     exec 9>"$BASE/.lock"
     if [ "$mode" = background ]; then

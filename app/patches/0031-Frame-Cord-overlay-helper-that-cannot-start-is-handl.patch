@@ -1,0 +1,75 @@
+From eade6549a31c45c6b48fc61766b326ce48f0f741 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:38:56 +0000
+Subject: [PATCH] Frame Cord: overlay helper that cannot start is handled, not
+ silently dead
+
+A spawn that fails (missing or non-executable fc-overlay, EAGAIN) emits
+'error' but never 'exit', so the restart and give-up logic never ran and
+the overlay stayed off for the whole session with no hint. Missing or
+not executable now gives up with a clear log line; other spawn errors
+retry with the usual backoff. The overlay is only enabled when the
+helper is executable, not merely present.
+---
+ src/main/frame.ts        | 13 +++++++++++--
+ src/main/frameOverlay.ts | 11 +++++++++++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index aa4739d..2eb5fcf 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -6,7 +6,7 @@
+ 
+ // Frame Cord main process bits that differ from upstream Vesktop.
+ 
+-import { existsSync } from "fs";
++import { accessSync, constants as fsConstants } from "fs";
+ 
+ import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+@@ -32,9 +32,18 @@ export const LEAN = process.env.FRAME_CORD_LEAN ? process.env.FRAME_CORD_LEAN !=
+ export const OVERLAY = overlayEnabled(
+     IS_GAMESCOPE,
+     process.env,
+-    existsSync(overlayHelperPath(process.env, process.execPath))
++    isExecutable(overlayHelperPath(process.env, process.execPath))
+ );
+ 
++function isExecutable(path: string) {
++    try {
++        accessSync(path, fsConstants.X_OK);
++        return true;
++    } catch {
++        return false;
++    }
++}
++
+ export const LEAN_DISABLED_FEATURES = [
+     // keeps an idle renderer process around for faster navigation (~40-80 MB)
+     "SpareRendererForSitePerProcess",
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index 94dbcd9..3a6c765 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -375,6 +375,17 @@ export class FrameOverlay {
+         child.stderr?.on("data", lines);
+         child.on("error", e => {
+             this.log(`helper error: ${String(e)}`);
++            // A spawn that failed (no pid) never emits "exit": handle it here, or the overlay stays dead and silent.
++            if (this.child !== child || child.pid !== undefined) return;
++            this.child = null;
++            this.helperGone();
++            const code = (e as NodeJS.ErrnoException).code;
++            if (code === "ENOENT" || code === "EACCES") {
++                this.gaveUp = true;
++                this.log(`not restarting the helper (${code}: ${this.o.helper} is missing or not executable)`);
++                return;
++            }
++            if (!this.stopping) this.scheduleRestart(null);
+         });
+         child.on("exit", (code, signal) => {
+             if (this.child !== child) return;
+-- 
+2.43.0
+
