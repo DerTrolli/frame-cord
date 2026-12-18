@@ -1,4 +1,4 @@
-From eade6549a31c45c6b48fc61766b326ce48f0f741 Mon Sep 17 00:00:00 2001
+From e71fcd9382dc8ce07adc58abf206fce3518e1ddf Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 02:38:56 +0000
 Subject: [PATCH] Frame Cord: overlay helper that cannot start is handled, not
@@ -49,7 +49,7 @@ index aa4739d..2eb5fcf 100644
      // keeps an idle renderer process around for faster navigation (~40-80 MB)
      "SpareRendererForSitePerProcess",
 diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
-index 94dbcd9..3a6c765 100644
+index 94dbcd9..523a741 100644
 --- a/src/main/frameOverlay.ts
 +++ b/src/main/frameOverlay.ts
 @@ -375,6 +375,17 @@ export class FrameOverlay {
@@ -60,7 +60,7 @@ index 94dbcd9..3a6c765 100644
 +            if (this.child !== child || child.pid !== undefined) return;
 +            this.child = null;
 +            this.helperGone();
-+            const code = (e as NodeJS.ErrnoException).code;
++            const { code } = e as NodeJS.ErrnoException;
 +            if (code === "ENOENT" || code === "EACCES") {
 +                this.gaveUp = true;
 +                this.log(`not restarting the helper (${code}: ${this.o.helper} is missing or not executable)`);

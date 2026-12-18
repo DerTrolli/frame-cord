@@ -118,6 +118,9 @@ redact() {
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
     sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"
+    # every other whole-word use too (loginctl and ps print the bare name), except the factory default names,
+    # which say nothing about you and would garble "steamos-readonly" and the like
+    case "$u" in steamos|deck) ;; *) sed -i -E "s#\b$u\b#<user>#g" "$REPORT" ;; esac
   fi
   if [ -n "$h" ]; then
     h="$(printf '%s' "$h" | sed 's/[][\.*^$/]/\\&/g')"
