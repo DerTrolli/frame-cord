@@ -326,6 +326,10 @@ install_latest() {
       return 0
     fi
   fi
+  if ! need_space; then
+    [ "$mode" = background ] && { log "update check: $NEED_SPACE_MSG"; return 0; }
+    die "$NEED_SPACE_MSG"
+  fi
   say "Downloading version $LATEST_VERSION..."
   log "downloading $LATEST_VERSION (current: ${cur:-none})"
   gh_get "$LATEST_TARBALL_URL" "$tmp/app.tar.gz" "application/octet-stream" 900 \
@@ -765,6 +769,7 @@ do_from() {
     esac
     [ "${#want}" = 64 ] || die "The checksum file $f.sha256 is not valid (need 64 hex digits)."
   fi
+  need_space || die "$NEED_SPACE_MSG"
   install_tarball "$f" "$want" "$ver"
   rm -f "$SKIP_FILE"
 }
@@ -793,18 +798,27 @@ free_mb() {
 }
 
 # Friendly one-line checks before installing. $1 = 1 to chat (interactive), 0 to stay quiet.
+# Low disk space is only reported here; need_space stops right before a download or unpack,
+# so a re-run that only repairs the launcher still works on a nearly full disk.
 preflight() {
   local chat="$1" mb
-  if [ "$chat" = 1 ]; then
-    [ "$(os_field ID)" = steamos ] || dim "Note: this is not SteamOS ($(os_field PRETTY_NAME || true)). Frame Cord is made for the Steam Frame."
-  fi
-  if mb="$(free_mb)"; then
-    [ "$mb" -ge "$MIN_FREE_MB" ] || die "Not enough free space: $mb MB free, $MIN_FREE_MB MB needed. Free some space and run this again."
+  [ "$chat" = 1 ] || return 0
+  [ "$(os_field ID)" = steamos ] || dim "Note: this is not SteamOS ($(os_field PRETTY_NAME || true)). Frame Cord is made for the Steam Frame."
+  if mb="$(free_mb)" && [ "$mb" -lt "$MIN_FREE_MB" ]; then
+    warn "Note: only $mb MB free. A new version needs $MIN_FREE_MB MB."
   else
-    mb="?"
+    ok "System looks ready (${mb:-?} MB free)."
   fi
-  [ "$chat" = 1 ] && ok "System looks ready ($mb MB free)."
   return 0
+}
+
+# need_space: 0 when there is room for a new version (or the free space cannot be read).
+need_space() {
+  local mb
+  mb="$(free_mb)" || return 0
+  [ "$mb" -ge "$MIN_FREE_MB" ] && return 0
+  NEED_SPACE_MSG="Not enough free space: $mb MB free, $MIN_FREE_MB MB needed. Free some space and run this again."
+  return 1
 }
 
 banner() {
@@ -823,6 +837,14 @@ next_steps() {
 # Escape a string for use inside a sed -E regex.
 sed_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|/]/\\&/g'; }
 
+# common_word NAME: true for names that are not personal (default SteamOS names, our own words).
+common_word() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    deck|steamdeck|frame|steamframe|steam|steamos|localhost|linux|user|root|cord|frame-cord) return 0 ;;
+  esac
+  return 1
+}
+
 # Remove personal data from stdin: paths, user and host names, addresses, tokens.
 redact() {
   local home_re user host script=""
@@ -838,24 +860,30 @@ s/[MNO][A-Za-z0-9_-]{23,28}\\.[A-Za-z0-9_-]{6,7}\\.[A-Za-z0-9_-]{27,}/<token>/g
 s/[A-Za-z0-9+=_-]{32,}/<token>/g"
   [ -z "$HOME" ] || script="$script
 s/$home_re/~/g"
-  if [ "${#user}" -ge 2 ]; then
+  # Names only as whole words (not inside paths or words like frame-cord), and never
+  # common words such as "deck" or "frame", which would make the report unreadable.
+  if [ "${#user}" -ge 2 ] && ! common_word "$user"; then
     script="$script
 s#/home/$(sed_escape "$user")\\b#~#g
-s/\\b$(sed_escape "$user")\\b/<user>/gI"
+s/(^|[^[:alnum:]_-])$(sed_escape "$user")([^[:alnum:]_-]|\$)/\\1<user>\\2/gI
+s/(^|[^[:alnum:]_-])$(sed_escape "$user")([^[:alnum:]_-]|\$)/\\1<user>\\2/gI"
   fi
-  if [ "${#host}" -ge 2 ]; then
+  if [ "${#host}" -ge 2 ] && ! common_word "$host"; then
     script="$script
-s/\\b$(sed_escape "$host")\\b/<host>/gI"
+s/(^|[^[:alnum:]_-])$(sed_escape "$host")([^[:alnum:]_-]|\$)/\\1<host>\\2/gI
+s/(^|[^[:alnum:]_-])$(sed_escape "$host")([^[:alnum:]_-]|\$)/\\1<host>\\2/gI"
   fi
   script="$script
 s/\\b[0-9]{17,20}\\b/<id>/g
 s/\\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\\b/<mac>/g
-s/\\b([0-9]{1,3}\\.){3}[0-9]{1,3}\\b/<ip>/g
+s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
+s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
 s/(^|[^[:alnum:]:])(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,7}:([0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})?|::[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})([^[:alnum:]:]|\$)/\\1<ip>\\8/g"
   sed -E "$script"
 }
 
-# do_check: read-only health report. Exit 0 = no problem, 1 = a problem.
+# do_check: read-only health report. Exit 1 = Frame Cord cannot run (not installed, launcher
+# missing, not ARM64); everything else marked "!" is a hint for the reader, exit 0.
 do_check() {
   local report="" problems=0 v prev mb pn vid enc line n f
   addl() { report="$report$*"$'\n'; }
@@ -877,7 +905,8 @@ do_check() {
   pn="$(os_field PRETTY_NAME)"
   vid="$(os_field VERSION_ID)"
   if [ -n "$pn" ]; then good "System: $pn (version $vid)"; else bad "System: unknown (no os-release)"; fi
-  if [ "$(uname -m)" = aarch64 ]; then good "Architecture: aarch64"; else bad "Architecture: $(uname -m) (the release is ARM64)"; fi
+  # FRAME_CORD_TEST_ARCH is for the tests only.
+  if [ "${FRAME_CORD_TEST_ARCH:-$(uname -m)}" = aarch64 ]; then good "Architecture: aarch64"; else bad "Architecture: ${FRAME_CORD_TEST_ARCH:-$(uname -m)} (the release is ARM64)"; problems=1; fi
   good "Kernel: $(uname -r)"
   if mb="$(free_mb)"; then
     if [ "$mb" -ge "$MIN_FREE_MB" ]; then good "Free space: $mb MB"; else bad "Free space: $mb MB (low, $MIN_FREE_MB MB needed)"; fi
@@ -941,14 +970,18 @@ do_check() {
   return "$problems"
 }
 
-# do_version: machine-readable versions for the Trolli Tools menu. Never fails.
+# do_version: machine-readable versions for the Trolli Tools menu. Never fails, and asks
+# GitHub once with a short time limit so a menu never waits long on a bad network.
 do_version() {
   local cur tmp avail=unknown
   cur="$(current_version || true)"
   if have curl && have python3 && tmp="$(mktemp -d)"; then
     CLEAN_DL="$tmp"
     load_token
-    if find_latest "$tmp" 5 2>/dev/null; then avail="$LATEST_VERSION"; fi
+    if gh_get "$API/repos/$REPO/releases/latest" "$tmp/release.json" "application/vnd.github+json" 4 \
+      && parse_release "$tmp/release.json" 2>/dev/null; then
+      avail="$LATEST_VERSION"
+    fi
   fi
   printf 'installed=%s\navailable=%s\n' "${cur:-none}" "$avail"
 }

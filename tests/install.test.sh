@@ -193,7 +193,7 @@ newenv() {
   rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
   mkdir -p "$MOCK/files"
   unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR NO_COLOR FRAME_CORD_NO_COLOR FRAME_CORD_OS_RELEASE
-  export FRAME_CORD_TEST_FREE_MB=5000   # disk-space check must not depend on the test machine
+  export FRAME_CORD_TEST_FREE_MB=5000 FRAME_CORD_TEST_ARCH=aarch64   # disk-space check must not depend on the test machine
   export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
   export PATH="$ROOT/shims:$REAL_PATH"
   export DISPLAY=:99 XDG_CURRENT_DESKTOP=test-desktop; unset WAYLAND_DISPLAY FRAME_CORD_STOP_AFTER
@@ -1171,6 +1171,16 @@ case_preflight() {
   FRAME_CORD_OS_RELEASE="$T/os-other" installed
   expect "other OS: still installs" eq "$RC" 0
   expect "other OS: note names it" has "$OUT" "this is not SteamOS (Some Linux)"
+  # Up to date on a nearly full disk: a repair re-run still works (space is needed only to download).
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, up to date: exit 0" eq "$RC" 0
+  expect "low disk, up to date: says it is low" has "$OUT" "only 100 MB free"
+  expect "low disk, up to date: launcher kept" test -x "$LAUNCHER"
+  # A newer version on a nearly full disk: stops before downloading, current version kept.
+  publish 1.1.0
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, update: exits non-zero" test "$RC" -ne 0
+  expect "low disk, update: still on 1.0.0" eq "$(cur)" 1.0.0
   # Missing tools are named.
   mkdir -p "$T/nobin"
   for t in bash env dirname uname id mktemp tar sha256sum sed head basename; do ln -sf "$(command -v "$t")" "$T/nobin/$t"; done
@@ -1233,6 +1243,10 @@ case_check_report() {
   PATH="$T/noff" "$T/noff/bash" "$INSTALL" --check >"$OUT" 2>&1; RC=$?
   expect "no ffmpeg: still exit 0" eq "$RC" 0
   expect "no ffmpeg: warning" has "$OUT" "! ffmpeg: not found"
+  # Wrong architecture: a problem.
+  FRAME_CORD_TEST_ARCH=x86_64 run_install --check
+  expect "x86_64: exit 1" eq "$RC" 1
+  expect "x86_64: reported" has "$OUT" "! Architecture: x86_64"
   # Launcher missing: a problem.
   rm -f "$LAUNCHER"
   run_install --check
@@ -1274,6 +1288,7 @@ case_check_redaction() {
 2026-12-18 10:11:17 gho_abcdefghijklmnopqrstuvwxyz0123456789 and 0123456789abcdef0123456789abcdef01234567
 2026-12-18 10:11:18 discord $fake_discord
 2026-12-18 10:11:14 renderer: channel 1234567890123456789 user 987654321098765432
+2026-12-18 10:11:19 chromium 120.0.6099.109 and frame-cord and Frame Cord
 LOG
   printf 'app log for %s at %s, ip 10.1.2.3\n' "$HOME" "$host" >"$BASE/app.log"
   FRAME_CORD_TOKEN="$TOKEN" FRAME_CORD_API="http://192.168.1.50:8080" run_install --check
@@ -1290,6 +1305,8 @@ LOG
     expect "IPv6 short form gone ($(basename "$f"))" not_has "$f" "2001:db8"
     expect "MAC gone ($(basename "$f"))" not_has "$f" "aa:bb:cc"
     expect "MAC with dashes gone ($(basename "$f"))" not_has "$f" "AA-BB-CC"
+    expect "version numbers kept ($(basename "$f"))" has "$f" "120.0.6099.109"
+    expect "our own name kept ($(basename "$f"))" has "$f" "frame-cord and Frame Cord"
     expect "Discord ids gone ($(basename "$f"))" not_has "$f" "1234567890123456789"
     expect "ghp token gone ($(basename "$f"))" not_has "$f" "ghp_"
     expect "github_pat token gone ($(basename "$f"))" not_has "$f" "github_pat_"
