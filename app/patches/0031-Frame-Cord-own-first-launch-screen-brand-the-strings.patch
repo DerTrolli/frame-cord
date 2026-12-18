@@ -1,0 +1,698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:31:44 +0000
+Subject: [PATCH] Frame Cord: own first-launch screen, brand the strings
+ a friend sees
+
+The first start shows a Frame Cord welcome screen (Trolli Tools style) instead of
+Vesktop's generic form. The installer owns autostart, gamescope has no tray and the
+branch stays stable, so the only choice left is Rich Presence (default off).
+firstLaunch.ts no longer enables autostart or imports Vencord settings.
+Splash, updater, Steam Input dialog, reset dialog, settings texts and CLI text now
+say Frame Cord. Credits and the about page still name Vesktop as the base.
+---
+ src/main/cli.ts                               |   6 +-
+ src/main/firstLaunch.ts                       |  41 +--
+ src/main/keybinds/portal.ts                   |   2 +-
+ src/main/utils/clearData.ts                   |   4 +-
+ src/main/utils/steamOS.ts                     |   4 +-
+ .../components/SimpleErrorBoundary.tsx        |   2 +-
+ .../components/settings/AutoStartToggle.tsx   |   4 +-
+ .../components/settings/DeveloperOptions.tsx  |   2 +-
+ .../settings/OutdatedVesktopWarning.tsx       |   2 +-
+ src/renderer/components/settings/Settings.tsx |  14 +-
+ .../settings/WindowsTransparencyControls.tsx  |   2 +-
+ .../globalShortcuts/ShortcutSettings.tsx      |   2 +-
+ static/views/first-launch.html                | 250 +++++++++++-------
+ static/views/splash.html                      |   2 +-
+ static/views/updater/index.html               |   6 +-
+ 15 files changed, 184 insertions(+), 159 deletions(-)
+
+diff --git a/src/main/cli.ts b/src/main/cli.ts
+index 70e95af..d939d19 100644
+--- a/src/main/cli.ts
++++ b/src/main/cli.ts
+@@ -71,7 +71,7 @@ const extraOptions = {
+     "ozone-platform": {
+         hidden: process.platform !== "linux",
+         type: "string",
+-        description: "Whether to run Vesktop in Wayland or X11 (XWayland)",
++        description: "Whether to run Frame Cord in Wayland or X11 (XWayland)",
+         options: ["x11", "wayland"]
+     }
+ } satisfies Record<string, Option>;
+@@ -91,13 +91,13 @@ export function checkCommandLineForHelpOrVersion() {
+     const { help, version } = CommandLine.values;
+ 
+     if (version) {
+-        console.log(`Vesktop v${app.getVersion()}`);
++        console.log(`Frame Cord v${app.getVersion()}`);
+         app.exit(0);
+     }
+ 
+     if (help) {
+         const base = stripIndent`
+-            Vesktop v${app.getVersion()}
++            Frame Cord v${app.getVersion()}
+ 
+             Usage: ${basename(process.execPath)} [options] [url]
+ 
+diff --git a/src/main/firstLaunch.ts b/src/main/firstLaunch.ts
+index bc71dd7..c23a021 100644
+--- a/src/main/firstLaunch.ts
++++ b/src/main/firstLaunch.ts
+@@ -4,25 +4,18 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-import { copyFileSync, mkdirSync, readdirSync } from "fs";
+-import { join } from "path";
+-
+ import { app } from "electron";
+ import { BrowserWindow } from "electron/main";
+ import { SplashProps } from "shared/browserWinProperties";
+ 
+-import { autoStart } from "./autoStart";
+-import { DATA_DIR } from "./constants";
+ import { createWindows } from "./mainWindow";
+ import { Settings, State } from "./settings";
+ import { makeLinksOpenExternally } from "./utils/makeLinksOpenExternally";
+ import { loadView } from "./vesktopStatic";
+ 
++// Frame Cord: the only choice here is Rich Presence. The installer owns autostart,
++// gamescope has no tray, the branch stays stable and there is nothing to import.
+ interface Data {
+-    discordBranch: "stable" | "canary" | "ptb";
+-    minimizeToTray?: "on";
+-    autoStart?: "on";
+-    importSettings?: "on";
+     richPresence?: "on";
+ }
+ 
+@@ -32,8 +25,9 @@ export function createFirstLaunchTour() {
+         transparent: false,
+         frame: true,
+         autoHideMenuBar: true,
+-        height: 550,
+-        width: 600
++        height: 620,
++        width: 720,
++        useContentSize: true
+     });
+ 
+     makeLinksOpenExternally(win);
+@@ -46,31 +40,10 @@ export function createFirstLaunchTour() {
+         const data = JSON.parse(msg.slice(5)) as Data;
+ 
+         State.store.firstLaunch = false;
+-        Settings.store.discordBranch = data.discordBranch;
+-        Settings.store.minimizeToTray = !!data.minimizeToTray;
++        Settings.store.discordBranch = "stable";
++        Settings.store.minimizeToTray = false;
+         Settings.store.arRPC = !!data.richPresence;
+ 
+-        if (data.autoStart) autoStart.enable();
+-
+-        if (data.importSettings) {
+-            const from = join(app.getPath("userData"), "..", "Vencord", "settings");
+-            const to = join(DATA_DIR, "settings");
+-            try {
+-                const files = readdirSync(from);
+-                mkdirSync(to, { recursive: true });
+-
+-                for (const file of files) {
+-                    copyFileSync(join(from, file), join(to, file));
+-                }
+-            } catch (e) {
+-                if (e instanceof Error && "code" in e && e.code === "ENOENT") {
+-                    console.log("No Vencord settings found to import.");
+-                } else {
+-                    console.error("Failed to import Vencord settings:", e);
+-                }
+-            }
+-        }
+-
+         win.close();
+ 
+         createWindows();
+diff --git a/src/main/keybinds/portal.ts b/src/main/keybinds/portal.ts
+index e4c8ab0..bcd0527 100644
+--- a/src/main/keybinds/portal.ts
++++ b/src/main/keybinds/portal.ts
+@@ -81,5 +81,5 @@ export function configurePortalShortcuts() {
+     if ((status.portalVersion ?? 0) >= 2) return session?.configureShortcuts();
+ 
+     if (IS_GNOME && !openGnomeAppSettings())
+-        setStatus({ ...status, error: "Failed to open GNOME Settings. Find Vesktop under Apps instead" });
++        setStatus({ ...status, error: "Failed to open GNOME Settings. Find Frame Cord under Apps instead" });
+ }
+diff --git a/src/main/utils/clearData.ts b/src/main/utils/clearData.ts
+index 2be6cdd..96962ce 100644
+--- a/src/main/utils/clearData.ts
++++ b/src/main/utils/clearData.ts
+@@ -13,8 +13,8 @@ import { relaunch } from "./relaunch";
+ 
+ export async function clearData(win: BrowserWindow) {
+     const { response } = await dialog.showMessageBox(win, {
+-        message: "Are you sure you want to reset Vesktop?",
+-        detail: "This will log you out, clear caches and reset all your settings!\n\nVesktop will automatically restart after this operation.",
++        message: "Are you sure you want to reset Frame Cord?",
++        detail: "This will log you out, clear caches and reset all your settings!\n\nFrame Cord will automatically restart after this operation.",
+         buttons: ["Yes", "No"],
+         cancelId: MessageBoxChoice.Cancel,
+         defaultId: MessageBoxChoice.Default,
+diff --git a/src/main/utils/steamOS.ts b/src/main/utils/steamOS.ts
+index 3cd90c3..777340c 100644
+--- a/src/main/utils/steamOS.ts
++++ b/src/main/utils/steamOS.ts
+@@ -79,8 +79,8 @@ export async function askToApplySteamLayout(win: BrowserWindow) {
+ 
+     // Touch screen breaks in some menus when native touch mode is enabled on latest SteamOS beta, remove most of the update specific text once that's fixed.
+     const { response } = await dialog.showMessageBox(win, {
+-        message: `${update ? "Update" : "Apply"} Vesktop Steam Input Layout?`,
+-        detail: `Would you like to ${update ? "Update" : "Apply"} Vesktop's recommended Steam Deck controller settings?
++        message: `${update ? "Update" : "Apply"} Frame Cord Steam Input Layout?`,
++        detail: `Would you like to ${update ? "Update" : "Apply"} Frame Cord's recommended Steam Deck controller settings?
+ ${update ? "Click yes using the touchpad" : "Tap yes"}, then press the X button or tap Apply Layout to confirm.${
+             update ? " Doing so will undo any customizations you have made." : ""
+         }
+diff --git a/src/renderer/components/SimpleErrorBoundary.tsx b/src/renderer/components/SimpleErrorBoundary.tsx
+index 4864700..6cea22c 100644
+--- a/src/renderer/components/SimpleErrorBoundary.tsx
++++ b/src/renderer/components/SimpleErrorBoundary.tsx
+@@ -32,7 +32,7 @@ function Fallback() {
+         <Card variant="danger">
+             <Heading tag="h4">Something went wrong.</Heading>
+             <Paragraph>
+-                Please make sure Vencord and Vesktop are fully up to date. You can get help in our{" "}
++                Please make sure Vencord and Frame Cord are fully up to date. You can get help in our{" "}
+                 <TextButton variant="link" onClick={openSupportChannel}>
+                     Support Channel
+                 </TextButton>
+diff --git a/src/renderer/components/settings/AutoStartToggle.tsx b/src/renderer/components/settings/AutoStartToggle.tsx
+index a8ff5d9..6d6ab9a 100644
+--- a/src/renderer/components/settings/AutoStartToggle.tsx
++++ b/src/renderer/components/settings/AutoStartToggle.tsx
+@@ -16,7 +16,7 @@ export const AutoStartToggle: SettingsComponent = ({ settings }) => {
+         <>
+             <VesktopSettingsSwitch
+                 title="Start With System"
+-                description="Automatically start Vesktop on computer start-up"
++                description="Automatically start Frame Cord on computer start-up"
+                 value={autoStartEnabled}
+                 onChange={async v => {
+                     await VesktopNative.autostart[v ? "enable" : "disable"]();
+@@ -26,7 +26,7 @@ export const AutoStartToggle: SettingsComponent = ({ settings }) => {
+ 
+             <VesktopSettingsSwitch
+                 title="Auto Start Minimized"
+-                description={"Start Vesktop minimized when starting with system"}
++                description={"Start Frame Cord minimized when starting with system"}
+                 value={settings.autoStartMinimized}
+                 onChange={v => (settings.autoStartMinimized = v)}
+                 disabled={!autoStartEnabled}
+diff --git a/src/renderer/components/settings/DeveloperOptions.tsx b/src/renderer/components/settings/DeveloperOptions.tsx
+index 70a48cd..4687ee7 100644
+--- a/src/renderer/components/settings/DeveloperOptions.tsx
++++ b/src/renderer/components/settings/DeveloperOptions.tsx
+@@ -17,7 +17,7 @@ export const DeveloperOptionsButton: SettingsComponent = ({ settings }) => {
+ 
+ function openDeveloperOptionsModal(settings: Settings) {
+     openModal(props => (
+-        <Modal {...props} size="lg" title="Vesktop Developer Options">
++        <Modal {...props} size="lg" title="Frame Cord Developer Options">
+             <Heading tag="h4">Vencord Location</Heading>
+             <VencordLocationPicker settings={settings} />
+ 
+diff --git a/src/renderer/components/settings/OutdatedVesktopWarning.tsx b/src/renderer/components/settings/OutdatedVesktopWarning.tsx
+index bb8cb3f..174b839 100644
+--- a/src/renderer/components/settings/OutdatedVesktopWarning.tsx
++++ b/src/renderer/components/settings/OutdatedVesktopWarning.tsx
+@@ -16,7 +16,7 @@ export function OutdatedVesktopWarning() {
+ 
+     return (
+         <Card variant="warning" className={cl("updater-card")}>
+-            <Heading tag="h4">Your Vesktop is outdated!</Heading>
++            <Heading tag="h4">Your Frame Cord is outdated!</Heading>
+             <Paragraph>Staying up to date is important for security and stability.</Paragraph>
+ 
+             <Button onClick={() => VesktopNative.app.openUpdater()} variant="secondary">
+diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
+index 6e7d34e..9f9fc20 100644
+--- a/src/renderer/components/settings/Settings.tsx
++++ b/src/renderer/components/settings/Settings.tsx
+@@ -69,7 +69,7 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         {
+             key: "staticTitle",
+             title: "Static Title",
+-            description: 'Makes the window title "Vesktop" instead of changing to the current page'
++            description: 'Makes the window title "Frame Cord" instead of changing to the current page'
+         },
+         {
+             key: "enableMenu",
+@@ -93,7 +93,7 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+             key: "enableSplashScreen",
+             title: "Enable Splash Screen",
+             description:
+-                "Shows a small splash screen while Vesktop is loading. Disabling this option will show the main window earlier while it's still loading."
++                "Shows a small splash screen while Frame Cord is loading. Disabling this option will show the main window earlier while it's still loading."
+         },
+         {
+             key: "splashTheming",
+@@ -107,13 +107,13 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         {
+             key: "tray",
+             title: "Tray Icon",
+-            description: "Add a tray icon for Vesktop",
++            description: "Add a tray icon for Frame Cord",
+             invisible: () => isMac
+         },
+         {
+             key: "minimizeToTray",
+             title: "Minimize to tray",
+-            description: "Hitting X will make Vesktop minimize to the tray instead of closing",
++            description: "Hitting X will make Frame Cord minimize to the tray instead of closing",
+             invisible: () => isMac,
+             disabled: () => !Settings.store.tray
+         },
+@@ -146,13 +146,13 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         {
+             key: "arRPC",
+             title: "Rich Presence",
+-            description: "Lets games and apps connect to Vesktop for Rich Presence and game detection"
++            description: "Lets games and apps connect to Frame Cord for Rich Presence and game detection"
+         },
+ 
+         {
+             key: "openLinksWithElectron",
+             title: "Open Links in app (experimental)",
+-            description: "Opens links in a new Vesktop window instead of your web browser"
++            description: "Opens links in a new Frame Cord window instead of your web browser"
+         },
+ 
+         WebRTCIPHandlingPolicyPicker
+@@ -211,6 +211,6 @@ export default ErrorBoundary.wrap(
+     },
+     {
+         message:
+-            "Failed to render the Vesktop Settings tab. If this issue persists, try to right click the Vesktop tray icon, then click 'Repair Vencord'. And make sure your Vesktop is up to date."
++            "Failed to render the Frame Cord Settings tab. If this issue persists, try to right click the Frame Cord tray icon, then click 'Repair Vencord'. And make sure your Frame Cord is up to date."
+     }
+ );
+diff --git a/src/renderer/components/settings/WindowsTransparencyControls.tsx b/src/renderer/components/settings/WindowsTransparencyControls.tsx
+index a974960..868f453 100644
+--- a/src/renderer/components/settings/WindowsTransparencyControls.tsx
++++ b/src/renderer/components/settings/WindowsTransparencyControls.tsx
+@@ -38,7 +38,7 @@ export const WindowsTransparencyControls: SettingsComponent = ({ settings }) =>
+                         },
+                         { label: "Tabbed (variant of Mica with stronger background tinting)", value: "tabbed" },
+                         {
+-                            label: "Acrylic (blurs the window behind Vesktop for a translucent background)",
++                            label: "Acrylic (blurs the window behind Frame Cord for a translucent background)",
+                             value: "acrylic"
+                         }
+                     ]}
+diff --git a/src/renderer/globalShortcuts/ShortcutSettings.tsx b/src/renderer/globalShortcuts/ShortcutSettings.tsx
+index 2fc1785..097e020 100644
+--- a/src/renderer/globalShortcuts/ShortcutSettings.tsx
++++ b/src/renderer/globalShortcuts/ShortcutSettings.tsx
+@@ -180,7 +180,7 @@ function PortalKeybinds({ status }: { status: KeybindStatus }) {
+         <>
+             <FormSwitch
+                 title="Enable global shortcuts"
+-                description="Registers Vesktop's actions with your desktop environment, which lets you assign shortcuts to them. Your system may ask you to set them up."
++                description="Registers Frame Cord's actions with your desktop environment, which lets you assign shortcuts to them. Your system may ask you to set them up."
+                 value={!!settings.globalShortcutsPortal}
+                 onChange={v => (settings.globalShortcutsPortal = v)}
+                 hideBorder
+diff --git a/static/views/first-launch.html b/static/views/first-launch.html
+index 3fc035f..203eec4 100644
+--- a/static/views/first-launch.html
++++ b/static/views/first-launch.html
+@@ -1,171 +1,223 @@
+ <!doctype html>
++<!--
++    Frame Cord, Discord for the Steam Frame (based on Vesktop)
++    SPDX-License-Identifier: GPL-3.0-or-later
++    Trolli Tools style: dark, one accent colour, big text for reading in VR.
++-->
+ <meta charset="utf-8" />
+ 
+ <head>
+-    <title>Vesktop Setup</title>
+-
+-    <link rel="stylesheet" href="./common.css" type="text/css" />
++    <title>Frame Cord Setup</title>
+ 
+     <style>
+-        body {
+-            height: 100vh;
+-
+-            padding: 1.5em;
+-            padding-bottom: 1em;
++        :root {
++            --bg: rgb(22, 24, 30);
++            --card: rgb(46, 50, 60);
++            --line: rgb(70, 75, 88);
++            --text: rgb(242, 243, 246);
++            --dim: rgb(160, 165, 178);
++            --accent: rgb(255, 153, 51);
++            --green: rgb(62, 168, 104);
++            --ink: rgb(22, 24, 30);
++        }
+ 
+-            border: 1px solid var(--fg-semi-trans);
+-            border-top: none;
+-            display: flex;
+-            flex-direction: column;
++        * {
+             box-sizing: border-box;
+         }
+ 
+-        select {
++        html,
++        body {
++            margin: 0;
++            height: 100%;
+             background: var(--bg);
+-            color: var(--fg);
+-            padding: 0.3em;
+-            margin: -0.3em;
+-            border-radius: 6px;
++            color: var(--text);
++            font-family: Inter, system-ui, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
++            overflow: hidden;
++        }
++
++        body {
++            display: flex;
++            flex-direction: column;
++            padding: 28px 36px 16px;
+         }
+ 
+         h1 {
+-            margin: 0.4em 0 0;
++            margin: 0;
++            font-size: 44px;
++            font-weight: 600;
++            line-height: 1.15;
+         }
+ 
+-        p {
+-            margin: 1em 0 2em;
++        .lead {
++            margin: 4px 0 16px;
++            font-size: 30px;
++            color: var(--dim);
+         }
+ 
+-        form {
+-            display: grid;
+-            gap: 1em;
++        ul {
+             margin: 0;
++            padding: 0;
++            list-style: none;
++            display: grid;
++            gap: 10px;
++            font-size: 28px;
++            line-height: 1.25;
+         }
+ 
+-        label {
+-            position: relative;
++        li {
+             display: flex;
+-            justify-content: space-between;
++            gap: 14px;
+         }
+ 
+-        label:has(input[type="checkbox"]),
+-        select {
+-            cursor: pointer;
++        li::before {
++            content: "";
++            flex: none;
++            width: 12px;
++            height: 12px;
++            margin-top: 12px;
++            border-radius: 50%;
++            background: var(--accent);
+         }
+ 
+-        label:not(:last-child)::after {
+-            content: "";
+-            position: absolute;
+-            bottom: -10px;
+-            width: 100%;
+-            height: 1px;
+-            background-color: var(--fg-secondary);
+-            opacity: 0.5;
++        label {
++            display: flex;
++            align-items: center;
++            gap: 16px;
++            margin-top: 18px;
++            padding: 12px 16px;
++            border-radius: 16px;
++            background: var(--card);
++            font-size: 30px;
++            font-weight: 600;
++            cursor: pointer;
+         }
+ 
+         label div {
+-            display: grid;
+-            gap: 0.2em;
++            flex: 1;
+         }
+ 
+-        label h2 {
++        .hint {
++            display: block;
++            margin-top: 2px;
++            font-size: 28px;
++            font-weight: 400;
++            color: var(--dim);
++        }
++
++        input[type="checkbox"] {
++            appearance: none;
++            flex: none;
++            width: 72px;
++            height: 40px;
+             margin: 0;
+-            font-weight: normal;
+-            font-size: 1.1rem;
+-            line-height: 1rem;
++            border-radius: 20px;
++            background: var(--line);
++            position: relative;
++            cursor: pointer;
++            transition: background 150ms;
+         }
+ 
+-        label span {
+-            font-size: 0.9rem;
+-            font-weight: 400;
+-            color: var(--fg-secondary);
++        input[type="checkbox"]::after {
++            content: "";
++            position: absolute;
++            top: 4px;
++            left: 4px;
++            width: 32px;
++            height: 32px;
++            border-radius: 50%;
++            background: var(--text);
++            transition: transform 150ms;
++        }
++
++        input[type="checkbox"]:checked {
++            background: var(--green);
++        }
++
++        input[type="checkbox"]:checked::after {
++            transform: translateX(32px);
++            background: var(--ink);
+         }
+ 
+         #buttons {
+             display: flex;
+-            justify-content: end;
+-            gap: 0.5em;
++            justify-content: flex-end;
++            gap: 14px;
+             margin-top: auto;
+         }
+ 
+         button {
+-            padding: 0.6em;
+-            background: red;
+-            color: white;
+-            border-radius: 6px;
++            min-width: 150px;
++            padding: 12px 28px;
+             border: none;
++            border-radius: 16px;
++            font: inherit;
++            font-size: 30px;
++            font-weight: 600;
+             cursor: pointer;
+-            transition: 200ms filter;
++        }
++
++        #submit {
++            background: var(--accent);
++            color: var(--ink);
++        }
++
++        #cancel {
++            background: var(--card);
++            color: var(--text);
+         }
+ 
+         button:hover {
+-            filter: brightness(0.8);
++            filter: brightness(1.1);
+         }
+ 
+-        #submit {
+-            background: green;
++        button:focus-visible,
++        input:focus-visible {
++            outline: 4px solid var(--text);
++            outline-offset: 2px;
++        }
++
++        footer {
++            margin-top: 10px;
++            text-align: center;
++            font-size: 20px;
++            color: var(--dim);
+         }
+     </style>
+ </head>
+ 
+ <body>
+-    <h1>Welcome to Vesktop</h1>
+-    <p>Let's customise your experience!</p>
++    <h1>Welcome to Frame Cord</h1>
++    <p class="lead">Discord for your Steam Frame.</p>
+ 
+-    <form>
+-        <label>
+-            <h2>Discord Branch</h2>
+-            <select name="discordBranch">
+-                <option value="stable">stable</option>
+-                <option value="canary">canary</option>
+-                <option value="ptb">ptb</option>
+-            </select>
+-        </label>
+-
+-        <label>
+-            <div>
+-                <h2>Start with System</h2>
+-                <span>Automatically open Vesktop when your computer starts</span>
+-            </div>
+-            <input type="checkbox" name="autoStart" />
+-        </label>
+-
+-        <label>
+-            <div>
+-                <h2>Rich Presence</h2>
+-                <span>Enable Rich presence (game activity)</span>
+-            </div>
+-            <input type="checkbox" name="richPresence" checked />
+-        </label>
+-
+-        <label>
+-            <div>
+-                <h2>Import Settings</h2>
+-                <span>Import Settings from existing Vencord install (if found)</span>
+-            </div>
+-            <input type="checkbox" name="importSettings" checked />
+-        </label>
++    <ul>
++        <li>Log in with the QR code. Scan it with the Discord app on your phone.</li>
++        <li>To stream your game, Go Live and pick Headset view.</li>
++        <li>Updates install by themselves.</li>
++    </ul>
+ 
++    <form>
+         <label>
+             <div>
+-                <h2>Minimise to Tray</h2>
+-                <span>Minimise to Tray when closing</span>
++                Show what you play (Rich Presence)
++                <span class="hint">Off saves battery.</span>
+             </div>
+-            <input type="checkbox" name="minimizeToTray" checked />
++            <input type="checkbox" name="richPresence" />
+         </label>
+     </form>
++
+     <div id="buttons">
+-        <button id="cancel">Quit</button>
+-        <button id="submit">Submit</button>
++        <button id="cancel" type="button">Quit</button>
++        <button id="submit" type="button">Start</button>
+     </div>
++
++    <footer>Trolli Tools · based on Vesktop</footer>
+ </body>
+ 
+ <script>
+     cancel.onclick = () => console.info("cancel");
+     submit.onclick = e => {
+         const form = document.querySelector("form");
+-        const formData = new FormData(form);
+-        const data = Object.fromEntries(formData.entries());
++        const data = Object.fromEntries(new FormData(form).entries());
+         console.info("form:" + JSON.stringify(data));
+         e.preventDefault();
+     };
+diff --git a/static/views/splash.html b/static/views/splash.html
+index 0857366..e5fbb1b 100644
+--- a/static/views/splash.html
++++ b/static/views/splash.html
+@@ -58,7 +58,7 @@
+ <body>
+     <div class="wrapper">
+         <img draggable="false" src="vesktop://assets/splash" alt="" role="presentation" />
+-        <p>Loading Vesktop...</p>
++        <p>Loading Frame Cord...</p>
+         <p class="message"></p>
+     </div>
+ </body>
+diff --git a/static/views/updater/index.html b/static/views/updater/index.html
+index a25c863..b579c2e 100644
+--- a/static/views/updater/index.html
++++ b/static/views/updater/index.html
+@@ -2,7 +2,7 @@
+ <meta charset="utf-8" />
+ 
+ <head>
+-    <title>Vesktop Updater</title>
++    <title>Frame Cord Updater</title>
+     <meta
+         http-equiv="Content-Security-Policy"
+         content="
+@@ -43,7 +43,7 @@
+         <h2>Downloading Update</h2>
+         <p>
+             Please wait while the update is being downloaded. Once the update finished downloading, it will
+-            automatically install and Vesktop will restart.
++            automatically install and Frame Cord will restart.
+         </p>
+ 
+         <p id="linux-note" class="hidden">
+@@ -57,7 +57,7 @@
+ 
+     <dialog id="installing-dialog" closedby="none">
+         <h2>Installing Update</h2>
+-        <p>Please wait while the update is being installed. Vesktop will restart shortly.</p>
++        <p>Please wait while the update is being installed. Frame Cord will restart shortly.</p>
+ 
+         <div class="spinner-wrapper">
+             <div class="spinner"></div>
