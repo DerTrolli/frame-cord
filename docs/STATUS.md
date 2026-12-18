@@ -12,7 +12,7 @@ Last reviewed: 2026-12-18 on branch `claude/project-thread-axt9ch` (app 1.7.2-fr
 | Power profiles (Auto/Full/Lite) | Built (frame.13/14); frame.24 (draft PR) adds the 480p30 cap for new streams in Lite. Battery detection reads sysfs; the supply names on the Frame were confirmed by the smoke run (`battery=Charging`). Unplugged behaviour not yet checked. |
 | SteamVR overlay, phases 1 and 2 (opt-in) | Built and run on the Frame without crashing the compositor (Dec 14). Interactive checks (pointer, keyboard, call bar, Restart) are still open. See the two device-test lists at the end of this file. |
 | Hands-free mute (fist to face) | `fc-input-probe` ships (frame.22) to decide the design. Not built. |
-| Ready for friends (frame.25) | Built and tested offline: own welcome screen (patch 0031), installer banner, preflight, next steps, `--check` report with redaction, `--version`/`--yes` for the Trolli Tools menu, README for first-time users, third-party notices in the tarball, bug report template. Not yet seen on the Frame: see "Morning device checks" below. |
+| Ready for friends (frame.25) | Built and tested offline: own welcome screen (patch 0032), installer banner, preflight, next steps, `--check` report with redaction, `--version`/`--yes` for the Trolli Tools menu, README for first-time users, third-party notices in the tarball, bug report template. Not yet seen on the Frame: see "Morning device checks" below. |
 | Upstream watch | Weekly `vesktop-bump` workflow; last run Dec 15 found nothing to bump. |
 
 ## Known problems and open questions
