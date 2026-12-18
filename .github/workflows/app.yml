@@ -6,9 +6,9 @@ name: app
 on:
   push:
     branches: ["**"]
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,10 +35,13 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
+    # Read-only: this job runs upstream install scripts. Only the small release job below can write.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -61,14 +64,29 @@ jobs:
             app/out/*.tar.gz
             app/out/*.sha256
           if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: app/VERSION
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frame-cord-app
+          path: app/out
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="app-v$(cat app/VERSION)"
-          if gh release view "$tag" >/dev/null 2>&1; then
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; bump app/VERSION to publish a new one."
             exit 0
           fi
-          gh release create "$tag" app/out/*.tar.gz app/out/*.sha256 \
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" app/out/*.tar.gz app/out/*.sha256 \
             --target "$GITHUB_SHA" --title "Frame Cord app ${tag#app-v}" --generate-notes

@@ -192,7 +192,8 @@ newenv() {
   mkdir -p "$HOME" "$TMPDIR"
   rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
   mkdir -p "$MOCK/files"
-  unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR
+  unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR NO_COLOR FRAME_CORD_NO_COLOR FRAME_CORD_OS_RELEASE
+  export FRAME_CORD_TEST_FREE_MB=5000 FRAME_CORD_TEST_ARCH=aarch64   # disk-space check must not depend on the test machine
   export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
   export PATH="$ROOT/shims:$REAL_PATH"
   export DISPLAY=:99 XDG_CURRENT_DESKTOP=test-desktop; unset WAYLAND_DISPLAY FRAME_CORD_STOP_AFTER
@@ -440,7 +441,7 @@ case_reinstall_from() {
   rm -f "$T/dl/frame-cord-3.0.0-arm64.tar.gz.sha256"
   run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
   expect "no sidecar: ok" eq "$RC" 0
-  expect "no sidecar: warns" has "$OUT" "no checksum"
+  expect "no sidecar: warns" has "$OUT" "No checksum"
   # Different version keeps the old one as previous.
   mktar 3.1.0 "$T/dl"
   run_install --from "$T/dl/frame-cord-3.1.0-arm64.tar.gz"
@@ -1111,6 +1112,240 @@ case_icon_and_entries() {
   expect "remove deletes the icon" absent "$icon"
 }
 
+
+# True if file $1 contains an ANSI escape.
+has_ansi() { grep -q "$(printf '\033')" "$1"; }
+
+case_style_and_banner() {
+  publish 1.0.0
+  installed
+  expect "install exits 0" eq "$RC" 0
+  expect "no ANSI codes when not a TTY" not_has_ansi "$OUT"
+  expect "banner line 1" has "$OUT" "Frame Cord · Trolli Tools"
+  expect "banner line 2" has "$OUT" "Discord for your Steam Frame"
+  expect "success line says Done" has "$OUT" "Done: Installed version 1.0.0."
+  expect "next steps block" has "$OUT" "Next steps"
+  expect "next steps: open from menu" has "$OUT" "Open Frame Cord from the app menu (or run: frame-cord)"
+  expect "next steps: QR login" has "$OUT" "Log in with the QR code. Use the Discord app on your phone."
+  expect "next steps: headset view" has "$OUT" 'pick "Headset view (both eyes)"'
+  expect "next steps: check hint" has "$OUT" "Problems? Run: ~/.local/share/frame-cord/install.sh --check"
+  NO_COLOR=1 installed
+  expect "NO_COLOR: no ANSI codes" not_has_ansi "$OUT"
+  # Colour on a real terminal (pty): accent prefix, green check; off with NO_COLOR / FRAME_CORD_NO_COLOR=1.
+  pty() { # pty OUTFILE ENV... : run --help-free "--from"-less check under a pty
+    local o="$1"; shift
+    env "$@" python3 -I -c '
+import os, pty, sys
+out = open(sys.argv[1], "wb")
+def rd(fd):
+    d = os.read(fd, 4096)
+    out.write(d)
+    return d
+os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
+pty.spawn(["bash", sys.argv[2], "--check"], rd)
+' "$o" "$INSTALL" </dev/null >/dev/null 2>&1
+  }
+  pty "$T/pty1"
+  expect "TTY: accent colour used" has "$T/pty1" "$(printf '\033[38;2;255;153;51m')"
+  expect "TTY: green used" has "$T/pty1" "$(printf '\033[38;2;62;168;104m')"
+  expect "TTY: never red" not_has "$T/pty1" "$(printf '\033[1;31m')"
+  pty "$T/pty2" NO_COLOR=1
+  expect "TTY + NO_COLOR: plain" not_has_ansi "$T/pty2"
+  pty "$T/pty3" FRAME_CORD_NO_COLOR=1
+  expect "TTY + FRAME_CORD_NO_COLOR=1: plain" not_has_ansi "$T/pty3"
+}
+not_has_ansi() { ! has_ansi "$1"; }
+
+case_preflight() {
+  publish 1.0.0
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk: exits non-zero" test "$RC" -ne 0
+  expect "low disk: friendly message" has "$OUT" "Not enough free space: 100 MB free, 600 MB needed"
+  expect "low disk: nothing installed" absent "$APPS/current"
+  expect "low disk: no launcher" absent "$LAUNCHER"
+  # SteamOS gets no note; anything else gets one.
+  printf 'NAME="SteamOS"\nID=steamos\nPRETTY_NAME="SteamOS Holo"\n' >"$T/os-steamos"
+  printf 'NAME="Other"\nID=other\nPRETTY_NAME="Some Linux"\n' >"$T/os-other"
+  FRAME_CORD_OS_RELEASE="$T/os-steamos" installed
+  expect "SteamOS: installs" eq "$RC" 0
+  expect "SteamOS: no note" not_has "$OUT" "not SteamOS"
+  FRAME_CORD_OS_RELEASE="$T/os-other" installed
+  expect "other OS: still installs" eq "$RC" 0
+  expect "other OS: note names it" has "$OUT" "This is not SteamOS (Some Linux)"
+  # Up to date on a nearly full disk: a repair re-run still works (space is needed only to download).
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, up to date: exit 0" eq "$RC" 0
+  expect "low disk, up to date: says it is low" has "$OUT" "Only 100 MB free"
+  expect "low disk, up to date: launcher kept" test -x "$LAUNCHER"
+  # A newer version on a nearly full disk: stops before downloading, current version kept.
+  publish 1.1.0
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, update: exits non-zero" test "$RC" -ne 0
+  expect "low disk, update: still on 1.0.0" eq "$(cur)" 1.0.0
+  # Missing tools are named.
+  mkdir -p "$T/nobin"
+  for t in bash env dirname uname id mktemp tar sha256sum sed head basename; do ln -sf "$(command -v "$t")" "$T/nobin/$t"; done
+  PATH="$T/nobin" FRAME_CORD_TOKEN="$TOKEN" "$T/nobin/bash" "$INSTALL" >"$OUT" 2>&1; RC=$?
+  expect "no curl: exits non-zero" test "$RC" -ne 0
+  expect "no curl: says so" has "$OUT" "curl is missing"
+}
+
+case_yes_flag() {
+  publish 1.0.0
+  # --yes must never read stdin: give it a pipe nobody writes to; it must still finish.
+  mkfifo "$T/fifo"
+  ( sleep 20 >"$T/fifo" ) &
+  sleeper=$!
+  FRAME_CORD_TOKEN="$TOKEN" timeout 20 bash "$INSTALL" --yes <"$T/fifo" >"$OUT" 2>&1; RC=$?
+  kill "$sleeper" 2>/dev/null
+  expect "--yes exits 0 without reading stdin" eq "$RC" 0
+  expect "--yes installed" eq "$(cur)" 1.0.0
+  expect "--yes: no banner" not_has "$OUT" "Trolli Tools"
+  expect "--yes: no next steps" not_has "$OUT" "Next steps"
+  expect "--yes: still says where to start" has "$OUT" "Done. Start Frame Cord"
+  run_install --help
+  expect "help documents --check" has "$OUT" "--check"
+  expect "help documents --yes" has "$OUT" "--yes"
+}
+
+# Create a stand-in installed Frame Cord without the mock server.
+fake_install() {
+  mkdir -p "$APPS/1.0.0" "$APPS/0.9.0" "$HOME/.local/bin" "$HOME/.local/share/applications"
+  printf '#!/bin/sh\n' >"$APPS/1.0.0/frame-cord"; chmod +x "$APPS/1.0.0/frame-cord"
+  ln -s 1.0.0 "$APPS/current"; ln -s 0.9.0 "$APPS/previous"
+  printf '#!/bin/sh\n' >"$LAUNCHER"; chmod +x "$LAUNCHER"
+  : >"$HOME/.local/share/applications/frame-cord.desktop"
+}
+
+case_check_report() {
+  # Not installed: exit 1, still a report.
+  run_install --check
+  expect "not installed: exit 1" eq "$RC" 1
+  expect "not installed: says so" has "$OUT" "! Frame Cord is not installed"
+  expect "header" has "$OUT" "Paste this into a GitHub issue. Personal data is removed; please look it over first."
+  expect "not installed: no ANSI" not_has_ansi "$OUT"
+  expect "not installed: nothing created" absent "$BASE"
+  # Installed: exit 0. A fake ffmpeg that lists the Frame's encoder keeps this
+  # independent of the machine (CI runners have no ffmpeg in this job).
+  fake_install
+  mkdir -p "$T/ffbin"
+  printf '#!/bin/sh\necho " V....D h264_v4l2m2m  V4L2 mem2mem H.264 encoder wrapper"\n' >"$T/ffbin/ffmpeg"
+  chmod +x "$T/ffbin/ffmpeg"
+  PATH="$T/ffbin:$PATH" run_install --check
+  expect "fake ffmpeg: encoder found" has "$OUT" "✓ Hardware encoder (h264_v4l2m2m): found"
+  run_install --check
+  expect "installed: exit 0" eq "$RC" 0
+  expect "shows current and previous" has "$OUT" "✓ Frame Cord version: 1.0.0 (previous: 0.9.0)"
+  expect "launcher present" has "$OUT" "✓ Launcher: present"
+  expect "kernel line" has "$OUT" "Kernel: $(uname -r)"
+  expect "free space line" has "$OUT" "Free space: 5000 MB"
+  expect "report saved" test -s "$BASE/check.txt"
+  expect "saved copy has the header" has "$BASE/check.txt" "Paste this into a GitHub issue."
+  # No ffmpeg: warning only.
+  mkdir -p "$T/noff"
+  for t in bash env dirname uname id mktemp sed head tail awk grep tr sort cat df hostname readlink basename stat pgrep; do
+    p="$(command -v "$t")" && ln -sf "$p" "$T/noff/$t"
+  done
+  PATH="$T/noff" "$T/noff/bash" "$INSTALL" --check >"$OUT" 2>&1; RC=$?
+  expect "no ffmpeg: still exit 0" eq "$RC" 0
+  expect "no ffmpeg: warning" has "$OUT" "! ffmpeg: not found"
+  # Wrong architecture: a problem.
+  FRAME_CORD_TEST_ARCH=x86_64 run_install --check
+  expect "x86_64: exit 1" eq "$RC" 1
+  expect "x86_64: reported" has "$OUT" "! Architecture: x86_64"
+  # Launcher missing: a problem.
+  rm -f "$LAUNCHER"
+  run_install --check
+  expect "launcher missing: exit 1" eq "$RC" 1
+  expect "launcher missing: reported" has "$OUT" "! Launcher: missing"
+}
+
+case_version_flag() {
+  run_install --version
+  expect "not installed: exit 0" eq "$RC" 0
+  expect "not installed: installed=none" has "$OUT" "installed=none"
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed --version
+  expect "exit 0" eq "$RC" 0
+  expect "installed line" has "$OUT" "installed=1.0.0"
+  expect "available line" has "$OUT" "available=1.1.0"
+  expect "only two lines" eq "$(wc -l <"$OUT")" 2
+  FRAME_CORD_API="http://127.0.0.1:1" run_install --version
+  expect "offline: exit 0" eq "$RC" 0
+  expect "offline: unknown" has "$OUT" "available=unknown"
+}
+
+case_check_redaction() {
+  fake_install
+  local user host
+  user="$(id -un)"; host="$(hostname)"
+  host="${host%%.*}"
+  # Built at run time so the repo never holds a token-shaped string (GitHub push protection).
+  local fake_discord
+  fake_discord="MTIzNDU2Nzg5MDEy""MzQ1Njc4OTA.GabcDE.""abcdefghijklmnopqrstuvwxyz0123456789"
+  cat >"$BASE/launcher.log" <<LOG
+2026-12-18 10:11:12 launcher: starting $HOME/.local/share/frame-cord/app/current
+2026-12-18 10:11:13 launcher: running as $user on $host
+2026-12-18 10:11:14 connected to 192.168.178.42 and fe80::1a2b:3c4d:5e6f%wlan0 and 2001:db8::7
+2026-12-18 10:11:15 mac aa:bb:cc:dd:ee:ff and AA-BB-CC-DD-EE-FF
+2026-12-18 10:11:16 token ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD and github_pat_11ABCDEFG0abcdefghijklmn_opqrstuvwxyz
+2026-12-18 10:11:17 gho_abcdefghijklmnopqrstuvwxyz0123456789 and 0123456789abcdef0123456789abcdef01234567
+2026-12-18 10:11:18 discord $fake_discord
+2026-12-18 10:11:14 renderer: channel 1234567890123456789 user 987654321098765432
+2026-12-18 10:11:19 chromium 120.0.6099.109 and frame-cord and Frame Cord
+LOG
+  printf 'app log for %s at %s, ip 10.1.2.3\n' "$HOME" "$host" >"$BASE/app.log"
+  FRAME_CORD_TOKEN="$TOKEN" FRAME_CORD_API="http://192.168.1.50:8080" run_install --check
+  expect "check exits 0" eq "$RC" 0
+  expect "launcher log is included" has "$OUT" "launcher: starting ~/.local/share/frame-cord/app/current"
+  expect "app log is included" has "$OUT" "app log for ~ at"
+  for f in "$OUT" "$BASE/check.txt"; do
+    expect "HOME path gone ($(basename "$f"))" not_has "$f" "$HOME"
+    expect "user name gone ($(basename "$f"))" not_has "$f" "$user"
+    expect "host name gone ($(basename "$f"))" not_has "$f" "$host"
+    expect "IPv4 gone ($(basename "$f"))" not_has "$f" "192.168"
+    expect "IPv4 gone, app log ($(basename "$f"))" not_has "$f" "10.1.2.3"
+    expect "IPv6 gone ($(basename "$f"))" not_has "$f" "1a2b"
+    expect "IPv6 short form gone ($(basename "$f"))" not_has "$f" "2001:db8"
+    expect "MAC gone ($(basename "$f"))" not_has "$f" "aa:bb:cc"
+    expect "MAC with dashes gone ($(basename "$f"))" not_has "$f" "AA-BB-CC"
+    expect "version numbers kept ($(basename "$f"))" has "$f" "120.0.6099.109"
+    expect "our own name kept ($(basename "$f"))" has "$f" "frame-cord and Frame Cord"
+    expect "Discord ids gone ($(basename "$f"))" not_has "$f" "1234567890123456789"
+    expect "ghp token gone ($(basename "$f"))" not_has "$f" "ghp_"
+    expect "github_pat token gone ($(basename "$f"))" not_has "$f" "github_pat_"
+    expect "gho token gone ($(basename "$f"))" not_has "$f" "gho_"
+    expect "hex run gone ($(basename "$f"))" not_has "$f" "0123456789abcdef0123456789abcdef"
+    expect "discord token gone ($(basename "$f"))" not_has "$f" "GabcDE"
+    expect "FRAME_CORD_TOKEN value gone ($(basename "$f"))" not_has "$f" "$TOKEN"
+  done
+  expect "token shown only as set" has "$OUT" "FRAME_CORD_TOKEN: set"
+  expect "timestamps survive" has "$OUT" "2026-12-18 10:11:12 launcher"
+}
+
+case_check_read_only() {
+  publish 1.0.0
+  installed
+  echo "line" >>"$BASE/launcher.log"
+  snap() { ( cd "$HOME" && find . -mindepth 1 \( -type f -o -type l -o -type d \) -printf '%p %y %l\n' | sort; find . -type f ! -name check.txt -exec sha256sum {} + | sort ) ; }
+  snap >"$T/before"
+  t_before="$(ls -A "$TMPDIR" | wc -l)"
+  reqs="$(wc -l <"$MOCK/requests.log")"
+  FRAME_CORD_UPDATE=1 run_install --check
+  expect "check exits 0" eq "$RC" 0
+  snap >"$T/after"
+  # check.txt may be new; everything else must be identical.
+  expect "nothing but check.txt changed" eq "$(diff "$T/before" "$T/after" | grep '^[<>]' | grep -v 'check.txt' | wc -l | tr -d ' ')" 0
+  expect "check.txt written" test -s "$BASE/check.txt"
+  expect "no network used" eq "$(wc -l <"$MOCK/requests.log")" "$reqs"
+  expect "no temp files left" eq "$(ls -A "$TMPDIR" | wc -l)" "$t_before"
+  # Offline: unreachable API changes nothing.
+  FRAME_CORD_API="http://127.0.0.1:1" run_install --check
+  expect "offline: exit 0" eq "$RC" 0
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1120,6 +1355,7 @@ CASES=(
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
+  style_and_banner preflight yes_flag check_report check_redaction check_read_only version_flag
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )
 

@@ -1,5 +1,50 @@
 # Status
 
+Last reviewed: 2026-12-18 on branch `claude/project-thread-axt9ch` (app 1.7.2-frame.25, not yet merged; `main` is at frame.23). Each release is in [CHANGELOG.md](../CHANGELOG.md).
+
+## Where we are
+| Area | State |
+| --- | --- |
+| App build (Vesktop v1.7.2 + 31 patches; v1.7.2 is still the newest Vesktop tag on Dec 18) | Builds and passes every CI check; CI publishes from `app/VERSION`. Latest release: `app-v1.7.2-frame.23` (Dec 14). |
+| Voice call, mic, speakers, camera | Verified on the Frame (Dec 13). |
+| Go Live of the headset view | Verified on the Frame. Hardware encode (frame.6): full Beat Saber song at 720p30, about 0.7 core instead of 1.1; call plus stream 20.0 W against 17.2 W with the app closed. |
+| Game-only audio | Not verified: the venmic picker did not list a game-only source (suspect: the game's spatializer filter chain). Open. |
+| Power profiles (Auto/Full/Lite) | Built (frame.13/14); frame.24 (draft PR) adds the 480p30 cap for new streams in Lite. Battery detection reads sysfs; the supply names on the Frame were confirmed by the smoke run (`battery=Charging`). Unplugged behaviour not yet checked. |
+| SteamVR overlay, phases 1 and 2 (opt-in) | Built and run on the Frame without crashing the compositor (Dec 14). Interactive checks (pointer, keyboard, call bar, Restart) are still open. See the two device-test lists at the end of this file. |
+| Hands-free mute (fist to face) | `fc-input-probe` ships (frame.22) to decide the design. Not built. |
+| Ready for friends (frame.25) | Built and tested offline: own welcome screen (patch 0032), installer banner, preflight, next steps, `--check` report with redaction, `--version`/`--yes` for the Trolli Tools menu, README for first-time users, third-party notices in the tarball, bug report template. Not yet seen on the Frame: see "Morning device checks" below. |
+| Upstream watch | Weekly `vesktop-bump` workflow; last run Dec 15 found nothing to bump. |
+
+## Known problems and open questions
+- Chromium's own video encode is software on Linux (no V4L2 encode), hence the ffmpeg path in `docs/ARCHITECTURE.md`.
+- The renderer still uses about 53 % of a core while streaming (cause not yet profiled).
+- `vrcompositor` coredumps on every SteamVR restart since Dec 13. It is probably a Valve bug exposed by other SteamVR devices, not Frame Cord (project data: `vrcompositor-restart-crashes.txt`).
+- Never use `SetOverlayRaw` on the Frame (SIGBUS in the compositor); see DECISIONS.
+- `tools/get.sh` (the Phase 0 probe bootstrap, not the installer) downloads `main` without a checksum. Low priority. `tools/install.sh` already checks each release tarball against its `.sha256` asset (integrity only: the asset comes from the same release).
+- Lite plan (`docs/LITE-PLAN.md`): P1 and lever 3 are built; levers 1, 2, 4, 8 to 11 are not.
+
+## Required for the v1 beta (user requirements)
+- Full docs: README (screenshots still missing), CONTRIBUTING, ARCHITECTURE, TESTING, CHANGELOG (added Dec 17).
+- Update check on app start with rollback (done), upstream watch (done).
+
+## Morning device checks (frame.25, after merge and release)
+Over SSH first (headless, time-boxed), then one in-headset step at a time:
+1. SSH: `~/.local/share/frame-cord/install.sh --version` prints `installed=1.7.2-frame.24` or older and `available=1.7.2-frame.25`. Then `--check` exit 0, report has no user or host name, no IP, no path with the home folder.
+2. SSH: update with `~/.local/share/frame-cord/install.sh --yes` (no prompts, no banner); `--version` shows frame.25.
+3. SSH, only while Frame Cord is closed (the launcher closes a running instance), with a throwaway profile: `FRAME_CORD_UPDATE=0 XDG_CONFIG_HOME=$(mktemp -d) timeout -s TERM 60 ~/.local/bin/frame-cord` starts and logs the welcome screen without touching the real login (`app.log`).
+4. In the headset (Trolli): with a fresh profile, the welcome screen is readable at arm's length, the toggle and both buttons work with the laser, Start opens Discord with the QR code.
+5. In Konsole on the Frame: the installer's colours look right (orange prefix, green ticks, no red).
+
+## Next
+1. Interactive overlay checks on the Frame, then drop the opt-in flag if they pass.
+2. Profile the renderer CPU while streaming; fix the game-only audio source.
+3. Hands-free mute and the controller menu once the probe results are read.
+4. Screenshots for the README.
+
+---
+
+# History (oldest first, kept for reference)
+
 ## Done
 - Research and plan: https://claude.ai/artifact/KA2VU67rHhyvx5bWGK8zBZ
 - Phase 0 probe script (`tools/probe.sh`) and bootstrap (`tools/get.sh`), tested on generic Linux.
@@ -30,21 +75,6 @@
 - frame.21: the window is always called "Frame Cord" (plus the unread count), not after the open Discord page; the overlay call bar is never head-locked (stays hidden when the dashboard pose is unknown); launcher v5 also fills in XDG_CURRENT_DESKTOP when started from SSH. Next: fist-to-face mute gesture and an optional controller radial menu instead of the bar.
 - frame.22: ships `fc-input-probe` next to `vr-probe`: lists tracked devices, reads IVRInput finger curls through skeleton actions, legacy controller buttons and hand-to-head positions, to decide how to build the fist-to-face mute and the controller menu.
 - frame.23: overlay call bar lookups stay quiet while Vencord starts (no misleading "MediaEngineStore not found"), a click that does nothing always says why, and the log names which store lookup and which mute/deafen/leave path worked.
-
-## Next
-- Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
-- 20:19 test: with WAYLAND_DISPLAY=gamescope-0 no crash; Vesktop's PipeWire stream connected to the gamescope node (both running). The picker shows only "Discord": the gamescope node is the flat 2D output, not the VR view. The SteamVR virtual camera (v4l2loopback, steamvr-v4l2cam "headset view overlay") does carry the headset view; next is reading its format to fix colours and using it as the Go Live source.
-- Confirm what the game share and the camera show (flat view, one eye, both eyes) and stream quality.
-- Phase 1: standalone launch without the desktop (non-Steam app entry or SteamVR driver), mic set to echo_cancel_source.
-- Then choose the window route and the game capture route; write the Phase 1 spec.
-
-## Required for the v1 beta (user requirements)
-- Full docs: README with screenshots, CONTRIBUTING (setup, build, test on a Frame), ARCHITECTURE, TESTING checklist, CHANGELOG.
-- Update check on app start, update with rollback.
-- Upstream watch: pinned Vesktop version, scheduled CI bump PRs gated by tests.
-
-## Known leftovers
-- `get.sh` downloads `main` without a checksum. Phase 1 moves to tagged releases with SHA-256 checks, like Babble.
 
 ## 2026-12-13: Frame Cord app 1.7.2-frame.2
 - Automated: upstream lint/format/types; 16 headset-view tests in Chromium with a fake camera; 12 installer tests against a fake GitHub; launch test of the real ARM64 build on an ARM64 runner (starts, own data folder, Vencord loads, up after 30 s). All pass on CI.
