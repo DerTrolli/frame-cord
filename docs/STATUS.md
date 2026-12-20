@@ -31,6 +31,8 @@
 - frame.22: ships `fc-input-probe` next to `vr-probe`: lists tracked devices, reads IVRInput finger curls through skeleton actions, legacy controller buttons and hand-to-head positions, to decide how to build the fist-to-face mute and the controller menu.
 - frame.23: overlay call bar lookups stay quiet while Vencord starts (no misleading "MediaEngineStore not found"), a click that does nothing always says why, and the log names which store lookup and which mute/deafen/leave path worked.
 
+- frame.24: patch 0030, the app quits on TERM/INT/HUP the normal way (no GPU-process trap on close) and logs a `start env:` line.
+
 ## 2026-12-20: performance check of the hardware Go Live path (device)
 - Encode pipeline alone at 720p30, 2.5 Mbit, from /dev/video99: `scale_vulkan` + h264_v4l2m2m uses ~7% of a core in ffmpeg, the CPU scaler ~22% (system idle ~94%). Two runs in Beat Saber (4 phases each, `tools`-less script kept in project files, not shipped): game CPU unchanged, GPU clock pinned at 903 MHz in every phase, SoC 2-5 C warmer with either scaler, no stutter noticed. Verdict: keep Vulkan as default, CPU scaler stays the fallback. No frame-timing or GPU-load number exists (the devfreq node has no busy counter).
 - HEVC (crashes in ffmpeg userspace) and AV1 (no HW encode) are no options; Discord's swapped path is H.264 only anyway.
