@@ -1,0 +1,112 @@
+From f0798617192ea5f24040d55ccb9bb70702f39293 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 16:16:15 +0000
+Subject: [PATCH 30/30] Frame Cord: quit on TERM/INT/HUP the normal way, log the
+ start environment
+
+---
+ src/main/frameSignals.ts     | 22 ++++++++++++++++++
+ src/main/frameSignalsCore.ts | 45 ++++++++++++++++++++++++++++++++++++
+ src/main/index.ts            |  3 +++
+ 3 files changed, 70 insertions(+)
+ create mode 100644 src/main/frameSignals.ts
+ create mode 100644 src/main/frameSignalsCore.ts
+
+diff --git a/src/main/frameSignals.ts b/src/main/frameSignals.ts
+new file mode 100644
+index 0000000..4eaeea3
+--- /dev/null
++++ b/src/main/frameSignals.ts
+@@ -0,0 +1,22 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { app } from "electron";
++
++import { installSignalQuit, startEnvLine } from "./frameSignalsCore";
++
++export function registerFrameSignals() {
++    console.log(startEnvLine(process.env));
++    installSignalQuit({
++        on: (s, fn) => process.on(s as NodeJS.Signals, fn),
++        quit: () => app.quit(),
++        exit: c => app.exit(c),
++        log: m => console.log(m),
++        setTimer: (fn, ms) => {
++            setTimeout(fn, ms).unref();
++        }
++    });
++}
+diff --git a/src/main/frameSignalsCore.ts b/src/main/frameSignalsCore.ts
+new file mode 100644
+index 0000000..8ce9955
+--- /dev/null
++++ b/src/main/frameSignalsCore.ts
+@@ -0,0 +1,45 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Quit the normal way on TERM/INT/HUP. Without a handler Chromium kills its helpers while the
++// main process lives on; the GPU process then fails to relaunch ("GPU process isn't usable.
++// Goodbye.") and the app ends with a trap and a core dump instead of running the will-quit
++// cleanups (restore the headset camera, stop ffmpeg and the overlay).
++
++export interface SignalDeps {
++    on(signal: string, fn: () => void): void;
++    quit(): void;
++    exit(code: number): void;
++    log(msg: string): void;
++    setTimer(fn: () => void, ms: number): void;
++}
++
++export const SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
++export const FORCE_EXIT_MS = 8000;
++
++/** Returns a function telling whether a quit was already requested by a signal. */
++export function installSignalQuit(d: SignalDeps, forceMs = FORCE_EXIT_MS) {
++    let quitting = false;
++    for (const sig of SIGNALS) {
++        d.on(sig, () => {
++            if (quitting) return;
++            quitting = true;
++            d.log(`[FrameCord] ${sig}: quitting`);
++            d.quit();
++            d.setTimer(() => {
++                d.log(`[FrameCord] ${sig}: still running after ${forceMs} ms, forcing exit`);
++                d.exit(0);
++            }, forceMs);
++        });
++    }
++    return () => quitting;
++}
++
++/** One log line that says which display the app was started with (diagnoses "Missing X server"). */
++export function startEnvLine(env: Record<string, string | undefined>) {
++    const v = (k: string) => env[k] || "unset";
++    return `[FrameCord] start env: DISPLAY=${v("DISPLAY")} WAYLAND_DISPLAY=${v("WAYLAND_DISPLAY")} XDG_CURRENT_DESKTOP=${v("XDG_CURRENT_DESKTOP")} XDG_RUNTIME_DIR=${v("XDG_RUNTIME_DIR")}`;
++}
+diff --git a/src/main/index.ts b/src/main/index.ts
+index dc88473..c8ac8ee 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -8,8 +8,11 @@ import "./frameLog"; // first, so every later log line reaches the log file
+ import { app } from "electron";
+ 
+ import { CommandLine } from "./cli";
++import { registerFrameSignals } from "./frameSignals";
+ import { downloadVencordFiles } from "./utils/vencordLoader";
+ 
++registerFrameSignals();
++
+ if (CommandLine.values.repair) {
+     console.log("Repairing Vesktop...");
+     downloadVencordFiles()
+-- 
+2.43.0
+

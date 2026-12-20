@@ -31,6 +31,15 @@
 - frame.22: ships `fc-input-probe` next to `vr-probe`: lists tracked devices, reads IVRInput finger curls through skeleton actions, legacy controller buttons and hand-to-head positions, to decide how to build the fist-to-face mute and the controller menu.
 - frame.23: overlay call bar lookups stay quiet while Vencord starts (no misleading "MediaEngineStore not found"), a click that does nothing always says why, and the log names which store lookup and which mute/deafen/leave path worked.
 
+- frame.24: patch 0030, the app quits on TERM/INT/HUP the normal way (no GPU-process trap on close) and logs a `start env:` line.
+
+## 2026-12-20: performance check of the hardware Go Live path (device)
+- Encode pipeline alone at 720p30, 2.5 Mbit, from /dev/video99: `scale_vulkan` + h264_v4l2m2m uses ~7% of a core in ffmpeg, the CPU scaler ~22% (system idle ~94%). Two runs in Beat Saber (4 phases each, `tools`-less script kept in project files, not shipped): game CPU unchanged, GPU clock pinned at 903 MHz in every phase, SoC 2-5 C warmer with either scaler, no stutter noticed. Verdict: keep Vulkan as default, CPU scaler stays the fallback. No frame-timing or GPU-load number exists (the devfreq node has no busy counter).
+- HEVC (crashes in ffmpeg userspace) and AV1 (no HW encode) are no options; Discord's swapped path is H.264 only anyway.
+- Remaining cost: the renderer (~53% of a core while streaming) -> next step, needs a live Go Live to profile with and without the self-preview.
+- Smoke start with DISPLAY and WAYLAND_DISPLAY unset worked; TERM during the run ended in a Chromium "GPU process isn't usable" trap. Patch 0030 quits on TERM/INT/HUP the normal way (will-quit cleanups run) with an 8 s forced exit, and logs the start environment (`start env:` line) to diagnose the unexplained 02:38 "Missing X server" start failure.
+- Stream health on the device (sheared rows, dropped frames) is checked on the PC with `tools/hwenc/check_stream.py` from frame-hand-tests PR 39 (decode twice, per-frame PSNR); not part of CI because it needs a recording from the Frame.
+
 ## Next
 - Retest (2026-12-13 evening): camera colours inverted; game not in Go Live picker (only Discord / entire screen); entire screen crashes Vesktop; Beat Saber would not resume after switching to the desktop. Portal-capture build sent for testing.
 - 20:19 test: with WAYLAND_DISPLAY=gamescope-0 no crash; Vesktop's PipeWire stream connected to the gamescope node (both running). The picker shows only "Discord": the gamescope node is the flat 2D output, not the VR view. The SteamVR virtual camera (v4l2loopback, steamvr-v4l2cam "headset view overlay") does carry the headset view; next is reading its format to fix colours and using it as the Go Live source.
