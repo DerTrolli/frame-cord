@@ -1185,6 +1185,31 @@ test("title: the window is called Frame Cord, never after the Discord page", () 
     eq(T(""), "Frame Cord", "empty"); eq(T(undefined), "Frame Cord", "missing");
 });
 
+// signals (frameSignalsCore): TERM/INT/HUP quit the normal way, once, with a forced exit as backstop
+test("signals: handlers for TERM, INT and HUP quit once and force exit after the time box", () => {
+    const c = load();
+    const h = {}, calls = { quit: 0, exit: [], timers: [], log: [] };
+    const q = c.installSignalQuit({
+        on: (s, fn) => { h[s] = fn; }, quit: () => calls.quit++, exit: x => calls.exit.push(x),
+        log: m => calls.log.push(m), setTimer: (fn, ms) => calls.timers.push([fn, ms])
+    }, 1234);
+    eq(Object.keys(h).sort(), ["SIGHUP", "SIGINT", "SIGTERM"], "three signals");
+    eq(q(), false, "not quitting yet");
+    h.SIGTERM(); h.SIGINT();
+    eq(calls.quit, 1, "app.quit once even for two signals");
+    eq(q(), true, "quitting");
+    eq(calls.timers.map(t => t[1]), [1234], "one backstop timer");
+    eq(calls.exit, [], "no forced exit before the timer");
+    calls.timers[0][0]();
+    eq(calls.exit, [0], "forced exit when quit does not finish");
+    assert(calls.log.some(l => l.includes("SIGTERM") && l.includes("forcing")), "logged");
+});
+test("signals: start env line says which display variables were set", () => {
+    const c = load();
+    const l = c.startEnvLine({ DISPLAY: ":0", XDG_CURRENT_DESKTOP: "gamescope" });
+    assert(l.includes("DISPLAY=:0") && l.includes("WAYLAND_DISPLAY=unset") && l.includes("XDG_CURRENT_DESKTOP=gamescope"), l);
+});
+
 // ---- run ---------------------------------------------------------------------------------
 let failed = 0;
 for (const [name, fn] of cases) {
