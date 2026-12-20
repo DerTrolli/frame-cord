@@ -1,5 +1,21 @@
 # Status
 
+## Current state (2026-12-21)
+
+Read this first; the sections below are the dated log.
+
+| Item | State |
+|---|---|
+| Newest release | `app-v1.7.2-frame.24` (published 2026-12-20): clean quit on TERM/INT/HUP, start-environment log line. |
+| On the headset | Not verified since frame.23. The launcher installs frame.24 on the next app start; check the version line in `~/.local/share/frame-cord/app.log`. |
+| Voice, chat, camera | Work on the device (since Dec 13). |
+| Go Live | Hardware H.264 (ffmpeg `h264_v4l2m2m`, Vulkan scaler) since frame.6; about 7 % of a core for the encode at 720p30. |
+| Biggest cost left | The renderer, about 53 % of a core while streaming. Profiling needs a live Go Live. |
+| Floating window | Opt-in SteamVR overlay (`FRAME_CORD_OVERLAY=1`), phase 2; Steam's detach works meanwhile. |
+| Friend-ready build | PR 4 (frame.25): welcome screen, friendly installer, `install.sh --check`. Needs a version rebase onto frame.24; merging publishes a release (owner's call). |
+
+Open: renderer profile, PR 4 rebase and merge decision, mute gesture design (probe `fc-input-probe` exists since frame.22).
+
 ## Done
 - Research and plan: https://claude.ai/artifact/KA2VU67rHhyvx5bWGK8zBZ
 - Phase 0 probe script (`tools/probe.sh`) and bootstrap (`tools/get.sh`), tested on generic Linux.
