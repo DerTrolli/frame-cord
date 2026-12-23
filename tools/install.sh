@@ -374,7 +374,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 5
+# frame-cord-launcher-version: 6
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -395,21 +395,34 @@ note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
 # uses it and leaves this marker. The app starts it again when it quits normally; this is the
 # backstop for crashes and kills. Runs on every way out of the launcher, once the app is gone.
 CAM_MARKER="$BASE/camera-stopped"
-# A main app process (not one of a dying instance's --type= helper processes).
+# A main app process. Not one of a dying instance's --type= helper processes or its crash
+# handler, not the overlay helper (it takes a moment to close), our probes or the launcher
+# refresh the app runs at its start.
 other_main_running() {
   local p c
   for p in $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null); do
     c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
-    [ -n "$c" ] || continue
-    case "$c" in *--type=*) ;; *) return 0 ;; esac
+    case "$c" in
+      ''|*--type=*|*crashpad_handler*) ;;
+      */fc-overlay\ *|*/vr-probe\ *|*/fc-input-probe\ *|*/fc-game-probe\ *|*/frame-cord-install.sh\ *) ;;
+      *) return 0 ;;
+    esac
   done
   return 1
+}
+# Of the PIDs given, those that are (still) the overlay helper of an installed version.
+overlay_pids() {
+  local p c
+  for p; do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in *--type=*) ;; */fc-overlay\ *) echo "$p" ;; esac
+  done
 }
 TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 20"   # never hang holding launch.lock
 restore_camera() {
   [ -e "$CAM_MARKER" ] || return 0
   # a newer instance is running and manages the camera itself
-  pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 && return 0
+  other_main_running && return 0
   if command -v systemctl >/dev/null 2>&1; then
     if $TO systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
       note "camera: started steamvr-v4l2cam again"
@@ -511,12 +524,20 @@ if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
   ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 8>&- & ) 2>/dev/null
 fi
 
-# Lower priority (default nice 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
+# Lower priority (default nice level 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
+# It is the level to reach, not a step: the Restart button starts us from the niced app.
 NICE="${FRAME_CORD_NICE:-5}"
 case "$NICE" in ''|*[!0-9]*) NICE=5 ;; esac
+NICE=$((10#$NICE))
 run_app() {
+  local add=0 now
   if [ "$NICE" != 0 ] && command -v nice >/dev/null 2>&1; then
-    exec nice -n "$NICE" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+    now="$(nice 2>/dev/null)"
+    case "$now" in ''|*[!0-9-]*) now=0 ;; esac
+    add=$((NICE - now))
+  fi
+  if [ "$add" -gt 0 ]; then
+    exec nice -n "$add" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
   else
     exec "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
   fi
@@ -576,6 +597,9 @@ while :; do
   if [ "$rc" -gt 128 ]; then why="signal $((rc - 128))"; else why="exit status $rc"; fi
   # Killed by a newer launch (it escalates to KILL): that instance owns app.log now.
   if other_main_running; then note "app ended ($why); another instance took over"; exit 0; fi
+  # The dead app's overlay helper may still be closing. Noted now, so a newer instance's is never touched.
+  # shellcheck disable=SC2046 # one word per PID
+  old_helpers="$(overlay_pids $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null))"
   [ -f "$BASE/app.log" ] && cp -f "$BASE/app.log" "$BASE/app.crash.log" 2>/dev/null
   [ $(( $(date +%s) - t0 )) -ge 600 ] && tries=0
   tries=$((tries + 1))
@@ -588,8 +612,24 @@ while :; do
   w="$(awk -v d="$DELAY" -v n="$tries" 'BEGIN { print d * n }')"
   sleep "$w" & CHILD=$!; wait "$CHILD"; CHILD=""
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
-  # A new launch may have replaced us meanwhile; then leave it be.
-  if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1; then note "another instance is running"; exit 0; fi
+  # A new launch may have replaced us meanwhile; then leave it be. One that is still closing
+  # things holds the launch lock; we take it until our app is started.
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$BASE/launch.lock"
+    if ! flock -n 8; then note "another launch is in progress"; exit 0; fi
+  fi
+  # Its overlay key would clash with the new one: give the old helper 3 s to leave, then TERM
+  # it and give it 2 s more. A newer instance that shows up closes it itself.
+  for ((i = 0; i < 10; i++)); do
+    other_main_running && break
+    # shellcheck disable=SC2086
+    left="$(overlay_pids $old_helpers)"
+    { [ -n "$left" ] && [ "$STOP" != 1 ]; } || break
+    # shellcheck disable=SC2086
+    [ "$i" != 6 ] || kill -TERM $left 2>/dev/null
+    sleep 0.5
+  done
+  if other_main_running; then note "another instance is running"; exit 0; fi
   [ -x "$APP" ] || { note "no installed version at $APP"; exit 1; }
 done
 LAUNCHER

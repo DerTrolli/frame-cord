@@ -150,6 +150,7 @@ mktar() {
 mkdir -p "\$HOME/record"
 { echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
+[ -x "\$HOME/record/on-start" ] && "\$HOME/record/on-start"
 # Crash on demand: each line of record/crash is used up by one run.
 # A signal name (TRAP, SEGV, TERM) kills the app with it; a number is its exit status.
 if [ -s "\$HOME/record/crash" ]; then
@@ -278,13 +279,22 @@ case_launcher_args() {
   expect "newest previous run in app.log.1" eq "$(cat "$L/app.log.1")" run7
   expect "fifth-newest run in app.log.5" eq "$(cat "$L/app.log.5")" run3
   expect "no app.log.6" absent "$L/app.log.6"
-  # Niceness: default 5, FRAME_CORD_NICE overrides, 0 means no nice.
-  base_ni="$(ps -o ni= -p $$ | tr -d " ")"
-  expect "default nice 5 over base" eq "$(recorded nice)" "$((base_ni + 5))"
+  # Niceness: FRAME_CORD_NICE is the level to reach (default 5), 0 means leave it alone.
+  # The expected values hold when the test machine itself runs niced.
+  base_ni="$(nice)"
+  level() { local l="$1"; [ "$base_ni" -le "$l" ] || l="$base_ni"; [ "$l" -le 19 ] || l=19; echo "$l"; }
+  expect "default: nice level 5" eq "$(recorded nice)" "$(level 5)"
   FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=0 "$LAUNCHER"
   expect "nice 0 leaves niceness alone" eq "$(recorded nice)" "$base_ni"
   FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=9 "$LAUNCHER"
-  expect "custom nice 9 over base" eq "$(recorded nice)" "$((base_ni + 9))"
+  expect "custom nice level 9" eq "$(recorded nice)" "$(level 9)"
+  # The Restart button starts the launcher from the already niced app: nothing adds up.
+  FRAME_CORD_UPDATE=0 nice -n 5 "$LAUNCHER"
+  expect "restart from a niced app stays at 5" eq "$(recorded nice)" "$(level "$((base_ni + 5))")"
+  FRAME_CORD_UPDATE=0 nice -n 3 "$LAUNCHER"
+  expect "only the difference is added" eq "$(recorded nice)" "$(level "$((base_ni > 2 ? base_ni + 3 : 5))")"
+  FRAME_CORD_UPDATE=0 nice -n 12 "$LAUNCHER"
+  expect "already higher: left alone" eq "$(recorded nice)" "$(level "$((base_ni + 12))")"
 }
 
 case_no_token() {
@@ -958,8 +968,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=5
-LAUNCHER_SHA_EXPECTED=2ec4926a734f2d7e731ad3b75e804c32f4a7e2c6c031ff992e5a979f9614ab53
+LAUNCHER_VERSION_EXPECTED=6
+LAUNCHER_SHA_EXPECTED=d9156ab8f25f6ee01509d6e5076169484c861a81d932497629416515dad22fdf
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1470,6 +1480,137 @@ case_report_redaction_scripts() {
   done
 }
 
+# ---- the overlay helper and the crash restart -------------------------------------------
+
+# A stand-in fc-overlay in the installed version that every app start leaves running for
+# $1 tenths of a second (like a helper that is still closing). $2 = ignore: it ignores TERM.
+# An app start while an earlier helper is still alive is noted in record/overlap.
+lingering_helper() {
+  local onterm="echo term >>\"$HOME/record/helper.log\"; exit 0"
+  [ "${2:-}" != ignore ] || onterm="echo term >>\"$HOME/record/helper.log\""
+  mkdir -p "$HOME/record"
+  cat >"$APPS/current/fc-overlay" <<EOF
+#!/usr/bin/env bash
+trap '$onterm' TERM
+for ((i = 0; i < $1; i++)); do sleep 0.1; done
+EOF
+  cat >"$HOME/record/on-start" <<EOF
+#!/usr/bin/env bash
+for p in \$(cat "$HOME/record/helper.pids" 2>/dev/null); do
+  case "\$(ps -o stat= -p "\$p")" in ''|Z*) ;; *) echo "\$p" >>"$HOME/record/overlap" ;; esac
+done
+setsid bash "$APPS/current/fc-overlay" --socket /nowhere </dev/null >/dev/null 2>&1 &
+echo \$! >>"$HOME/record/helper.pids"
+sleep 0.3
+EOF
+  chmod +x "$APPS/current/fc-overlay" "$HOME/record/on-start"
+}
+kill_helpers() { local p; for p in $(cat "$HOME/record/helper.pids" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done; }
+
+case_crash_restart_with_helper() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  shim_systemctl 0
+  # The helper leaves by itself shortly after the crash: restart, without a TERM.
+  lingering_helper 15
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  touch "$BASE/camera-stopped"
+  # (the marker is dropped at the launcher's own start; the app leaves it again)
+  echo "touch \"$BASE/camera-stopped\"" >>"$HOME/record/on-start"
+  "$LAUNCHER" >/dev/null 2>&1; rc=$?
+  expect "helper still closing: launcher exits 0" eq "$rc" 0
+  expect "helper still closing: app restarted" eq "$(runs)" 2
+  expect "not mistaken for another instance" not_has "$BASE/launcher.log" "another instance"
+  expect "new app started after the old helper was gone" absent "$HOME/record/overlap"
+  expect "no TERM needed" absent "$HOME/record/helper.log"
+  expect "camera restored although the helper is still there" absent "$BASE/camera-stopped"
+  kill_helpers; rm -f "$HOME/record/helper.pids"
+  # A helper that stays gets TERM, then the app is restarted.
+  lingering_helper 600
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  s0=$(date +%s)
+  "$LAUNCHER" >/dev/null 2>&1
+  took=$(( $(date +%s) - s0 ))
+  expect "stuck helper: app restarted" eq "$(runs)" 2
+  expect "stuck helper: it got TERM" has "$HOME/record/helper.log" term
+  expect "stuck helper: gone before the new start" absent "$HOME/record/overlap"
+  expect "stuck helper: bounded wait (took ${took}s)" test "$took" -le 8
+  kill_helpers; rm -f "$HOME/record/helper.pids" "$HOME/record/helper.log"
+  # One that ignores TERM does not hold up the restart for more than about 5 s.
+  lingering_helper 600 ignore
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  s0=$(date +%s)
+  "$LAUNCHER" >/dev/null 2>&1
+  took=$(( $(date +%s) - s0 ))
+  expect "deaf helper: app restarted anyway" eq "$(runs)" 2
+  expect "deaf helper: bounded wait (took ${took}s)" test "$took" -ge 4 -a "$took" -le 10
+  kill_helpers
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
+# Crash handler, probes and the app's own launcher refresh are not "another Frame Cord".
+case_crash_restart_other_processes() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  shim_systemctl 0
+  mkdir -p "$HOME/record"
+  printf '#!/usr/bin/env bash\nsleep 20\n' >"$APPS/current/frame-cord-install.sh"
+  cat >"$HOME/record/on-start" <<EOF
+#!/usr/bin/env bash
+[ -e "$HOME/record/others" ] && exit 0
+for n in chrome_crashpad_handler vr-probe fc-input-probe fc-game-probe; do
+  setsid bash -c 'exec -a "\$0" sleep 20' "$APPS/current/\$n" </dev/null >/dev/null 2>&1 &
+  echo \$! >>"$HOME/record/others"
+done
+setsid bash "$APPS/current/frame-cord-install.sh" --refresh-launcher </dev/null >/dev/null 2>&1 &
+echo \$! >>"$HOME/record/others"
+touch "$BASE/camera-stopped"
+sleep 0.3
+EOF
+  chmod +x "$HOME/record/on-start"
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "app restarted" eq "$(runs)" 2
+  expect "camera restored" absent "$BASE/camera-stopped"
+  for p in $(cat "$HOME/record/others"); do kill -KILL "$p" 2>/dev/null; done
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
+# A newer launch that shows up while the crashed app's launcher is waiting is still seen, and
+# neither its helper nor the old one is touched (the newer launch closes the old one itself).
+case_crash_restart_newer_launch() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.5
+  lingering_helper 600
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  "$LAUNCHER" >/dev/null 2>&1 & lp=$!
+  crashed() { grep -q "restart 1 of" "$BASE/launcher.log" 2>/dev/null; }
+  wait_for 5 crashed
+  sleep 1.2   # in the wait for the old helper now
+  spawn_sleeper "$APPS/current/newer-main.sh"; other="$SPAWNED"
+  wait "$lp"; rc=$?
+  expect "old launcher exits 0" eq "$rc" 0
+  expect "leaves the newer instance be" has "$BASE/launcher.log" "another instance is running"
+  expect "no second start" eq "$(runs)" 1
+  expect "helper left to the newer launch" absent "$HOME/record/helper.log"
+  kill "$other" 2>/dev/null; kill_helpers; rm -f "$HOME/record/on-start"
+  # A newer launch that is still closing things (it holds the launch lock) counts too.
+  command -v flock >/dev/null 2>&1 || return 0
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  "$LAUNCHER" >/dev/null 2>&1 & lp=$!
+  wait_for 5 crashed
+  flock "$BASE/launch.lock" sleep 4 & holder=$!
+  wait "$lp"; rc=$?
+  expect "lock held: exits 0" eq "$rc" 0
+  expect "lock held: no second start" eq "$(runs)" 1
+  expect "lock held: says so" has "$BASE/launcher.log" "another launch is in progress"
+  wait "$holder" 2>/dev/null
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1481,6 +1622,7 @@ CASES=(
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
   style_and_banner preflight yes_flag check_report check_redaction check_read_only version_flag
   check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts
+  crash_restart_with_helper crash_restart_other_processes crash_restart_newer_launch
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )
 
