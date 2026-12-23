@@ -43,7 +43,7 @@ Tests `tools/install.sh` against a mocked GitHub API, in a temp directory with a
 Run them locally:
 
 ```bash
-shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh
+shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh app/vr-probe/*.sh app/fc-overlay/*.sh
 bash tools/check-sync.sh
 tests/install.test.sh
 ```
@@ -69,9 +69,9 @@ CI has no Steam Frame. These need a person with a headset:
 - Launcher restart after a real SteamVR restart.
 - Updates and rollback from a real GitHub release.
 - The overlay measurements from `vr-probe` on the real runtime.
-- The Frame Cord overlay itself (`FRAME_CORD_OVERLAY=1`): dashboard tab, picture, pointer position, click, scroll, frame rate and CPU, SteamVR restart. Steps are in HISTORY.md.
+- The Frame Cord overlay itself (`FRAME_CORD_OVERLAY=1`): dashboard tab, picture, pointer position, click, scroll, frame rate and CPU, SteamVR restart. Steps are in OVERLAY-WINDOW.md (see above).
 
-Before merging a Vesktop bump or a change to these areas, test them on the Frame, following the safety rules in [DEVICE.md](DEVICE.md), and write the result in [STATUS.md](STATUS.md). The overlay test steps are listed under "SteamVR overlay" in [HISTORY.md](HISTORY.md).
+Before merging a Vesktop bump or a change to these areas, test them on the Frame, following the safety rules in [DEVICE.md](DEVICE.md), and write the result in [STATUS.md](STATUS.md). For the overlay, use the test steps in [OVERLAY-WINDOW.md](https://github.com/DerTrolli/frame-cord/blob/claude/project-thread-1k1xzo/docs/OVERLAY-WINDOW.md), section 7.
 
 ## `tools/perf-check.sh`
 

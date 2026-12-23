@@ -19,6 +19,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | PR | What | State |
 | --- | --- | --- |
 | [#4](https://github.com/DerTrolli/frame-cord/pull/4) frame.25 "ready for friends" | Welcome screen, friendly installer, `install.sh --check/--version/--yes`, Lite 480p30 cap, overlay spawn fix, overnight review fixes, bug-report template | Draft. CI was green on its own branch. **Conflicts with `main`** in `app/VERSION` and `docs/STATUS.md` (keep frame.25) and its patch numbers 0030 to 0032 overlap with `main`'s 0030. Its text calls the Lite cap "frame.24", but the released frame.24 does not contain it. Needs a rebase, renumbering and `app/build.sh --check` again. |
+| [#8](https://github.com/DerTrolli/frame-cord/pull/8) | Plan for Discord's own SteamVR window, previews, and unit-tested parts that are not wired in | Draft. |
 | [#6](https://github.com/DerTrolli/frame-cord/pull/6) | Current-state table for the old STATUS | Draft, replaced by this file. Can be closed. |
 
 PRs #1, #2 and #3 were closed without merging on their own: their work is in #4, so **none of it is on `main`** (including the Lite 480p30 cap and the fixes from the Dec 18 review).
@@ -38,7 +39,7 @@ PRs #1, #2 and #3 were closed without merging on their own: their work is in #4,
 | Autostart with the headset | **Not verified** | The installer writes a `~/.config/autostart` entry. |
 | Lite profile on battery | Unplugged behaviour not verified | Battery detection reads sysfs. |
 | Rollback (`install.sh --rollback`) | Not verified on the device | Covered by installer tests. |
-| SteamVR window (`FRAME_CORD_OVERLAY=1`) | **Never used by hand** | Headless smoke runs on frame.18 to frame.20 left the compositor running. Pointer, scroll, keyboard, call bar and Restart are untested. |
+| SteamVR window (`FRAME_CORD_OVERLAY=1`) | **Never used by hand** | Start tests over SSH on frame.18 to frame.20 left the compositor running (0.29 ms per frame on frame.18). Pointer, scroll, keyboard, call bar and Restart are untested. |
 | Fist-to-face mute, controller menu | Not built | `fc-input-probe` ships to decide the design. |
 | Quit fix of frame.24 | Not tried on the device | |
 
@@ -56,4 +57,5 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 6. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
 7. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.
 8. The bump pull requests that CI opens get no checks of their own (GitHub does not start workflows for them); run `app/build.sh --check` on the branch.
-9. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.
+9. **The overlay helper may start SteamVR** if it is not running, which another project reports can leave the headset stuck on passthrough. It connects without checking first, and ARCHITECTURE used to say it never starts SteamVR. Not verified, not fixed. Fix it before the next overlay test ([plan, finding 12](https://github.com/DerTrolli/frame-cord/blob/claude/project-thread-1k1xzo/docs/OVERLAY-WINDOW.md)).
+10. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.

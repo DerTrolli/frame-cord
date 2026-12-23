@@ -1,6 +1,6 @@
 # History
 
-The dated log that used to be in STATUS.md, oldest first. It records what was believed at the time; [STATUS.md](STATUS.md) is the current truth.
+The dated log that used to be in STATUS.md, oldest first. It records what was believed at the time; [STATUS.md](STATUS.md) is the current truth. Its "Next" lists and test steps are old: do not follow them.
 
 
 ## Done

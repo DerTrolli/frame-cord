@@ -6,7 +6,7 @@ The host name, address and login for the owner's headset are deliberately not in
 
 1. **One user of the headset at a time.** Another project (hand tracking) installs and tests on the same Frame. Check before you install, restart SteamVR or start a test.
 2. **Offline first.** Builds, automated tests and the installer tests pass before anything goes to the device.
-3. **Smoke test over SSH before the owner does anything.** Headless, time-boxed, checks that SteamVR's compositor still runs afterwards.
+3. **Smoke test over SSH before the owner does anything.** With the headset unworn, time-boxed, checking that SteamVR's compositor still runs afterwards (commands below).
 4. **Never push and activate on a live headset.** Announce each test, limit it (about 30 s where it can be), and make it switch itself off. Stop a test with `FRAME_CORD_STOP_AFTER=<seconds>` in the launcher's environment. Do not wrap the launcher in `timeout`: it signals the whole process group and produces crash dumps (`timeout -s TERM` on a plain ffmpeg or probe run is fine).
 5. **Say "start test" before the owner tests anything**, then give one precise instruction and wait for "ready". No timers to race.
 6. **Warn before interrupting a game**, and do not run heavy jobs while the headset is worn (head tracking has died under load).
@@ -30,7 +30,33 @@ pgrep -x vrcompositor                             # same PID before and after a 
 
 `tools/perf-check.sh` (read-only) records CPU, GPU clock and temperature while you play, stream at 720p and 480p, and stop. See [TESTING.md](TESTING.md).
 
-An SSH shell has no display. Frame Cord started without `DISPLAY` and `WAYLAND_DISPLAY` still came up in a smoke test (Dec 20), but it did not draw on any screen you can see. Start what the owner should see from Konsole in VR.
+## Smoke test over SSH
+
+SteamVR must already be running. This is not invisible: the launcher borrows the live session's display, and it closes a running Frame Cord first. So do it with the headset unworn and no call or stream going.
+
+```bash
+pgrep -x vrcompositor
+FRAME_CORD_UPDATE=0 FRAME_CORD_STOP_AFTER=30 ~/.local/bin/frame-cord
+pgrep -x vrcompositor          # same number as before
+tail -n 60 ~/.local/share/frame-cord/app.log
+coredumpctl list --since today
+```
+
+Start what the owner should see from Konsole in VR.
+
+## Putting a test build on the headset
+
+Pull request checks upload no build, so build on a machine that can (`app/build.sh`, see [TESTING](TESTING.md)). Then:
+
+1. Rename the tarball and its `.sha256` to a test version that sorts below the next release, for example `frame-cord-1.7.2-frame.24.test1-arm64.tar.gz`. The installer takes the version from the file name. (The app's own log still shows the version from `app/VERSION`.)
+2. Do not keep the released number: that overwrites the release and leaves nothing to roll back to. Do not use the next number: the real release would never install.
+3. Copy both files over and run `~/.local/share/frame-cord/install.sh --from <tarball>`.
+4. Smoke test as above.
+5. When done: `~/.local/share/frame-cord/install.sh --rollback`.
+
+This procedure was written from the installer's code and has **not been run** on the headset.
+
+**Overlay only:** do not start it unless SteamVR is already running. Connecting may start SteamVR's server and leave the headset stuck on passthrough (reported by [framecorder](https://github.com/coah80/framecorder#readme), not verified by us).
 
 ## Device facts
 

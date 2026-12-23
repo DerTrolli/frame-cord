@@ -26,7 +26,13 @@ _Pending: that research was still running when this was written._
 <!-- RESEARCH-OVERLAY: filled from the "Give Discord its own SteamVR window" research -->
 ## Own SteamVR window: research results
 
-_Pending: that research was still running when this was written._
+Full document with sources, previews and test steps: [docs/OVERLAY-WINDOW.md](https://github.com/DerTrolli/frame-cord/blob/claude/project-thread-1k1xzo/docs/OVERLAY-WINDOW.md) (draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8); once merged it is `docs/OVERLAY-WINDOW.md`). Read it before touching the overlay.
+
+- Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
+- Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
+- Order: (0) do not let the helper start SteamVR, (1) floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
+- Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in.
+- **Open choice for the owner:** how to call the window in a game (recommended: buttons on the left wrist), which wrist, starting size.
 
 ## The owner's wishes
 

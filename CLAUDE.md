@@ -12,7 +12,11 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 
 ## Five things that will hurt if you miss them
 
-1. **Merging to `main` can publish a release.** A change under `app/**` on `main` builds and tests, and if `app/VERSION` names a version with no release yet, CI publishes it. Every installed launcher picks it up on its next start. Only the owner decides to merge a version bump.
+1. **Merging to `main` reaches headsets.** There are two paths, and only the owner decides to merge either:
+   - `app/**`: if `app/VERSION` names a version with no release yet, CI builds and publishes it, and every installed launcher picks it up.
+   - `tools/install.sh`: ships **immediately**, without any version bump. Every app start downloads it from `main` and rewrites the launcher.
+
+   Also: **never run the `app` workflow by hand** (`workflow_dispatch`) on a branch. That run publishes a release from whatever branch you pick.
 2. **Never call `SetOverlayRaw` on the Frame.** It crashed SteamVR's compositor. Use Vulkan textures (`SetOverlayTexture`).
 3. **No headset test without the smoke check first.** Build and automated tests pass, then a headless smoke over SSH, then an announced, time-limited test that switches itself off. Only then does the owner get one in-headset step. See [docs/DEVICE.md](docs/DEVICE.md).
 4. **One chat at a time on the headset.** The hand-tracking project uses the same device. Before you install, restart or test, make sure no other session is using it; ask the owner if you cannot tell.
@@ -31,4 +35,4 @@ What these need installed is in [docs/TESTING.md](docs/TESTING.md). If one of th
 
 ## Keep these true
 
-Update STATUS, ROADMAP, DECISIONS and CHANGELOG-type notes in the same pull request as the change that makes them stale. A new session knows only what is in this repository.
+Update STATUS, ROADMAP and DECISIONS in the same pull request as the change that makes them stale. A new session knows only what is in this repository.

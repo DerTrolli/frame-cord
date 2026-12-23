@@ -13,16 +13,15 @@ One line each, with the reason. Every agent reads this before working. Later row
 | 2026-12-13 | Shell scripts must pass `shellcheck -S warning` in CI | Cheap gate before review |
 | 2026-12-13 | (Replaced: the repo is public) Repo stays private until the v1 beta; Phase 0 probe runs as a downloaded file or with a read-only token | User request |
 | 2026-12-13 | Pin a tested Vesktop version; a scheduled CI job checks new Vesktop releases, runs the test gates and opens a PR to bump the pin | Upstream moves fast; updates must not break the app |
-| 2026-12-13 | App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
+| 2026-12-13 | (Replaced: the update installs silently in the background) App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
 | 2026-12-13 | v1 beta ships with full README, CONTRIBUTING, ARCHITECTURE and TESTING docs so forks can build and test easily | User request |
 | 2026-12-13 | Pin Vesktop by version + SHA-256 in tools/try-vesktop.sh; tools/bump-vesktop.sh + weekly workflow propose bumps | Stale pin caused an outdated warning; bumps stay reviewable |
-| 2026-12-13 | Under gamescope, start Vesktop with XDG_SESSION_TYPE=wayland and --ozone-platform=x11 so Chromium uses the ScreenCast portal (PipeWire) instead of X11 capture | X11 capture can't see VR games and crashed on full screen; approach from Steamcord (BSD-3) |
-| 2026-12-13 | Camera via PipeWire (WebRtcPipeWireCamera) instead of raw V4L2 | Raw V4L2 SteamVR camera showed swapped colours |
+| 2026-12-13 | (Replaced: the headset camera is used, not the portal) Under gamescope, start Vesktop with XDG_SESSION_TYPE=wayland and --ozone-platform=x11 so Chromium uses the ScreenCast portal (PipeWire) instead of X11 capture | X11 capture can't see VR games and crashed on full screen; approach from Steamcord (BSD-3) |
+| 2026-12-13 | (Replaced: the app reads the SteamVR V4L2 camera) Camera via PipeWire (WebRtcPipeWireCamera) instead of raw V4L2 | Raw V4L2 SteamVR camera showed swapped colours |
 | 2026-12-14 | SteamVR overlay phase 0: standalone C++ `vr-probe` (app/vr-probe) shipped in the app tarball next to frame-cord with OpenVR v2.15.6 `libopenvr_api.so` (pinned, sha256-checked, BSD-3); tested against a mock lib | Measure real overlay input, keyboard and SetOverlayRaw cost on the Frame before choosing how to build the VR window |
 | 2026-12-14 | Overlays never use `SetOverlayRaw`; vr-probe submits Vulkan textures (`SetOverlayTexture`, images created once), OpenVR v2.18.4, shutdown: hide, wait, clear, destroy, wait, VR_Shutdown | On the Frame (SteamVR 2.19.5) repeated SetOverlayRaw failed with error 23 after ~9 s and vrcompositor died with SIGBUS after the client left (same crash seen with another overlay) |
 | 2026-12-14 | SteamVR overlay phase 1: separate C++ helper `fc-overlay` (app/fc-overlay) owns OpenVR (VRApplication_Overlay) and one dashboard overlay "Frame Cord" (1280x800, 1.4 m, thumbnail); Electron renders Discord offscreen and hands frames over in shared memory (/dev/shm/frame-cord-overlay-<uid>, two slots, dirty rectangle) with JSON lines on a Unix socket; opt-in with FRAME_CORD_OVERLAY=1, only in gamescope and only if the helper is installed | OpenVR must not run inside Electron (a SteamVR restart or an OpenVR crash must not take Discord down; the helper is restarted with backoff). Shared memory + socket keeps the 4 MB frames out of the pipe; the helper uploads only the dirty rectangle into a VkImage created once (0.09 ms per SetOverlayTexture on the Frame) |
 | 2026-12-14 | Overlay: the main window becomes offscreen (`webPreferences.offscreen`, 30 fps, forced device scale factor 1) and paints only while the dashboard tab is shown (`stopPainting` otherwise); no splash window, no flat window in VR mode | Lite on battery: nothing is rendered or copied while the overlay is hidden. The opt-in flag keeps the flat window for everyone else until the overlay has been tried on the Frame. Keyboard input is not part of phase 1 |
-License: GPL-3.0-or-later, decided Dec 14 (`LICENSE`).
 
 ## 2026-12-13: Build our own app from Vesktop source (patch queue)
 - User asked for our own build instead of wrapping the Vesktop release. Frame Cord = Vesktop at the tag in app/UPSTREAM + app/patches/*.patch, built by app/build.sh and released by CI (app-v<app/VERSION>) only after all tests pass.
@@ -40,5 +39,6 @@ License: GPL-3.0-or-later, decided Dec 14 (`LICENSE`).
 | 2026-12-14 | Never head-locked; hands-free mute is a fist at the face (both fists: full mute), with an optional controller menu later | Owner's wish |
 | 2026-12-14 | Releases come from `app/VERSION` on `main`, not from tags | Cloud sessions cannot push tags |
 | 2026-12-20 | Vulkan scaler stays the default, CPU scaler the fallback | A/B on the device: three times less CPU, no noticed stutter |
+| 2026-12-14 | License: GPL-3.0-or-later | Matches Vesktop |
 | 2026-12-23 | Frame Cord moves to its own local Claude Code chat; hand tracking stays in the old project; only one of them uses the headset at a time | One repo, mostly device work; the owner agreed |
 

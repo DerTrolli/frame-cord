@@ -168,7 +168,7 @@ webContents.sendInputEvent                                          dashboard ov
 
 **Helper** (`app/fc-overlay`, one C++ file plus `vkup.hpp`, which is the probe's Vulkan code with partial uploads):
 
-- `VR_Init` as `VRApplication_Overlay` (never starts SteamVR), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
+- `VR_Init` as `VRApplication_Overlay` (meant not to start SteamVR, but `openvr.h` promises that only for `VRApplication_Background`; see [STATUS](STATUS.md#known-bugs-and-risks)), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
 - Per frame notice: copies the dirty rectangle from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check), and once at the start so that the overlay has a texture.
 - Event loop: 11 ms while visible, 100 ms while hidden. Mouse moves are coalesced per poll.
 - Exit order: `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SteamVR's quit event, or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
