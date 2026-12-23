@@ -74,7 +74,8 @@ inline Hit hit_panel(const Pose &laser, const Pose &panel, float w, float h, flo
 // A pose at p whose front looks at `eye`, level (no roll).
 inline Pose facing(V3 p, V3 eye) {
     V3 z = eye - p;
-    if (std::hypot(z.x, z.z) < 0.05f) z = {z.x, 0, 0.05f};  // straight above or below: no yaw to take
+    const float flat = std::hypot(z.x, z.z);
+    if (flat < 0.01f) z = {0, z.y, std::max(flat, 0.001f)};  // straight above or below: no yaw to take, the tilt stays
     z = norm(z);
     V3 x = norm(cross({0, 1, 0}, z));
     return {x, cross(z, x), z, p};
@@ -88,24 +89,41 @@ inline Pose below(const Pose &panel, float h, float gap, float under_h) {
 
 // Whether a panel may take the laser (and with it the controllers) from the game. Turning it on needs a laser that
 // rests on the panel: one that sweeps across it, as in a rhythm game, does not count. A held button keeps it.
+// Pass one combined hit for everything that takes the laser (picture, active corner, window bar, question bar), with
+// x and y in the window's plane for all of them. With the picture alone, the corners and the X cannot be reached
+// directly: the laser would have to go off the picture while it is still on.
 struct Aim {
     static constexpr double DWELL = 0.15, LINGER = 0.3;
+    static constexpr double SPAN = 0.05;  // the speed is taken over at least this long, or tracking noise looks fast
+    static constexpr double MISS = 0.05;  // off the panel this long does not restart the dwell
+    static constexpr double GAP = 0.15;   // no update for longer than this while off: start over (a 100 ms wait takes a little more)
     static constexpr float MAX_SPEED = 1.0f, ARRIVE = 0.0f, LEAVE = 0.08f;  // m/s across the panel; margins in metres
+    struct Sample {
+        float x = 0, y = 0;
+        double t = -1;  // below 0: none
+    };
     bool on = false;
-    double since = -1, last = -1, last_t = -1;
-    float lx = 0, ly = 0;
+    double since = -1, last = -1, last_t = -1, gone = -1;  // gone: off the panel since
+    Sample ref, next;  // where the laser was: ref is SPAN old or more, as soon as there was time for that
     float margin() const { return on ? LEAVE : ARRIVE; }
+    void reset() { *this = Aim(); }  // when the window hides or locks
     bool update(const Hit &h, bool held, double t) {
-        if (!on) {
-            bool calm = h.on;
-            if (h.on && since >= 0 && t > last_t) calm = std::hypot(h.x - lx, h.y - ly) <= MAX_SPEED * (float)(t - last_t);
+        const double pause = t - last_t;
+        if (on ? !held && pause > LINGER : pause > GAP + 1e-6) reset();
+        last_t = t;
+        if (!on && !h.on && gone < 0) gone = t;
+        if (!on && h.on) {
+            if (ref.t < 0 || (gone >= 0 && t - gone > MISS)) since = -1, ref = next = {h.x, h.y, t};  // new on the panel
+            else if (t - next.t >= SPAN) ref = next, next = {h.x, h.y, t};
+            gone = -1;
+            const double age = t - ref.t;
+            const bool calm = age < SPAN || std::hypot(h.x - ref.x, h.y - ref.y) <= MAX_SPEED * (float)age;
             if (!calm) since = -1;
-            if (h.on && since < 0) since = t;
-            on = h.on && calm && t - since >= DWELL;
+            else if (since < 0) since = t;
+            on = calm && t - since >= DWELL;
         }
         if (h.on || held) last = t;
-        if (on && t - last > LINGER) on = false, since = -1;
-        lx = h.x, ly = h.y, last_t = t;
+        if (on && t - last > LINGER) on = false, since = -1, ref.t = -1;
         return on;
     }
 };
@@ -113,40 +131,125 @@ struct Aim {
 // Carries the window with the hand that grabbed it (grab button, or a fist with tracked hands): the grabbed point
 // stays on the laser, the window stays level and turns its front to the head. The stick moves it along the laser;
 // so does moving the hand toward or away from it, further than the hand itself (tracked hands have no stick).
+// What counts as a push is the hand against the head: walking moves both, so it carries the window along, and so does
+// turning on the spot. The price: leaning only the head toward the window brings it closer too, until it is back.
 struct Grab {
     bool on = false;
     static constexpr float REACH = 3;  // metres the window goes per metre the hand is pushed or pulled
+    static constexpr float NEAR = 0.3f, FAR = 4.0f;  // metres: how close and how far it goes
+    static constexpr double LOST = 1.0;   // the hand not tracked for this long ends the grab
+    static constexpr double AWAY = 0.25;  // back after this long: take hold anew
+    static constexpr double STEP = 0.1;   // most time one step of the smoothing covers
+    static constexpr float CALM = 0.1f;   // seconds of smoothing for measuring a push
     bool moving = false;  // a short press must not nudge the window
     int hand = -1;
-    float dist = 1;
-    V3 at;   // where the hand was last
-    V3 off;  // from the grabbed point to the window's centre, in the window's axes
+    float want = 1;  // the distance the wearer chose, along the laser from the hand to the grabbed point
+    float dist = 1;  // the distance in use: `want`, or as near to it as place() can do
+    float most = 1;  // the largest `want` this grab has had
+    int level = 0, face = 0;  // the two limits in place(): each holds it farther (1) or nearer (-1) than `want`, or not
+    V3 off;          // from the grabbed point to the window's centre, in the window's axes
+    V3 at, along;    // smoothed: the hand from the eyes, and the laser's direction
+    bool based = false;  // both are set
     double t0 = 0, last_t = 0, last_valid = 0;
     void start(int h, const Pose &laser, const Pose &win, const Hit &hit, V3 fallback_point, double t) {
-        on = true, moving = false, hand = h, t0 = last_t = last_valid = t;
-        dist = std::clamp(hit.on ? hit.dist : len(fallback_point - laser.p), 0.2f, 4.0f);
-        at = laser.p;
+        on = true, moving = false, based = false, hand = h, t0 = last_t = last_valid = t;
+        level = face = 0, want = dist = most = std::clamp(hit.on ? hit.dist : len(fallback_point - laser.p), 0.2f, FAR);
         off = local(win, win.p - (hit.on ? laser.p - laser.z * hit.dist : fallback_point));
+    }
+    // Ask every loop, whether the hand is tracked or not; call carry() only while it is. False: there is no grab.
+    bool alive(bool valid, double t) {
+        if (t - last_valid > LOST) on = false;
+        else if (valid) last_valid = t;
+        return on;
     }
     // The stick of the same hand, -1..1, for dt seconds: forward pushes the window away, back pulls it closer.
     void stick(float y, float dt) {
-        if (std::fabs(y) > 0.15f) dist = std::clamp(dist * std::exp(y * dt * 1.2f), 0.3f, 4.0f);
+        if (std::fabs(y) > 0.15f) want = dist = std::clamp(dist * std::exp(y * dt * 1.2f), NEAR, FAR);
     }
-    // The next pose of the window
+    // The next pose of the window. May end the grab (alive() says so): when the hand comes back pointing somewhere the
+    // window cannot follow from where it is.
     Pose carry(const Pose &laser, const Pose &win, V3 eye, double t) {
-        if (t - t0 < 0.15) {
-            last_t = t, at = laser.p;
+        const V3 dir = laser.z * -1;
+        const bool back = t - last_t > AWAY;
+        if (back) {  // take hold of the window where it is: what the hand did meanwhile must not move it
+            dist = std::clamp(dot(win.p - rotate(win, off) - laser.p, dir), NEAR, FAR);
+            off = local(facing(win.p, eye), win.p - (laser.p + dir * dist));
+            level = face = 0, want = most = dist;
+            if (len(place(laser.p, dir, eye) - win.p) > 0.05f) on = false;
+        }
+        if (back || !based || t - t0 < 0.15) {
+            based = true, at = laser.p - eye, along = dir, last_t = t;
             return win;
         }
         moving = true;
-        dist = std::clamp(dist + (REACH - 1) * dot(laser.p - at, laser.z * -1), 0.3f, 4.0f);
-        at = laser.p;
-        V3 point = laser.p - laser.z * dist;
-        Pose to = win;
-        for (int i = 0; i < 3; i++) to = facing(point + rotate(to, off), eye);
-        float k = 1 - std::exp(-(float)(t - last_t) / 0.05f);  // takes the shake out of tracked hands
+        const float dt = (float)std::min(t - last_t, STEP);
         last_t = t;
-        return facing(win.p + (to.p - win.p) * k, eye);
+        want = std::clamp(want + (REACH - 1) * pushed(laser.p - eye, dir, 1 - std::exp(-dt / CALM)), NEAR, FAR);
+        const V3 centre = place(laser.p, dir, eye);
+        const float k = 1 - std::exp(-dt / 0.05f);  // takes the shake out of tracked hands
+        V3 next = win.p + (centre - win.p) * k;
+        if (len(next - eye) < NEAR) next = eye + norm(next - eye) * NEAR;  // the straight way there can cut past the head
+        return facing(next, next + win.z + (norm(eye - next) - win.z) * k);  // the turn is smoothed as well
+    }
+    // How far the hand went along the laser since the last step, seen from the eyes. When the wearer turns, the hand
+    // goes round the eyes and the laser turns with it: the turn both have in common is taken off. Nothing else is
+    // dropped, so tracking noise does not add up.
+    float pushed(V3 hand_now, V3 dir, float k) {
+        auto turn = [](V3 a, V3 b) { return std::atan2(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z); };  // about up, from a to b
+        const V3 to = at + (hand_now - at) * k, ahead = along + (dir - along) * k;
+        const float a = turn(at, to), b = turn(along, ahead), both = a * b > 0 ? (std::fabs(a) < std::fabs(b) ? a : b) : 0;
+        const V3 round{at.x * std::cos(both) + at.z * std::sin(both), at.y, at.z * std::cos(both) - at.x * std::sin(both)};
+        at = to, along = ahead;
+        return dot(to - round, ahead);
+    }
+    // Where the centre belongs: the window there, turned to the eyes, has the grabbed point on the laser. Solved
+    // directly: trying it step by step runs away when a wide window is held far from its middle. Sets dist from want.
+    V3 place(V3 from, V3 dir, V3 eye) {
+        const V3 e = eye - from;
+        const float side = off.x * off.x + off.y * off.y, least = std::max(NEAR + off.z, 0.0f);
+        // Where a*d^2 - 2*b*d + c is below 0: the stretch of the laser between lo and hi
+        auto stretch = [](float a, float b, float c, float &lo, float &hi) {
+            const float disc = b * b - a * c;
+            if (a <= 1e-6f || disc <= 0) return false;
+            lo = (b - std::sqrt(disc)) / a, hi = (b + std::sqrt(disc)) / a;
+            return true;
+        };
+        // Once the window is held off, `want` stays on that side of the stretch: else it would jump past the head
+        // when the stretch moves over it.
+        auto inside = [this](int held, float lo, float hi) {
+            if (held > 0) want = std::max(want, lo), dist = std::max(dist, lo);
+            if (held < 0) want = std::min(want, hi), dist = std::min(dist, hi);
+            return dist >= lo && dist <= hi;
+        };
+        const float drop = e.y - dir.y * dist;  // from the grabbed point up to the eyes, as it was last
+        float lo, hi;
+        dist = want;
+        // No level window has the point there: measured level, it must be off.x from the eyes and a bit more; more
+        // still (off.y) where the eyes are far above a grab over the middle, or below one under it, else the window
+        // would have to tip over. This holds back a pull. It never pushes past where the grab has already been, so a
+        // laser that turns steeply does not send the window away.
+        most = std::max(most, dist);
+        const float tip = drop * off.y < 0 ? std::fabs(off.y) : 0.0f;
+        const float ahead = std::max(tip + 0.02f, std::min(std::fabs(off.x), NEAR));  // the level part besides off.x
+        const float apart = off.x * off.x + ahead * ahead;
+        if (stretch(dir.x * dir.x + dir.z * dir.z, e.x * dir.x + e.z * dir.z, e.x * e.x + e.z * e.z - apart, lo, hi) && inside(level, lo, hi))
+            level = hi <= most ? 1 : level, dist = std::min(hi, most);
+        else level = 0;
+        // Keep the face out: with d from the eyes to the centre, |eye - point|^2 = off.x^2 + off.y^2 + (d + off.z)^2,
+        // and d is NEAR or more. To the nearer end of the stretch that is too close, never under NEAR on the laser.
+        if (stretch(1, dot(e, dir), dot(e, e) - side - least * least, lo, hi) && inside(face, lo, hi))
+            face = lo < NEAR ? 1 : face ? face : dist - lo < hi - dist ? -1 : 1, dist = face < 0 ? lo : hi;
+        else face = 0;
+        const V3 v = e - dir * dist;  // from the grabbed point to the eyes; in the window's axes (off.x, off.y, front)
+        const float front = std::sqrt(std::max(dot(v, v) - side, 0.0f));
+        // Tilt from the height of v, then turn from its level part. w: front's share of the level part, never
+        // negative. A point out of reach (a steep laser on a grab far from the middle) gives the nearest tilt.
+        const float h = std::max(std::hypot(off.y, front), 1e-6f);
+        const float tilt = std::clamp(std::asin(std::clamp(v.y / h, -1.0f, 1.0f)) - std::atan2(off.y, front), -90 / DEG, 90 / DEG);
+        const float w = front * std::cos(tilt) - off.y * std::sin(tilt);
+        const float turn = std::atan2(v.x, v.z) - std::atan2(off.x, w > 0 ? w : 0.0f);
+        const V3 z{std::cos(tilt) * std::sin(turn), std::sin(tilt), std::cos(tilt) * std::cos(turn)};
+        return eye - z * std::max(front - off.z, NEAR);
     }
 };
 
@@ -243,6 +346,19 @@ struct Quit {
     void update(double t) { asking = asking && t - t0 < WAIT; }
 };
 
+// What a double press does: while the X question is up it only takes the question away, the window stays as it is.
+// A question left over from a window that is hidden by now does not count.
+inline void double_press(Open &open, Quit &quit) {
+    const bool asked = quit.asking && open.window;
+    quit.no();
+    if (!asked) open.double_press();
+}
+// Put back in the menu tab: the window goes, and the question with it.
+inline void put_back(Open &open, Quit &quit) {
+    quit.no();
+    open.put_back();
+}
+
 // On while `want` holds for `rise` seconds, off when it has not held for `fall` seconds.
 struct Latch {
     double rise, fall;
@@ -309,15 +425,19 @@ struct Settings {
     }
 };
 
+// As far as a window can have been put: the most a grab reaches from the hand, plus an arm from the eyes to the hand.
+constexpr float IN_REACH = Grab::FAR + 0.8f;
+
 // Where the window opens: where it was, if that is still in front of the wearer and in reach; else straight ahead.
 inline Pose open_pose(const Pose &head, const Pose *was, const Settings &s) {
     V3 fwd = {-head.z.x, 0, -head.z.z};
-    if (len(fwd) < 0.1f) fwd = {head.y.x, 0, head.y.z};  // looking straight up or down: the top of the head points ahead (down)
+    // Looking straight up or down: the top of the head points back (up) or ahead (down)
+    if (len(fwd) < 0.1f) fwd = V3{head.y.x, 0, head.y.z} * (head.z.y < 0 ? -1.0f : 1.0f);
     if (len(fwd) < 0.1f) fwd = {0, 0, -1};
     fwd = norm(fwd);
     if (was) {
         V3 to = was->p - head.p, flat = {to.x, 0, to.z};
-        if (len(flat) > 0.3f && len(to) < 3.0f && angle(fwd, flat) < 60 && dot(was->z, to) < 0) return *was;
+        if (len(flat) > 0.3f && len(to) < IN_REACH && angle(fwd, flat) < 60 && dot(was->z, to) < 0) return *was;
     }
     V3 p = head.p + fwd * s.dist + V3{0, s.up, 0};
     return facing(p, head.p);

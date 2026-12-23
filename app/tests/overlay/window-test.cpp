@@ -5,6 +5,7 @@
 #include "../../fc-overlay/src/window.hpp"
 
 #include <initializer_list>
+#include <random>
 #include <unistd.h>
 
 using namespace fw;
@@ -15,6 +16,19 @@ static bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) 
 static bool near(V3 a, V3 b, float eps = 1e-3f) { return len(a - b) < eps; }
 // A laser at p that points at `to`
 static Pose aim_at(V3 p, V3 to) { return facing(p, p + (p - to)); }
+// Tracking noise: normally distributed, the same on every run
+struct Noise {
+    std::mt19937 r;
+    explicit Noise(unsigned seed) : r(seed) {}
+    float next(float sd) {
+        const double a = (r() + 1.0) / 4294967296.0, b = r() / 4294967296.0;
+        return sd * (float)(std::sqrt(-2 * std::log(a)) * std::cos(6.283185307 * b));
+    }
+    V3 v3(float sd) {
+        const float x = next(sd), y = next(sd), z = next(sd);
+        return {x, y, z};
+    }
+};
 
 static void geometry() {
     const Pose win = facing({0, 1.5f, -1.2f}, {0, 1.6f, 0});
@@ -179,6 +193,420 @@ static void pushing() {  // tracked hands have no stick: pushing the hand sends 
     CHECK(near(len(win.p - from), 0.15f * Grab::REACH, 0.02f));
 }
 
+// Windows of every width, grabbed in the middle, at the edges and corners, 3 m away, above, level with and below the
+// eyes, then pulled to 0.3 m with the stick or by hand, at the loop times in use. The worst of each group counts.
+static void carrying() {
+    const V3 eye{0, 1.6f, 0}, hand{0.2f, 1.2f, -0.25f};
+    for (double dt : {0.011, 0.033, 0.1})
+        for (bool stick : {true, false}) {
+            float held = 0, still = 0, off_laser = 0, closest = 99, step = 0, near_face = 0;
+            int runs = 0;
+            for (float w : {0.5f, 1.0f, 2.0f, 2.6f})
+                for (float fx : {-0.48f, 0.0f, 0.48f})
+                    for (float fy : {-0.47f, 0.0f, 0.47f})
+                        for (float up : {-25.0f, 0.0f, 30.0f}) {
+                            Pose win = facing(eye + V3{0, 3 * std::sin(up / DEG), -3 * std::cos(up / DEG)}, eye);
+                            const V3 point = win.p + win.x * (fx * w) + win.y * (fy * w * 0.625f);
+                            Pose laser = aim_at(hand, point);
+                            const Hit h = hit_panel(laser, win, w, w * 0.625f, 0);
+                            if (!h.on) continue;
+                            runs++;
+                            Grab g;
+                            g.start(2, laser, win, h, point, 0);
+                            double t = dt;
+                            auto carry = [&] {
+                                const Pose next = g.carry(laser, win, eye, t);
+                                const float moved = len(next.p - win.p);
+                                closest = std::min(closest, len(next.p - eye));
+                                win = next;
+                                return moved;
+                            };
+                            for (; t < 0.5; t += dt) held = std::max(held, carry());
+                            const double from = t;
+                            const V3 start = laser.p, back = laser.z;
+                            for (; t < from + 2.5; t += dt) {
+                                if (stick) g.stick(-1, (float)dt);
+                                else laser.p = start + back * (1.35f * (float)std::min(1.0, (t - from + dt) / 2.4));
+                                step = std::max(step, carry());
+                            }
+                            for (const double rest = t; t < rest + 1.5; t += dt) {
+                                const float moved = carry();
+                                if (t > rest + 0.5) still = std::max(still, moved);
+                            }
+                            off_laser = std::max(off_laser, len(win.p - rotate(win, g.off) - (laser.p - laser.z * g.dist)));
+                            if (fx == 0 && fy == 0 && stick) near_face = std::max(near_face, len(win.p - eye));
+                        }
+            CHECK(runs == 4 * 3 * 3 * 3);
+            CHECK(held < 0.001f);       // a hand at rest: nothing moves
+            CHECK(still < 0.001f);      // and after the pull it settles within half a second, and stays
+            CHECK(off_laser < 0.01f);   // the grabbed point is on the laser
+            CHECK(closest > 0.29f);     // never in the face
+            CHECK(near_face < 0.85f);   // the pull did bring it close (the hand is half a metre from the eyes)
+            // Full stick 3.5 m out moves the grabbed point at about 4 m/s; a window that turns as it comes close
+            // swings somewhat faster. Twice that is the limit per step. Running away takes metres per step.
+            CHECK(step < 10 * (float)dt);
+        }
+}
+
+// A grab, and hand and head moving at a steady pace
+struct Carried {
+    static constexpr double DT = 0.011;
+    Grab g;
+    Pose win, laser;
+    V3 eye{0, 1.6f, 0};
+    double t = 0;
+    explicit Carried(float fx = 0) {
+        win = facing({0, 1.5f, -1.2f}, eye);
+        const V3 point = win.p + win.x * fx;
+        laser = aim_at({0.2f, 1.2f, -0.25f}, point);
+        g.start(2, laser, win, hit_panel(laser, win, 1, 0.625f, 0), point, 0);
+        move({}, {}, 0.5);
+    }
+    void step() {  // as the helper's loop does it
+        if (g.alive(true, t += DT)) win = g.carry(laser, win, eye, t);
+    }
+    void move(V3 hand_by, V3 eye_by, double seconds) {
+        const V3 hand0 = laser.p, eye0 = eye;
+        const int n = (int)(seconds / DT) + 1;
+        for (int i = 1; i <= n; i++) {
+            laser.p = hand0 + hand_by * ((float)i / n), eye = eye0 + eye_by * ((float)i / n);
+            step();
+        }
+        for (int i = 0; i < 50; i++) step();  // let it come to rest
+    }
+};
+
+static void walking() {
+    for (float fx : {0.0f, 0.3f}) {
+        Carried c(fx);
+        const V3 win = c.win.p, ahead{0, 0, -1}, dir = c.laser.z * -1;
+        const float dist = c.g.dist;
+        c.move(ahead, ahead, 1);
+        CHECK(near(c.win.p, win + ahead, 0.01f) && near(c.g.dist, dist));  // walking takes it along, as far off as before
+        c.move(ahead * -1, ahead * -1, 1);
+        CHECK(near(c.win.p, win, 0.01f) && near(c.g.dist, dist));
+        c.move({}, dir * 0.1f, 0.5);  // the head alone leans in: the window comes closer, and goes back with it
+        CHECK(near(c.g.dist, dist - 0.1f * (Grab::REACH - 1), 0.005f));
+        c.move({}, dir * -0.1f, 0.5);
+        CHECK(near(c.win.p, win, 0.01f) && near(c.g.dist, dist, 0.005f));
+        c.move(dir * 0.15f, {}, 0.5);  // the hand alone pushes
+        CHECK(near(c.g.dist, dist + 0.15f * (Grab::REACH - 1), 0.005f));
+        c.move(dir * -0.15f, {}, 0.5);
+        CHECK(near(c.win.p, win, 0.01f));
+        c.move(ahead + dir * 0.15f, ahead, 1);  // pushes while walking
+        CHECK(near(c.g.dist, dist + 0.15f * (Grab::REACH - 1), 0.005f) && near(c.win.p, win + ahead + dir * (0.15f * Grab::REACH), 0.02f));
+        c.move(dir * -0.15f, {}, 0.5);  // pulls after walking: counts at once, whatever was walked before
+        CHECK(near(c.g.dist, dist, 0.005f) && near(c.win.p, win + ahead, 0.02f));
+    }
+    // tracking noise of 3 mm on hand and head for 20 s does not add up
+    for (unsigned seed : {1u, 2u, 3u}) {
+        Carried c;
+        Noise n(seed);
+        const V3 win = c.win.p, hand = c.laser.p, eye = c.eye;
+        const float dist = c.g.dist;
+        float worst = 0, far = 0;
+        for (double until = c.t + 20; c.t < until;) {
+            c.laser.p = hand + n.v3(0.003f), c.eye = eye + n.v3(0.003f);
+            c.step();
+            worst = std::max(worst, len(c.win.p - win)), far = std::max(far, std::fabs(c.g.dist - dist));
+        }
+        CHECK(worst < 0.02f);
+        c.laser.p = hand, c.eye = eye;
+        for (int i = 0; i < 100; i++) c.step();
+        CHECK(near(c.win.p, win, 0.02f) && near(c.g.dist, dist, 0.02f) && far < 0.05f);  // no drift, along the laser either
+    }
+}
+
+// The wearer turns on the spot, eyes 0.1 m ahead of the turning axis, the hand beside the middle: the window goes round
+// with them and stays as far away. So it does on a circle walked while facing along it.
+static void turning() {
+    for (float noise : {0.0f, 0.002f})
+        for (float side : {-0.2f, 0.0f, 0.3f})
+            for (float round : {0.0f, 1.0f})  // metres from the axis to the middle of the walked circle
+                for (int deg : {-180, -90, 45, 90, 360}) {
+                    Noise n(7);
+                    float yaw = 0;
+                    auto body = [&](V3 v) {
+                        v.x += round;
+                        return V3{v.x * std::cos(yaw) + v.z * std::sin(yaw) - round, v.y, v.z * std::cos(yaw) - v.x * std::sin(yaw)};
+                    };
+                    const V3 eye0{0, 1.6f, -0.1f}, hand0{side, 1.2f, -0.4f}, at0{0, 1.5f, -1.3f};
+                    Pose win = facing(at0, eye0), laser = aim_at(hand0, at0);
+                    Grab g;
+                    g.start(2, laser, win, hit_panel(laser, win, 1, 0.625f, 0), at0, 0);
+                    double t = 0;
+                    const int turn = (int)(std::abs(deg) / 90.0 / 0.011), rest = 60;
+                    for (int i = -rest; i < turn + rest; i++) {
+                        yaw = deg / DEG * std::clamp((float)i / turn, 0.0f, 1.0f);
+                        const V3 hand = body(hand0) + n.v3(noise), eye = body(eye0) + n.v3(noise);
+                        win = g.carry(aim_at(hand, hand + body(at0) - body(hand0)), win, eye, t += 0.011);
+                    }
+                    CHECK(near(win.p, body(at0), noise > 0 ? 0.15f : 0.01f));
+                }
+}
+
+// Only the wrist turns, up to almost straight up or down and past the body, and back: no leaps, the window never in
+// the face, and in the end it is where it was, also when it had been pulled close from far away.
+static void swinging() {
+    const V3 eye{0, 1.6f, 0}, hand{0.2f, 1.2f, -0.25f};
+    const double dt = 0.011;
+    int runs = 0;
+    float closest = 99, jump = 0, astray = 0;
+    for (float w : {0.5f, 1.0f, 2.0f, 2.6f})
+        for (float fx : {-0.45f, 0.0f, 0.45f})
+            for (float fy : {-0.4f, 0.4f})
+                for (float pitch : {-85.0f, -40.0f, 0.0f, 40.0f, 85.0f})
+                    for (float yaw : {-150.0f, 0.0f, 60.0f, 150.0f}) {
+                        Pose win = facing(eye + V3{0, 0, -3}, eye);
+                        const V3 point = win.p + win.x * (fx * w) + win.y * (fy * w * 0.625f);
+                        const Pose held = aim_at(hand, point);
+                        const Hit h = hit_panel(held, win, w, w * 0.625f, 0);
+                        if (!h.on) continue;
+                        runs++;
+                        Grab g;
+                        g.start(2, held, win, h, point, 0);
+                        double t = 0;
+                        auto carry = [&](const Pose &laser) {
+                            const Pose next = g.carry(laser, win, eye, t += dt);
+                            jump = std::max(jump, len(next.p - win.p)), closest = std::min(closest, len(next.p - eye));
+                            win = next;
+                        };
+                        for (int i = 0; i < 30; i++) carry(held);
+                        for (int i = 0; i < 150 && g.dist > 1.5f; i++) g.stick(-1, (float)dt), carry(held);
+                        for (int i = 0; i < 60; i++) carry(held);
+                        const V3 was = win.p, d = held.z * -1;
+                        const float yaw0 = std::atan2(d.x, -d.z), pitch0 = std::asin(d.y);
+                        for (int i = 0; i <= 2 * 150 + 60; i++) {  // 1.65 s there and as long back
+                            const float k = std::max(1 - std::fabs(i / 150.0f - 1), i > 300 ? 0.0f : -1.0f);
+                            const float y = yaw0 + (yaw / DEG) * k, p = pitch0 + (pitch / DEG - pitch0) * k;
+                            carry(aim_at(hand, hand + V3{std::sin(y) * std::cos(p), std::sin(p), -std::cos(y) * std::cos(p)}));
+                        }
+                        if (std::fabs(yaw) < 90) astray = std::max(astray, len(win.p - was));  // past the body it may end up farther
+                    }
+    CHECK(runs == 4 * 3 * 2 * 5 * 4);
+    CHECK(closest > 0.299f);
+    CHECK(jump < 1.0f);
+    CHECK(astray < 0.05f);
+}
+
+// Grabbed by someone who moved since the window was turned to them: it turns over a few frames, not in one
+static void easing() {
+    const V3 eye{0.4f, 1.6f, 0.2f}, hand{0.6f, 1.2f, -0.05f};
+    Pose win = facing({0, 1.5f, -1.2f}, {0, 1.6f, 0});
+    const Pose laser = aim_at(hand, win.p);
+    const float first = angle(win.z, eye - win.p);
+    Grab g;
+    g.start(2, laser, win, hit_panel(laser, win, 1, 0.625f, 0), win.p, 0);
+    float most = 0;
+    for (double t = 0; t < 1; t += 0.011) {
+        const Pose next = g.carry(laser, win, eye, t);
+        most = std::max(most, angle(next.z, win.z)), win = next;
+    }
+    CHECK(first > 10 && most < first / 3 && angle(win.z, eye - win.p) < 0.5f);
+}
+
+static void losing() {
+    {
+        Grab g;
+        CHECK(!g.alive(true, 0));  // nothing grabbed
+        Carried c;
+        for (double t = c.t; t < c.t + 0.5; t += 0.011) CHECK(c.g.alive(true, t));
+        const double lost = c.t + 0.5;
+        CHECK(c.g.alive(false, lost + 0.5) && c.g.alive(false, lost + 0.9) && c.g.alive(true, lost + 0.95));
+        CHECK(c.g.alive(false, lost + 1.9) && !c.g.alive(false, lost + 2.0) && !c.g.on);
+        CHECK(!c.g.alive(true, lost + 2.01));  // over is over
+        Carried d;
+        CHECK(!d.g.alive(true, d.t + 1.5));  // back too late, however long nobody asked
+    }
+    // back after half a second, somewhere else and pointing elsewhere: the window does not jump
+    for (float fx : {0.0f, 0.4f})
+        for (V3 by : {V3{0, 0, -0.3f}, V3{0.3f, -0.2f, 0.2f}, V3{-0.4f, 0.1f, 0}}) {
+            Carried c(fx);
+            const V3 win = c.win.p;
+            c.laser = aim_at(c.laser.p + by, win + V3{0.3f, 0.2f, 0});
+            c.t += 0.5;
+            float moved = 0;
+            for (int i = 0; i < 50; i++) c.step(), moved = std::max(moved, len(c.win.p - win));
+            CHECK(moved < 0.01f);
+            CHECK(c.g.on);
+            const V3 ahead{0, 0, -0.5f};  // and carries on from there: walking takes it along
+            c.move(ahead, ahead, 0.5);
+            CHECK(near(c.win.p, win + ahead, 0.02f));
+        }
+    // a short gap: the smoothing does not treat it as time already gone by
+    Carried c;
+    const V3 win = c.win.p, side = c.laser.x * 0.1f;  // across the laser: no push
+    c.laser.p = c.laser.p + side;
+    c.t += 0.2 - Carried::DT;
+    c.step();
+    CHECK(len(c.win.p - win) < 0.09f && len(c.win.p - win) > 0.07f);
+}
+
+static void overhead() {
+    const V3 eye{0, 1.6f, 0};
+    for (float up : {1.2f, -1.0f, 0.4f})
+        for (V3 beside : {V3{0, 0, 0}, V3{0.005f, 0, 0}, V3{0, 0, 0.005f}, V3{-0.02f, 0, -0.02f}, V3{0, 0, 0.04f}}) {
+            const Pose p = facing(eye + V3{0, up, 0} + beside, eye);
+            CHECK(angle(p.z, eye - p.p) < 1.5f);  // the front looks at the eyes
+            CHECK(near(p.x.y, 0) && near(dot(p.x, p.y), 0) && near(cross(p.x, p.y), p.z) && near(len(p.x), 1));
+        }
+}
+
+// Head poses built directly: yaw to the left and pitch up, in degrees
+static Pose head_at(float yaw, float pitch) {
+    const float a = yaw / DEG, b = pitch / DEG;
+    const Pose turn{{std::cos(a), 0, -std::sin(a)}, {0, 1, 0}, {std::sin(a), 0, std::cos(a)}, {1, 1.7f, 2}};
+    const Pose nod{{1, 0, 0}, {0, std::cos(b), std::sin(b)}, {0, -std::sin(b), std::cos(b)}, {0, 0, 0}};
+    return turn * nod;
+}
+static void looking_up() {
+    const Settings s;
+    for (float yaw : {0.0f, 90.0f, 180.0f, -130.0f})
+        for (float pitch : {-90.0f, -87.0f, -84.0f, 0.0f, 84.0f, 85.0f, 87.0f, 90.0f}) {
+            const Pose head = head_at(yaw, pitch), p = open_pose(head, nullptr, s);
+            const V3 ahead{-std::sin(yaw / DEG), 0, -std::cos(yaw / DEG)};
+            CHECK(dot(p.p - head.p, ahead) > 0.9f * s.dist);  // in front of the wearer, not behind
+        }
+}
+
+static void reaching() {
+    const Settings s;
+    const Pose head = head_at(0, 0);
+    for (float d : {2.5f, 3.5f, 4.5f}) {
+        const Pose was = facing(head.p + V3{0, 0, -d}, head.p);
+        CHECK(near(open_pose(head, &was, s).p, was.p));  // as far as a grab can put it: still there
+    }
+    const Pose gone = facing(head.p + V3{0, 0, -(IN_REACH + 0.2f)}, head.p);
+    CHECK(near(open_pose(head, &gone, s).p, head.p + V3{0, s.up, -s.dist}));
+    CHECK(IN_REACH > Grab::FAR);
+}
+
+static Hit at_panel(float x, float y, float w) {
+    Hit h;
+    h.x = x, h.y = y, h.on = std::fabs(x) <= w / 2 && std::fabs(y) <= w * 0.3125f;
+    return h;
+}
+static void resting() {
+    // A laser at rest with tracking noise comes on and stays on, also with extra wake-ups 1 ms after a loop
+    for (double dt : {0.011, 0.033})
+        for (float sd : {0.002f, 0.004f, 0.006f, 0.008f})
+            for (bool wake : {false, true}) {
+                Aim a;
+                Noise n(7);
+                double on_at = -1;
+                bool dropped = false;
+                int i = 0;
+                auto feed = [&](double t) {
+                    const float x = n.next(sd), y = n.next(sd);
+                    const bool on = a.update(at_panel(x, y, 1), false, t);
+                    if (on && on_at < 0) on_at = t;
+                    dropped |= !on && on_at >= 0;
+                };
+                for (double t = 1; t < 6; t += dt, i++) {
+                    feed(t);
+                    if (wake && i % 4 == 0) feed(t + 0.001);
+                }
+                CHECK(on_at >= 0 && on_at < 1.6 && !dropped);
+            }
+    // Sweeps across, 1.5 m/s and faster, never turn it on
+    for (double dt : {0.011, 0.033, 0.1})
+        for (float speed : {1.5f, 2.5f, 4.0f})
+            for (float w : {0.5f, 1.0f, 2.6f})
+                for (float slope : {0.0f, 0.3f}) {
+                    bool ever = false;
+                    Noise n(11);
+                    for (int phase = 0; phase < 10; phase++) {
+                        Aim a;
+                        for (double t = 0; t * speed < w + 1; t += dt) {
+                            const float x = -w / 2 - 0.5f + speed * (float)(t + phase * dt / 10), ex = n.next(0.004f), ey = n.next(0.004f);
+                            ever |= a.update(at_panel(x + ex, slope * x + ey, w), false, 1 + t);
+                        }
+                    }
+                    CHECK(!ever);
+                }
+    // to and fro inside a wide window, as fast as a sabre
+    for (double dt : {0.011, 0.033, 0.1}) {
+        Aim a;
+        bool ever = false;
+        for (double t = 0; t < 20; t += dt) ever |= a.update(at_panel(0.6f * std::sin((float)t * 7), 0, 2.6f), false, t);
+        CHECK(!ever);
+    }
+    // one missed sample, or 40 ms off the panel, does not restart the dwell; 80 ms does
+    auto dwell = [](double dt, double from, double to) {  // off the panel between from and to; on by 0.22 s?
+        Aim a;
+        bool on = false;
+        for (double t = 0; t <= 0.22; t += dt) on = a.update(at_panel(t >= from && t < to ? 3.0f : 0, 0, 1), false, 1 + t);
+        return on;
+    };
+    CHECK(dwell(0.011, 9, 9) && dwell(0.011, 0.1, 0.14) && dwell(0.033, 0.09, 0.11));
+    CHECK(!dwell(0.011, 0.08, 0.16) && !dwell(0.033, 0.06, 0.14));
+    Aim m;
+    for (int i = 0; i < 60; i++) m.update(at_panel(i % 5 == 4 ? 3.0f : 0, 0, 1), false, 1 + i * 0.011);
+    CHECK(m.on);
+}
+
+// A hand that comes back pointing where the window could only follow with a leap lets go, any other takes hold anew
+static void returning() {
+    const V3 eye{0, 1.6f, 0};
+    int kept = 0, let_go = 0;
+    float moved = 0;
+    for (V3 hand : {V3{-0.35f, 1.2f, -0.3f}, V3{0.35f, 1.2f, -0.3f}})
+        for (float away : {0.8f, 1.2f, 3.0f})
+            for (float fx : {-0.45f, 0.0f, 0.45f})
+                for (float fy : {-0.4f, 0.0f, 0.4f})
+                    for (float pitch : {-85.0f, -60.0f, -30.0f, 0.0f, 30.0f, 60.0f, 85.0f})
+                        for (float yaw : {-130.0f, -60.0f, 0.0f, 60.0f, 130.0f}) {
+                            Pose win = facing(eye + V3{0, 0, -away}, eye);
+                            const V3 at = win.p, point = win.p + win.x * (fx * 2.6f) + win.y * (fy * 2.6f * 0.625f);
+                            Pose laser = aim_at(hand, point);
+                            const Hit h = hit_panel(laser, win, 2.6f, 2.6f * 0.625f, 0);
+                            if (!h.on) continue;
+                            Grab g;
+                            g.start(2, laser, win, h, point, 0);
+                            double t = 0;
+                            for (; t < 0.4; t += 0.011)
+                                if (g.alive(true, t)) win = g.carry(laser, win, eye, t);
+                            const float y = yaw / DEG, p = pitch / DEG;
+                            laser = aim_at(hand, hand + V3{std::sin(y) * std::cos(p), std::sin(p), -std::cos(y) * std::cos(p)});
+                            t += 0.6;
+                            for (const double until = t + 0.6; t < until; t += 0.011)
+                                if (g.alive(true, t)) win = g.carry(laser, win, eye, t);
+                            (g.on ? kept : let_go)++, moved = std::max(moved, len(win.p - at));
+                        }
+    CHECK(kept > 9 * let_go && let_go > 0 && moved < 0.06f);
+}
+
+static void pausing() {
+    const Hit on = at_panel(0, 0, 1), off = at_panel(3, 0, 1);
+    auto come_on = [&](Aim &a, double t) {
+        for (int i = 0; i < 30; i++) a.update(on, false, t + i * 0.011);
+        return t + 29 * 0.011;
+    };
+    // a loop that waits 100 ms takes a little more each time; the laser still comes on
+    for (double dt : {0.1005, 0.12}) {
+        Aim slow;
+        bool came = false;
+        for (double t = 1; t < 1.5; t += dt) came = slow.update(on, false, t);
+        CHECK(came);
+    }
+    // off: a longer pause starts over
+    Aim a;
+    for (double t = 0; t < 0.1; t += 0.011) a.update(on, false, t);
+    CHECK(!a.update(on, false, 1.0));
+    for (double t = 1.011; t < 1.1; t += 0.011) CHECK(!a.update(on, false, t));
+    CHECK(a.update(on, false, 1.16));
+    // on: a short pause keeps it, one longer than LINGER turns it off, unless a button is held
+    double t = come_on(a, 2);
+    CHECK(a.on && a.update(on, false, t + 0.2));
+    CHECK(!a.update(on, false, t + 0.7));
+    t = come_on(a, 4);
+    CHECK(a.on && a.update(off, true, t + 0.5) && a.update(off, true, t + 2));
+    a.reset();  // hide and lock
+    CHECK(!a.on && !a.update(on, false, t + 2.01));
+    t = come_on(a, 8);
+    CHECK(a.on);
+}
+
 static void opening_and_closing() {
     auto presses = [](std::initializer_list<double> edges, double until) {  // times of down, up, down, up ...
         DoublePress d;
@@ -255,6 +683,24 @@ static void quitting() {
     CHECK(q.asking);
     q.update(17.1);
     CHECK(!q.asking && !q.yes(17.2));
+    // a double press during the question only takes the question away
+    for (bool pinned : {false, true}) {
+        Open o;
+        if (pinned) o.pin();
+        q.ask(20);
+        double_press(o, q);
+        CHECK(!q.asking && o.window && !o.locked && o.controls() && o.pinned == pinned);
+        double_press(o, q);  // the next one does what it always does
+        CHECK(pinned ? o.locked && o.window : !o.window);
+        // a window that goes away takes its question along, and a double press brings the window back at once
+        Open p;
+        q.ask(30);
+        put_back(p, q);
+        CHECK(!q.asking && !p.window);
+        q.ask(30), p.window = false;
+        double_press(p, q);
+        CHECK(!q.asking && p.window);
+    }
 }
 
 // The POP button of the menu tab: it says what it does, and while the window is locked that is Unlock (Open::show)
@@ -323,6 +769,18 @@ int main(int argc, char **argv) {
     geometry();
     aiming();
     moving();
+    carrying();
+    walking();
+    turning();
+    swinging();
+    easing();
+    returning();
+    losing();
+    overhead();
+    looking_up();
+    reaching();
+    resting();
+    pausing();
     seeing();
     opening();
     resizing();

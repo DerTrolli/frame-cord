@@ -181,7 +181,7 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
         case POP: {  // a window with a plus (or a minus: put it back)
             cv.round_rect(cx - 19, cy - 14, 38, 28, 6, fg);
             cv.round_rect(cx - 15, cy - 10, 30, 20, 3, bg);
-            bool out = !s.window_open;
+            bool out = !s.window_open || s.locked;
             if (out) {
                 cv.line(cx - 6, cy, cx + 6, cy, 3.5f, fg);
                 cv.line(cx, cy - 6, cx, cy + 6, 3.5f, fg);

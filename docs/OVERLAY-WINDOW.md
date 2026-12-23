@@ -37,7 +37,7 @@ Trolli described these controls in several messages on 2026-12-23. They follow X
 |---|---|---|
 | Show, hide, lock or unlock the window, in a call or not | Press down on the left D-pad twice, quickly | Touch thumb and ring finger of the left hand twice, quickly |
 | Move | Point at the window, hold the grab button | Point at the window, make a fist and hold it |
-| Nearer or farther while moving | Stick of the same hand: forward is away, back is closer. Pushing and pulling the hand works too. | Push and pull the hand (the window goes 3 times as far) |
+| Nearer or farther while moving | Stick of the same hand: forward is away, back is closer. Pushing and pulling the hand works too. | Push and pull the hand (the window goes 3 times as far). The hand counts against the head, so walking and turning around only carry the window along |
 | Resize | Pull a corner with the trigger | Pull a corner with a pinch |
 | Pin, Block input, X, Yes, No, clicks in Discord | Trigger | Pinch |
 | Wrist buttons (Mute, Full mute) | Other hand's laser and trigger | Other hand's laser and pinch |
@@ -57,7 +57,7 @@ The rules, as tested in `window.hpp`:
 
 - **Block input:** can be switched on only while the window is pinned, and works only once it is locked. Our laser then never comes on for the window, so the game keeps the controllers.
 - **Tracked hands:** the same table. A fist never moves a locked window. A double ring pinch by accident unlocks it, so that risk matters most here.
-- **Way out:** Pop out in the SteamVR menu always shows and unlocks the window, in case the double press cannot be read. While the window is locked, that button says "Unlock". (The label is not drawn yet.)
+- **Way out:** Pop out in the SteamVR menu always shows and unlocks the window, in case the double press cannot be read. While the window is locked, that button says "Unlock".
 - **After a restart:** pin, lock and Block input are off, and the window opens in front, because its old place may no longer make sense. Size and distance are kept. If only the helper restarts while the app keeps running, it gets everything back, place included, so nothing jumps in front of a running game.
 - **Wrist buttons:** Mute and Full mute (Discord's Deafen) on the left wrist. They work during a Discord call whenever the wrist is raised, whatever state the window is in. The double press never hides them.
 - **Raised wrist:** all of these must hold for 0.2 s. The numbers are starting values, tested with made-up poses and not yet on a person.
@@ -158,7 +158,7 @@ Add the background check from finding 12, with a mock test for "SteamVR is not r
 - The call state for the wrist buttons already reaches the helper (`call` in the `bar` message).
 - A blocked window also gets `VROverlayInputMethod_None`, so that the laser of the open SteamVR menu passes it by too. When a window locks or hides during a press or a grab, release the button in Discord and end the grab.
 - The helper reports place, pin, lock and block to the app when they change, and gets them back after a helper restart.
-- A grab counts only if the button goes down while the laser is on the window, so an object held in the game does not grab it. A move ends when the button is released, when the hand is lost for over 1 s, or when the window is hidden.
+- A grab counts only if the button goes down while the laser is on the window, so an object held in the game does not grab it. A move ends when the button is released, when the hand is lost for over 1 s or comes back pointing where the window could only follow with a leap, or when the window is hidden.
 - Default bindings for `frame_controller`, `fht_hand`, `knuckles`, `oculus_touch` and `ft_pointer`.
 - Loop times: 11 ms while in use, about 33 ms while shown, 100 ms while hidden.
 - Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-hidden`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
@@ -258,7 +258,7 @@ app/tests/overlay.sh <patched source dir>                # everything for the ov
 
 To look at the button rows, build `app/tests/overlay/window-test.cpp` and give it a directory. It writes each row there as a picture. `app/fc-overlay/tools/gen-labels.py` makes `labels.hpp` again after a label changes.
 
-Results on 2026-12-23: the window part passed 477 of 477 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
+Results on 2026-12-23: the window part passed 851 of 851 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
 
 **On the Frame, over SSH, before anyone puts it on.** Announce it first, and never run it during a game.
 
