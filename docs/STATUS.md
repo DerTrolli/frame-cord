@@ -39,10 +39,10 @@ PRs #1, #2 and #3 were closed without merging on their own: their work is in #4,
 | --- | --- |
 | `main`: installer, headset view, unit, end to end, probe, overlay | All pass |
 | PR 4: installer and launcher, with stand-ins for the app, the overlay helper and GitHub | 50 of 50 |
-| This pull request with the updated PR 4, 8 and 9 merged, Vesktop 1.7.2 | All pass (headset 31, unit 98, welcome screen 8, end to end 12, overlay core 14, renderer 8, window 851 checks, helper 25, overlay end to end 21, probes all) |
+| This pull request with the updated PR 4, 8 and 9 merged, Vesktop 1.7.2 | All pass (headset 31, unit 98, welcome screen 8, end to end 12, overlay core 14, renderer 8, window 851 checks, helper 25, overlay end to end 22, probes all) |
 | Patches 0031, 0032, 0035 and 0036 on Vesktop 1.7.3 with Electron 45.8.2 | All pass, overlay end to end included |
 | Patches 0037 and 0038 on Vesktop 1.7.3 | They apply; headset view 31 and unit 98 pass, the rest was not run with them |
-| The helper fixes of this pull request | Helper 25 of 25, overlay end to end 21 of 21, probes all |
+| The helper fixes and patch 0033 of this pull request | Helper 25 of 25, overlay end to end 22 of 22, probes all |
 
 Not run there: upstream's own lint and type checks (no access to the npm registry, CI does it), any ARM64 build, anything on a headset.
 
@@ -85,3 +85,4 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 12. **With the overlay on, a crashed app is not started again** and the camera feed is not restored, because the closing helper counts as another running Frame Cord (`tools/install.sh`, from the code). The Restart button also lowers the app's priority a step each time. Both fixed in PR 4 (launcher v6), tested with stand-ins, not on a headset.
 13. **Changing the quality of a running hardware stream does nothing**, and going from 60 to 30 fps probably makes it stutter until it is restarted (from the code).
 14. A helper that has given up leaves no visible window, and a button held while the tab closes stays pressed in the page (from the code, overlay only).
+15. **Typed quickly in the SteamVR tab, a letter could overtake Enter or Backspace** (`a`, Enter, `b` became `ab`, Enter), overlay only, in every version up to frame.24. Found on Dec 23 because a test failed once in CI, then reproduced in Electron on x64: 19 of 200 tries. Fixed the same day (patch 0033): 0 of 1200 tries, as long as the page answers within about a second. It ships with the next version. Not tried on a headset.

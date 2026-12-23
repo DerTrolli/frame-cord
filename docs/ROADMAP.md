@@ -37,7 +37,7 @@ Tasks 2, 5, 6 and 7 do not wait for the headset. Task 10 can start on everything
 
 All drafts are up to date with `main` since Dec 23, and all of them merged together pass our tests ([STATUS](STATUS.md#code-that-is-not-on-main)). Order: this pull request, PR 8, PR 4, Vesktop 1.7.3, PR 9. In this order they merge without conflicts.
 
-- **Patch numbers:** `main` ends at 0030. PR 4 has 0031 and 0032, PR 9 has 0035 to 0038, the window takes 0040.
+- **Patch numbers:** `main` ends at 0030. PR 4 has 0031 and 0032, PR 10 and PR 4 both carry 0033 (the same file, so the order of merging does not matter), PR 9 has 0035 to 0038, the window takes 0040.
 - **Two choices are built as commits of their own**, so that a "no" is one revert: the 480p limit on battery taken out of PR 4 (choice 2), and patch 0038 in PR 9 (choice 4).
 - `app/VERSION` changes only in the release step, so nothing is published early. That also makes a split of PR 4 unnecessary: on merge only the installer and launcher go out, the app part waits for the next version.
 
