@@ -4,6 +4,7 @@
 #include "../../fc-overlay/src/strips.hpp"
 #include "../../fc-overlay/src/window.hpp"
 
+#include <initializer_list>
 #include <unistd.h>
 
 using namespace fw;
@@ -128,18 +129,101 @@ static void opening() {
     unlink(path);
 }
 
+static void resizing() {
+    const float asp = 0.625f;
+    Pose win = facing({0, 1.5f, -1.2f}, {0, 1.5f, 0});
+    float sx, sy, w = 1;
+    auto hit = [&](float x, float y) { return hit_panel(aim_at({0.2f, 1.1f, 0}, win.p + win.x * x + win.y * y), win, 9, 9, 0); };
+    CHECK(Resize::corner_at(hit(0.52f, -0.33f), w, asp, 0.05f, sx, sy) && sx == 1 && sy == -1);
+    CHECK(Resize::corner_at(hit(-0.52f, 0.33f), w, asp, 0.05f, sx, sy) && sx == -1 && sy == 1);
+    CHECK(!Resize::corner_at(hit(0.48f, -0.3f), w, asp, 0.05f, sx, sy));  // on the picture: a click for Discord
+    CHECK(!Resize::corner_at(hit(0.52f, 0), w, asp, 0.05f, sx, sy) && !Resize::corner_at(hit(0.7f, -0.4f), w, asp, 0.05f, sx, sy));
+    for (float x : {1.0f, -1.0f})
+        for (float y : {1.0f, -1.0f}) {
+            Pose p = win;
+            const V3 fixed = p.p - p.x * (x * 0.5f) - p.y * (y * 0.5f * asp), hand{0.2f, 1.1f, 0};
+            const V3 grab = p.p + p.x * (x * 0.52f) + p.y * (y * 0.33f);
+            Resize r;
+            r.start(p, 1, asp, hit_panel(aim_at(hand, grab), p, 9, 9, 0), x, y);
+            CHECK(near(r.pull(aim_at(hand, grab), p, 1, asp, 0.5f, 2.6f), 1, 0.002f));  // no jump at the press
+            const float n = r.pull(aim_at(hand, grab + p.x * (x * 0.4f) + p.y * (y * 0.4f * asp)), p, 1, asp, 0.5f, 2.6f);
+            CHECK(near(n, 1.4f, 0.005f) && near(p.p - p.x * (x * n / 2) - p.y * (y * n * asp / 2), fixed, 0.003f));
+            CHECK(near(r.pull(aim_at(hand, fixed), p, n, asp, 0.5f, 2.6f), 0.5f));
+        }
+}
+
+static void pushing() {  // tracked hands have no stick: pushing the hand sends the window further than the hand
+    const V3 eye{0, 1.6f, 0};
+    Pose win = facing({0, 1.5f, -1.2f}, eye), laser = aim_at({0.1f, 1.3f, -0.2f}, win.p);
+    Grab g;
+    g.start(2, laser, win, hit_panel(laser, win, 1, 1, 0), win.p, 0);
+    const V3 dir = laser.z * -1, from = win.p;
+    double t = 0;
+    for (; t < 0.3; t += 0.011) win = g.carry(laser, win, eye, t);
+    for (int i = 0; i < 30; i++, t += 0.011) laser.p = laser.p + dir * 0.005f, win = g.carry(laser, win, eye, t);
+    for (; t < 2; t += 0.011) win = g.carry(laser, win, eye, t);
+    CHECK(near(len(win.p - from), 0.15f * Grab::REACH, 0.02f));
+}
+
+static void opening_and_closing() {
+    auto presses = [](std::initializer_list<double> edges, double until) {  // times of down, up, down, up ...
+        DoublePress d;
+        int n = 0;
+        for (double t = 0; t < until; t += 0.011) {
+            bool down = false;
+            for (double e : edges) down ^= t >= e;
+            n += d.update(down, t);
+        }
+        return n;
+    };
+    CHECK(presses({1, 1.1, 1.3, 1.4}, 3) == 1);
+    CHECK(presses({1, 1.1}, 3) == 0 && presses({1, 1.1, 2, 2.1}, 3) == 0);     // once, or twice slowly
+    CHECK(presses({1, 1.9, 2.0, 2.1}, 4) == 0 && presses({1, 1.1, 1.3, 2.5}, 4) == 0);  // held
+    CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7}, 4) == 1);                      // three are not two double presses
+    CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7, 1.9, 2.0}, 4) == 2);
+    Open o;
+    CHECK(!o.window && !o.wrist());
+    o.double_press();
+    CHECK(o.window && !o.wrist());  // no call: no wrist buttons
+    o.double_press();
+    CHECK(!o.window);
+    o.call(true);
+    CHECK(o.wrist() && !o.window);
+    o.double_press();
+    CHECK(o.window && o.wrist());  // in a call the first double press opens the window, it does not close the wrist
+    o.double_press();
+    CHECK(!o.window && !o.wrist());
+    o.double_press();
+    CHECK(o.window && o.wrist());
+    o.pin();
+    o.double_press();
+    CHECK(o.window && !o.wrist());  // pinned: it stays, the rest goes
+    o.double_press();
+    CHECK(o.window && o.wrist());
+    o.close();
+    CHECK(!o.window && !o.pinned && o.wrist());  // the X closes a pinned one too
+    o.show();
+    o.double_press();
+    CHECK(!o.window && !o.wrist());
+    o.call(true);
+    CHECK(!o.wrist());  // still the same call
+    o.call(false);
+    o.call(true);
+    CHECK(o.wrist());
+}
+
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
-        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 1024}, {"wrist", strips::wrist_layout(), 256}};
+        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}};
     for (auto &a : all) {
         CHECK(strips::width(a.l) == a.w);
         for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == i.id);
         CHECK(strips::hit(a.l, 3, 48) == strips::NONE && strips::hit(a.l, 64, 3) == strips::NONE && strips::hit(a.l, (float)a.w + 5, 48) == strips::NONE);
         for (int k = 0; k < 2; k++) {
             strips::State s;
-            s.muted = s.in_call = s.window_open = k;
+            s.muted = s.in_call = s.window_open = s.pinned = k;
             for (const strips::Item &i : a.l) {  // every label exists and fits its button
-                bool found = false;
+                bool found = i.id == strips::CLOSE;  // has no label
                 for (const labels::Label &b : labels::ALL) found |= !strcmp(b.text, strips::label(i.id, s)) && b.w <= i.cells * strips::CELL - 2 * strips::PAD;
                 CHECK(found);
             }
@@ -156,6 +240,22 @@ static void drawing(const char *dir) {
             fclose(f);
         }
     }
+    for (int k = 0; k < 8; k++) {
+        const bool right = k & 1, bottom = k & 2, hot = k & 4;
+        strips::Canvas c(strips::CORNER, strips::CORNER);
+        strips::render_corner(c, right, bottom, hot);
+        auto alpha = [&](int x, int y) { return c.px[((size_t)y * c.w + x) * 4 + 3]; };
+        const int x = right ? 114 : 14, y = bottom ? 114 : 14;
+        CHECK(alpha(x, 64 - (bottom ? 20 : -20)) == 255 && alpha(64 - (right ? 20 : -20), y) == 255 && alpha(64, 64) == 0 && alpha(x, y) == 0);
+        if (!dir || k % 4 != 3) continue;
+        FILE *f = fopen((std::string(dir) + (hot ? "/corner-on.pam" : "/corner.pam")).c_str(), "wb");
+        fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", c.w, c.h);
+        for (size_t i = 0; i < c.px.size(); i += 4) {
+            const uint8_t rgba[4] = {c.px[i + 2], c.px[i + 1], c.px[i], c.px[i + 3]};
+            fwrite(rgba, 1, 4, f);
+        }
+        fclose(f);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -164,6 +264,9 @@ int main(int argc, char **argv) {
     moving();
     seeing();
     opening();
+    resizing();
+    pushing();
+    opening_and_closing();
     drawing(argc > 1 ? argv[1] : nullptr);
     printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);
     return failed ? 1 : 0;

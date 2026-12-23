@@ -2,7 +2,8 @@
 //
 // The floating window's geometry and rules, without OpenVR calls so that they can be tested on their own:
 // where a hand's laser meets a panel, when a panel may take the laser from the game, carrying and placing the
-// window, when the wrist buttons show, and when nobody can see the window.
+// window, resizing it at a corner, the double press that opens and closes it, pinning, when the wrist buttons show,
+// and when nobody can see the window.
 //
 // How to use panels inside a running game is known from other Steam Frame projects: SteamVR's laser is switched on
 // for one overlay only while a hand points at it, and stays on a moment after it leaves (Frametop, MIT,
@@ -109,28 +110,34 @@ struct Aim {
     }
 };
 
-// Carries the window with the hand that pressed the Move handle: the grabbed point stays on the laser, the window
-// stays level and turns its front to the head.
+// Carries the window with the hand that grabbed it (grab button, or a fist with tracked hands): the grabbed point
+// stays on the laser, the window stays level and turns its front to the head. The stick moves it along the laser;
+// so does moving the hand toward or away from it, further than the hand itself (tracked hands have no stick).
 struct Grab {
     bool on = false;
+    static constexpr float REACH = 3;  // metres the window goes per metre the hand is pushed or pulled
     bool moving = false;  // a short press must not nudge the window
     int hand = -1;
     float dist = 1;
+    V3 at;   // where the hand was last
     V3 off;  // from the grabbed point to the window's centre, in the window's axes
     double t0 = 0, last_t = 0, last_valid = 0;
     void start(int h, const Pose &laser, const Pose &win, const Hit &hit, V3 fallback_point, double t) {
         on = true, moving = false, hand = h, t0 = last_t = last_valid = t;
         dist = std::clamp(hit.on ? hit.dist : len(fallback_point - laser.p), 0.2f, 4.0f);
+        at = laser.p;
         off = local(win, win.p - (hit.on ? laser.p - laser.z * hit.dist : fallback_point));
     }
     void scroll(float dy) { dist = std::clamp(dist * std::exp(dy * 0.08f), 0.3f, 4.0f); }
     // The next pose of the window
     Pose carry(const Pose &laser, const Pose &win, V3 eye, double t) {
         if (t - t0 < 0.15) {
-            last_t = t;
+            last_t = t, at = laser.p;
             return win;
         }
         moving = true;
+        dist = std::clamp(dist + (REACH - 1) * dot(laser.p - at, laser.z * -1), 0.3f, 4.0f);
+        at = laser.p;
         V3 point = laser.p - laser.z * dist;
         Pose to = win;
         for (int i = 0; i < 3; i++) to = facing(point + rotate(to, off), eye);
@@ -138,6 +145,82 @@ struct Grab {
         last_t = t;
         return facing(win.p + (to.p - win.p) * k, eye);
     }
+};
+
+// Pulling a corner: the opposite corner stays where it is, the shape stays the same.
+struct Resize {
+    bool on = false;
+    float sx = 1, sy = -1;  // which corner: 1 right / -1 left, 1 top / -1 bottom
+    V3 fixed;               // the opposite corner
+    float slip = 0;         // the press was this far (along the diagonal) from the corner itself
+    // Which corner the laser is on: within `reach` metres of it and outside the picture. 0 = none, else sets sx, sy.
+    static bool corner_at(const Hit &h, float w, float hh, float reach, float &sx, float &sy) {
+        if (h.dist <= 0) return false;
+        const float dx = std::fabs(h.x) - w / 2, dy = std::fabs(h.y) - hh / 2;
+        if ((dx <= 0 && dy <= 0) || dx > reach || dy > reach || dx < -reach || dy < -reach) return false;
+        sx = h.x > 0 ? 1 : -1, sy = h.y > 0 ? 1 : -1;
+        return true;
+    }
+    static float along(const Pose &win, V3 from, V3 to, float sx, float sy, float aspect) {
+        V3 q = local(win, to - from);
+        const float dx = sx, dy = sy * aspect, l = std::hypot(dx, dy);
+        return (q.x * dx + q.y * dy) / l;
+    }
+    void start(const Pose &win, float w, float aspect, const Hit &h, float csx, float csy) {
+        on = true, sx = csx, sy = csy;
+        fixed = win.p - win.x * (sx * w / 2) - win.y * (sy * w * aspect / 2);
+        slip = along(win, fixed, win.p + win.x * h.x + win.y * h.y, sx, sy, aspect) - w * std::hypot(1.0f, aspect);
+    }
+    // New width for where the laser is now; moves win so that the opposite corner stays.
+    float pull(const Pose &laser, Pose &win, float w, float aspect, float min_w, float max_w) const {
+        Hit h = hit_panel(laser, win, 100, 100, 0);
+        if (!h.on) return w;
+        const float d = along(win, fixed, win.p + win.x * h.x + win.y * h.y, sx, sy, aspect) - slip;
+        w = std::clamp(d / std::hypot(1.0f, aspect), min_w, max_w);
+        win.p = fixed + win.x * (sx * w / 2) + win.y * (sy * w * aspect / 2);
+        return w;
+    }
+};
+
+// Two short presses in quick succession. Holding the button, or a slow second press, does not count, and neither
+// does a third press right after.
+struct DoublePress {
+    static constexpr double SHORT = 0.3, PAUSE = 0.35;  // longest press, longest time between them
+    bool was = false;
+    double down = -10, up = -10;
+    int n = 0;
+    bool update(bool pressed, double t) {
+        bool fire = false;
+        if (pressed && !was) {
+            if (n == 0 || t - up > PAUSE) n = 0;
+            down = t;
+        } else if (!pressed && was) {
+            n = t - down <= SHORT ? n + 1 : 0;
+            up = t;
+            if (n == 2) fire = true, n = 0;
+        }
+        was = pressed;
+        return fire;
+    }
+};
+
+// What is open. A double press opens the window, or closes it unless it is pinned. The wrist buttons are for calls
+// only; closing puts them away as well, opening or joining a call brings them back.
+struct Open {
+    bool window = false, pinned = false, in_call = false, wrist_away = false;
+    bool wrist() const { return in_call && !wrist_away; }
+    void call(bool on) {
+        if (on && !in_call) wrist_away = false;
+        in_call = on;
+    }
+    void double_press() {
+        if (!window) window = true, wrist_away = false;
+        else if (!pinned) window = false, wrist_away = true;
+        else wrist_away = !wrist_away;
+    }
+    void close() { window = pinned = false; }        // the X: also for a pinned window
+    void show() { window = true; }                   // Pop out, or Show on the wrist
+    void pin() { pinned = !pinned; }
 };
 
 // On while `want` holds for `rise` seconds, off when it has not held for `fall` seconds.

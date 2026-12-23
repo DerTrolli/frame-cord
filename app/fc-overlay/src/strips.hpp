@@ -1,7 +1,7 @@
 // NOT WIRED IN YET: replaces bar.hpp when the floating window is built (docs/OVERLAY-WINDOW.md, step 1).
 //
-// The button strips Frame Cord draws itself: the call bar under the dashboard tab, the bar under the floating
-// window, and the wrist buttons. All are rows of 128x96 cells drawn by software into a BGRA buffer, so they keep
+// The button strips Frame Cord draws itself: the call bar under the dashboard tab, Pin and X at the bottom right
+// of the floating window, and the wrist buttons. All are rows of 128x96 cells drawn by software into a BGRA buffer, so they keep
 // working when Electron hangs. No OpenVR in here: shapes come from signed distance functions, the labels from
 // labels.hpp. hit() turns a laser position into a button. Colours follow the Trolli Tools style sheet
 // (frame-hand-tests docs/STYLE.md): red is only for recording, so "muted" and "leave" use the warn look.
@@ -17,16 +17,16 @@ namespace strips {
 
 constexpr int H = 96, CELL = 128, PAD = 8;  // PAD: between the cell edge and the button
 
-enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, MOVE, SMALLER, BIGGER, HIDE, TOGGLE };
+enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, PIN, CLOSE, TOGGLE };
 inline const char *id_name(int b) {
-    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "move", "smaller", "bigger", "hide", "toggle"};
+    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "pin", "close", "toggle"};
     return b >= 0 && b <= TOGGLE ? n[b] : "";
 }
 
 struct State {
-    bool muted = false, deafened = false, in_call = false, window_open = false;
+    bool muted = false, deafened = false, in_call = false, window_open = false, pinned = false;
     bool operator==(const State &o) const {
-        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open;
+        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open && pinned == o.pinned;
     }
 };
 
@@ -40,7 +40,7 @@ inline Layout tab_layout(bool with_window) {
     if (with_window) l.push_back({POP, 1});
     return l;
 }
-inline Layout window_layout() { return {{MUTE, 1}, {DEAFEN, 1}, {LEAVE, 1}, {MOVE, 2}, {SMALLER, 1}, {BIGGER, 1}, {HIDE, 1}}; }
+inline Layout window_layout() { return {{PIN, 1}, {CLOSE, 1}}; }  // moving and resizing need no buttons
 inline Layout wrist_layout() { return {{TOGGLE, 1}, {MUTE, 1}}; }
 inline int width(const Layout &l) {
     int n = 0;
@@ -168,6 +168,7 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
             if (s.deafened) slash(cv, cx, cy, bg, fg);
             break;
         case LEAVE:  // a cross: hang up
+        case CLOSE:
             cv.line(cx - 12, cy - 12, cx + 12, cy + 12, 5, fg);
             cv.line(cx + 12, cy - 12, cx - 12, cy + 12, 5, fg);
             break;
@@ -176,24 +177,21 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
             cv.triangle(cx + 2, cy - 21, cx + 2, cy - 6, cx + 15, cy - 13, fg);
             break;
         case POP:  // a window with an arrow leaving it (or coming back)
-        case TOGGLE:
-        case HIDE: {
+        case TOGGLE: {
             cv.round_rect(cx - 19, cy - 14, 38, 28, 6, fg);
             cv.round_rect(cx - 15, cy - 10, 30, 20, 3, bg);
-            bool out = b != HIDE && !s.window_open;
+            bool out = !s.window_open;
             if (out) {
                 cv.line(cx - 6, cy, cx + 6, cy, 3.5f, fg);
                 cv.line(cx, cy - 6, cx, cy + 6, 3.5f, fg);
             } else cv.line(cx - 6, cy, cx + 6, cy, 3.5f, fg);
             break;
         }
-        case SMALLER:
-        case BIGGER:
-            cv.line(cx - 12, cy, cx + 12, cy, 5, fg);
-            if (b == BIGGER) cv.line(cx, cy - 12, cx, cy + 12, 5, fg);
-            break;
-        case MOVE:  // the grab handle: a long pill
-            cv.round_rect(cx - 72, cy - 6, 144, 12, 6, fg);
+        case PIN:  // a drawing pin: head, body, plate, needle
+            cv.round_rect(cx - 9, cy - 17, 18, 5, 2, fg);
+            cv.round_rect(cx - 6, cy - 14, 12, 15, 2, fg);
+            cv.round_rect(cx - 13, cy - 1, 26, 5, 2, fg);
+            cv.line(cx, cy + 4, cx, cy + 15, 3, fg);
             break;
     }
 }
@@ -205,10 +203,8 @@ inline const char *label(int b, const State &s) {
         case LEAVE: return "Leave";
         case RESTART: return "Restart";
         case POP: return s.window_open ? "Put back" : "Pop out";
-        case MOVE: return "Move";
-        case SMALLER: return "Smaller";
-        case BIGGER: return "Bigger";
-        case HIDE: return "Hide";
+        case PIN: return s.pinned ? "Pinned" : "Pin";
+        case CLOSE: return "";  // the cross says it
         case TOGGLE: return s.window_open ? "Hide" : "Show";
     }
     return "";
@@ -221,14 +217,34 @@ inline void render(Canvas &cv, const Layout &l, const State &s, int hover, int p
     for (const Item &i : l) {
         const int b = i.id;
         const float w = (float)(i.cells * CELL), x = x0 + PAD, y = PAD, bw = w - 2 * PAD, bh = H - 2 * PAD;
-        const bool warn = (b == MUTE && s.muted) || (b == DEAFEN && s.deafened) || (b == LEAVE && s.in_call), dim = b == LEAVE && !s.in_call;
+        const bool warn = (b == MUTE && s.muted) || (b == DEAFEN && s.deafened) || (b == LEAVE && s.in_call) || (b == PIN && s.pinned), dim = b == LEAVE && !s.in_call;
         const uint32_t bg = dim || pressed == b ? PANEL : hover == b ? LINE : CARD, fg = dim ? DIM : warn ? ACCENT : TEXT;
         cv.round_rect(x, y, bw, bh, 16, warn ? ACCENT : bg);
         if (warn) cv.round_rect(x + 4, y + 4, bw - 8, bh - 8, 12, bg);
-        icon(cv, b, x0 + w / 2, 34, s, bg, fg);
+        icon(cv, b, x0 + w / 2, b == CLOSE ? 48 : 34, s, bg, fg);
         cv.text(label(b, s), x0 + w / 2, 54, fg);
         x0 += w;
     }
+}
+
+// The mark outside a window corner that resizes it, on a see-through square. Drawn for the bottom right corner;
+// right / bottom mirror it for the others. hot: a laser is on it, or it is being pulled.
+constexpr int CORNER = 128;
+inline void render_corner(Canvas &cv, bool right, bool bottom, bool hot) {
+    const float t = hot ? 14 : 10, r = 52, e = CORNER - 14;  // thickness, bend, outer edge
+    const uint32_t c = hot ? ACCENT : TEXT;
+    for (int y = 0; y < cv.h; y++)
+        for (int x = 0; x < cv.w; x++) {
+            const float px = right ? x + 0.5f : cv.w - x - 0.5f, py = bottom ? y + 0.5f : cv.h - y - 0.5f;
+            const float cx = e - r, cy = e - r;
+            float d;
+            if (px > cx && py > cy) d = std::fabs(std::hypot(px - cx, py - cy) - r);
+            else if (px <= cx) d = std::hypot(std::fmax(14 - px, 0), py - e);
+            else d = std::hypot(px - e, std::fmax(14 - py, 0));
+            uint8_t *p = &cv.px[((size_t)y * cv.w + x) * 4];
+            for (int i = 0; i < 3; i++) p[i] = (uint8_t)((c >> (8 * i)) & 0xFF);
+            p[3] = (uint8_t)(std::fmin(std::fmax(0.5f + t / 2 - d, 0), 1) * 255.0f + 0.5f);
+        }
 }
 
 }  // namespace strips
