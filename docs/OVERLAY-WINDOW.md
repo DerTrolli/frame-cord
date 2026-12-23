@@ -17,7 +17,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | Written, unit tested. **Not wired in.** They will replace `bar.hpp`. |
 | The floating window itself, wrist buttons, keyboard for use in a game | **Not built.** |
 
-Nothing in this branch changes how the released app behaves.
+The parts marked "not wired in" are only on the branch of draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8), `claude/project-thread-1k1xzo`, not on `main`. They do not change how the released app behaves. Build on that branch.
 
 ## 2. What it should look like
 
@@ -194,7 +194,8 @@ Record these in DECISIONS.md.
 - The window opens when Frame Cord starts.
 - Double press down on the left D-pad hides and shows it, in a call or not.
 - A pinned window stays where it is on a double press. Its Pin, Block input and X buttons disappear and it cannot be moved or resized. Before the double press it can still be moved and used.
-- Block input: the pinned window then takes no clicks after the double press.
+- The next double press unlocks it, and its buttons come back.
+- Block input: the window takes no clicks while it is locked. Before that it has no effect. Trolli confirmed the table in section 2.
 - The grab button moves it. The stick of the same hand moves it away (forward) or closer (back).
 - Corners resize it, like Steam's windows.
 - The X only closes the program, never hides the window, and disappears only while the window is locked. It asks first: "Are you sure you want to close Frame Cord?". Trolli confirmed this wording and meaning separately.
@@ -242,15 +243,13 @@ In this order, because each answer can change what gets built. Do step 0 first. 
 
 | Question | Plan until answered | Alternative |
 |---|---|---|
-| Does the next double press unlock the window? Trolli did not say. | Yes, and its buttons come back | |
-| Does Block input work before the window is locked? Trolli did not say. | No, only once locked | It blocks at once. Then its own button must stay usable. |
 | Pin and Block input after a restart | Off | Remembered |
 | Starting size | 1.0 m wide, 1.2 m away, slightly below eye height | Decide in the headset |
 | Overlap with Frame Dock, which also uses the left wrist | Accept it, `--wrist right` exists as an option | |
 
 ## 7. Testing
 
-**Offline, without a headset**
+**Offline, without a headset** (the `window` part exists only on the branch of PR 8)
 
 ```
 PARTS=window app/tests/overlay.sh <patched source dir>   # rules and button rows, needs only g++ and curl
@@ -284,13 +283,15 @@ The overlay also needs the gamescope session's environment, which a plain SSH sh
 
 ## 8. Files
 
+Files marked "new" are on the branch of PR 8.
+
 | Path | What |
 |---|---|
 | `app/fc-overlay/src/fc-overlay.cpp`, `vkup.hpp`, `bar.hpp` | The helper as released |
 | `app/fc-overlay/src/window.hpp` | Rules for the floating window (new, not wired in) |
 | `app/fc-overlay/src/strips.hpp`, `labels.hpp` | New button rows and label pictures (new, not wired in) |
-| `app/fc-overlay/tools/gen-labels.py`, `fonts/` | Makes the labels from the Inter font (SIL Open Font License, `fonts/OFL.txt`) |
-| `app/tests/overlay/window-test.cpp` | Unit test for the new parts |
+| `app/fc-overlay/tools/gen-labels.py`, `fonts/` | Makes the labels from the Inter font (SIL Open Font License, `fonts/OFL.txt`) (new) |
+| `app/tests/overlay/window-test.cpp` | Unit test for the new parts (new) |
 | `app/patches/0024`, `0025`, `0029` | Electron side of the released overlay |
 
 Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and the wrist position from Frame Dock. No code was copied from them so far.
