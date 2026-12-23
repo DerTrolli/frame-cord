@@ -186,6 +186,7 @@ int main(int argc, char **argv) {
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);  // the terminal or SSH session was closed
 
     vr::EVRInitError ierr = vr::VRInitError_None;
     vr::IVRSystem *sys = connect_to_running_steamvr(ierr);

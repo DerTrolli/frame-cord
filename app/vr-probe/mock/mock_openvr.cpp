@@ -28,7 +28,7 @@
 // ShowKeyboardForOverlay/HideKeyboard are only recorded in events mode (no canned characters).
 // GetTransformForOverlayCoordinates answers for a fake dashboard plane (centre 0.3,1.2,-1.5, yawed 20 degrees about Y,
 // width/height from SetOverlayWidthInMeters and the mouse scale) with the rotation turned 180 degrees about Y, like the
-// "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error, $OPENVR_MOCK_XFORM_UNITS=norm
+// "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error ($OPENVR_MOCK_XFORM_FAILS=<n>: only the first n calls), $OPENVR_MOCK_XFORM_UNITS=norm
 // makes it treat the coordinates as 0..1 (so that pixel coordinates give nonsense). SetOverlayTransformAbsolute and
 // SetOverlayTransformTrackedDeviceRelative log the full matrix (m=...).
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
@@ -468,6 +468,8 @@ public:
     EVROverlayError GetTransformForOverlayCoordinates(VROverlayHandle_t h, ETrackingUniverseOrigin o, HmdVector2_t c, HmdMatrix34_t *m) override {
         rec("GetTransformForOverlayCoordinates handle=%llu origin=%d at=%.1f,%.1f", (unsigned long long)h, (int)o, c.v[0], c.v[1]);
         if (getenv("OPENVR_MOCK_XFORM_FAIL")) return VROverlayError_InvalidParameter;
+        static int fails_left = getenv("OPENVR_MOCK_XFORM_FAILS") ? atoi(getenv("OPENVR_MOCK_XFORM_FAILS")) : 0;
+        if (fails_left > 0) return fails_left--, VROverlayError_InvalidParameter;
         float w = g_width.count(h) ? g_width[h] : 1.0f;
         HmdVector2_t sc = g_scale.count(h) ? g_scale[h] : HmdVector2_t{{1280, 800}};
         float hm = w * sc.v[1] / sc.v[0];

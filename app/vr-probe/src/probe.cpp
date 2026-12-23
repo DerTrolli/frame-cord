@@ -571,6 +571,7 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);  // the terminal or SSH session was closed
 
     logf("vr-probe starting, %d s", seconds);
     vr::EVRInitError ierr = vr::VRInitError_None;

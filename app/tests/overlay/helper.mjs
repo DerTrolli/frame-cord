@@ -149,15 +149,15 @@ test("socket close: clean exit 0 with the safe shutdown order, no SetOverlayRaw"
     } finally { await s.close(); }
 });
 
-test("Electron asks to quit (\"quit\" line) and SIGTERM both end cleanly", async () => {
-    for (const how of ["line", "sigterm"]) {
+test("Electron asks to quit (\"quit\" line), SIGTERM and SIGHUP (terminal closed) all end cleanly", async () => {
+    for (const how of ["line", "sigterm", "sighup"]) {
         const s = await session("quit-" + how);
         try {
             await s.msg(m => m.t === "hello", "hello");
-            if (how === "line") s.send({ t: "quit" }); else s.proc.kill("SIGTERM");
+            if (how === "line") s.send({ t: "quit" }); else s.proc.kill(how.toUpperCase());
             const r = await Promise.race([s.exited, sleep(5000).then(() => "timeout")]);
             eq(r, { code: 0, sig: null }, how + " exit");
-            assert(/VR_ShutdownInternal/.test(s.mocklog()), how + ": VR_Shutdown");
+            assert(/^DestroyOverlay handle=4096[^]*^VR_ShutdownInternal/m.test(s.mocklog()), how + ": overlay destroyed, then VR_Shutdown");
         } finally { await s.close(); }
     }
 });
@@ -171,6 +171,86 @@ test("SteamVR quits (VREvent_Quit): acknowledged, exit 0", async () => {
         eq(r, { code: 0, sig: null }, "exit");
         assert(/AcknowledgeQuit_Exiting/.test(s.mocklog()), "quit acknowledged");
         await s.msg(m => m.t === "bye", "bye");
+    } finally { await s.close(); }
+});
+
+/** A process that is called "vrserver", like SteamVR's server. */
+function fakeServer(dir) {
+    const f = path.join(dir, "vrserver");
+    fs.copyFileSync("/bin/sleep", f);
+    fs.chmodSync(f, 0o755);
+    const p = spawn(f, ["60"]);
+    p.gone = new Promise(r => p.on("exit", r));
+    return p;
+}
+
+test("SteamVR quits slowly: the helper stays until the server is gone, so Electron's next helper cannot catch it", async () => {
+    const server = fakeServer(fs.mkdtempSync(path.join(work, "srv-")));
+    const s = await session("slowquit");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        assert(s.out.includes(`vrserver pid ${server.pid}`), "found the server\n" + s.out);
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible 1");
+        s.event("quit");
+        await s.msg(m => m.t === "bye", "bye");
+        assert(s.msgs.at(-2).t === "visible" && s.msgs.at(-2).v === 0, "painting stops first: " + JSON.stringify(s.msgs));
+        await sleep(1000);
+        assert(/VR_ShutdownInternal/.test(s.mocklog()), "disconnected from SteamVR while waiting");
+        assert(s.proc.exitCode === null, "still waiting for the server");
+        server.kill("SIGKILL");
+        await server.gone;
+        eq(await Promise.race([s.exited, sleep(3000).then(() => "timeout")]), { code: 0, sig: null }, "exit after the server");
+    } finally { server.kill("SIGKILL"); await s.close(); }
+});
+
+test("SteamVR's server dies without a Quit event: noticed, exit 0 without calls to the dead server", async () => {
+    const server = fakeServer(fs.mkdtempSync(path.join(work, "srv-")));
+    const s = await session("servercrash");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        server.kill("SIGKILL");
+        eq(await Promise.race([s.exited, sleep(5000).then(() => "timeout")]), { code: 0, sig: null }, "exit");
+        assert(/SteamVR's server \(pid \d+\) is gone/.test(s.out), "logged");
+        assert(!/^(HideOverlay|DestroyOverlay)/m.test(s.mocklog()), "no overlay calls");
+    } finally { server.kill("SIGKILL"); await s.close(); }
+});
+
+test("frames: a notice that is handled late never shows a half-written newer frame", async () => {
+    const s = await session("torn");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.shm.fill(0, 0xff111111);
+        const n1 = s.shm.publish(0);
+        s.shm.fill(1, 0xff222222);
+        const n2 = s.shm.publish(1);
+        s.shm.fill(0, 0xff333333, [0, 0, W, H / 2]);  // frame 3 is being written into frame 1's slot; the counter is still 2
+        s.send(n1);
+        await sleep(500);
+        assert(!/frame n=1 /.test(s.out), "frame 1 must not be shown\n" + s.out);
+        s.send(n2);
+        await waitFor(() => /frame n=2 slot=1 rect=0,0 1280x800 px00=ff222222 center=ff222222/.test(s.out), 3000, "frame 2, complete");
+    } finally { await s.close(); }
+});
+
+test("Electron reads slowly: nothing but mouse moves gets lost", async () => {
+    const s = await session("slowreader");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible 1");
+        s.conn.pause();
+        const N = 2600;  // about 99 KB: Node reads 64 KB ahead and the socket holds about 280 lines more
+        s.event(Array.from({ length: N }, () => "scroll 0 1").join("\n"));
+        s.event("down 10 10 1");
+        s.event("up 10 10 1");
+        s.event("hidden");
+        await sleep(500);
+        assert(!s.msgs.some(m => m.t === "visible" && m.v === 0), "the reader is really blocked");
+        s.conn.resume();
+        await s.msg(m => m.t === "visible" && m.v === 0, "visible 0 arrives");
+        eq(s.msgs.filter(m => m.t === "scroll").length, N, "every scroll");
+        eq(s.msgs.filter(m => m.t === "mouse" && m.k !== "move").map(m => m.k), ["down", "up"], "button down and up");
     } finally { await s.close(); }
 });
 
@@ -254,6 +334,12 @@ test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> Show
     try {
         await s.msg(m => m.t === "hello", "hello");
         assert(/SetOverlayFlag handle=4096 flag=16777216 on=1/.test(s.mocklog()), "VROverlayFlags_EnableControlBarKeyboard (1<<24) on the dashboard overlay\n" + s.mocklog());
+        // the page can focus its message box by itself; with the dashboard closed that must not bring up a keyboard
+        s.send({ t: "kbd", show: 1, multi: 1, max: 2000, desc: "hidden" });
+        await s.msg(m => m.t === "kbd_closed", "kbd_closed while hidden");
+        assert(!/ShowKeyboardForOverlay/.test(s.mocklog()), "no keyboard while the dashboard is hidden");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
         s.send({ t: "kbd", show: 1, multi: 0, max: 300, desc: "Message #general" });
         await waitFor(() => /ShowKeyboardForOverlay/.test(s.mocklog()), 3000, "ShowKeyboardForOverlay");
         // handle 4096, Normal (0), single line (0), flags 0 (Modal off), description, max chars, existing text empty
@@ -266,6 +352,8 @@ test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> Show
     const s2 = await session("kbdflags", { env: { FC_OVERLAY_KBD_FLAGS: "5" } });
     try {
         await s2.msg(m => m.t === "hello", "hello");
+        s2.event("shown");
+        await s2.msg(m => m.t === "visible" && m.v === 1, "visible");
         s2.send({ t: "kbd", show: 1, multi: 0, max: 10, desc: "x" });
         await waitFor(() => /flags=5 /.test(s2.mocklog()), 3000, "flags override");
     } finally { await s2.close(); }
@@ -338,6 +426,16 @@ test("call bar: never head-locked - when the dashboard pose can't be derived (fa
             assert(!/^ShowOverlay handle=4098/m.test(s.mocklog()), name + ": bar not shown");
         } finally { await s.close(); }
     }
+});
+
+test("call bar: comes up by itself when the dashboard pose is only known a moment after the tab opened", async () => {
+    const s = await dashSession("barlate", { env: { OPENVR_MOCK_XFORM_FAILS: "3" } });
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await waitFor(() => /^ShowOverlay handle=4098/m.test(s.mocklog()), 3000, "bar shown after the pose works");
+        assert(/^SetOverlayTransformAbsolute handle=4098/m.test(s.mocklog()), "placed under the dashboard");
+    } finally { await s.close(); }
 });
 
 test("call bar: --no-bar creates no second overlay", async () => {
