@@ -1,0 +1,65 @@
+From 7967b597085dd0e0d78388017a0b467d1753f59d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 20:51:29 +0000
+Subject: [PATCH] Frame Cord: pad the hardware encoder's input to its 128x32
+ steps
+
+ffmpeg hands the picture over with its own row length (864 for 480p's 854 pixels) while the
+encoder reads rows of 896, and copies 736 lines of a 720 line picture. Pad before the encoder
+and crop in the H.264 header, so viewers still get 854x480 and 1280x720.
+---
+ src/main/frameEncoderCore.ts | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index f2e94a4..14b03e2 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -71,6 +71,18 @@ export function streamSize(height: number) {
+     return { width: Math.round((h * 16) / 9 / 2) * 2, height: h };
+ }
+ 
++/**
++ * The Frame's encoder reads its input in rows of N x 128 bytes and N x 32 lines, but ffmpeg (8.0)
++ * copies its own (16-byte aligned) rows and as many lines as the driver asks for. By that code a
++ * picture 854 wide is sheared, and one 720 high is read past its end (docs/PERFORMANCE.md). Pad to
++ * what the encoder wants; the stream header then tells viewers to crop the padding away.
++ */
++export function encoderPadding(width: number, height: number) {
++    const w = Math.ceil(width / 128) * 128;
++    const h = Math.ceil(height / 32) * 32;
++    return { width: w, height: h, cropRight: w - width, cropBottom: h - height };
++}
++
+ /** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
+ export function streamBitrate(width: number, height: number, fps: number) {
+     return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
+@@ -84,11 +96,14 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+     // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
+     // and the encoder hangs on 1080p, so drop frames first, then shrink.
+     const vulkan = (o.scaler ?? "vulkan") === "vulkan";
++    const pad = encoderPadding(o.width, o.height);
++    const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
+     const vf =
+         env.FRAME_CORD_HWENC_VF ||
+         (vulkan
+             ? `fps=${o.fps},hwupload,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
+-            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`);
++            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`) +
++            (padded ? `,pad=${pad.width}:${pad.height}` : "");
+     return [
+         ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
+         "-hide_banner",
+@@ -118,7 +133,8 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
+         // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
+         "-bsf:v",
+-        "dump_extra=freq=keyframe,h264_metadata=aud=insert",
++        "dump_extra=freq=keyframe,h264_metadata=aud=insert" +
++            (padded ? `:crop_right=${pad.cropRight}:crop_bottom=${pad.cropBottom}` : ""),
+         "-f",
+         "h264",
+         "pipe:1"
+-- 
+2.43.0
+

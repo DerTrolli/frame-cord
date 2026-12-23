@@ -39,6 +39,8 @@ One line each, with the reason. Every agent reads this before working. Later row
 | 2026-12-14 | Never head-locked; hands-free mute is a fist at the face (both fists: full mute), with an optional controller menu later | Owner's wish |
 | 2026-12-14 | Releases come from `app/VERSION` on `main`, not from tags | Cloud sessions cannot push tags |
 | 2026-12-20 | Vulkan scaler stays the default, CPU scaler the fallback | A/B on the device: three times less CPU, no noticed stutter |
+| 2026-12-23 | Go Live on the Frame: 720p30 by default, encoder input padded to 128x32 steps (patch 0036), colours converted and marked as BT.709 (patch 0037) | 480p saves next to nothing and is probably garbled; RGB without a named matrix gives wrong colours ([PERFORMANCE](PERFORMANCE.md)) |
+| 2026-12-23 | (Proposed, waits for the owner) A stored 480p30 moves to 720p once (patch 0038) | The picker stores the default, so the new one would reach only new users |
 | 2026-12-14 | License: GPL-3.0-or-later | Matches Vesktop |
 | 2026-12-14 | Stream placeholder is 128x72; ffmpeg dies with the app (`setpriv --pdeathsig`, own process group) | Chromium otherwise encodes and draws a blank 720p frame; no orphaned encoders after a crash |
 | 2026-12-14 | Power profiles Auto/Full/Lite: Lite after 30 s of `Discharging` in `/sys/class/power_supply`, `FRAME_CORD_PROFILE` overrides | Electron's battery API does not work on Linux; calls and streams cost the power, idle only about 0.4 W (see `LITE-PLAN.md`) |

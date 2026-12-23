@@ -86,7 +86,7 @@ On TERM, INT or HUP the app quits the normal way (patch 0030), so the camera res
 On the Steam Frame, Chromium can only capture the flat gamescope desktop, never the VR game. SteamVR publishes the headset view as a V4L2 camera named "SteamVR" (`steamvr-v4l2cam`, usually `/dev/video99`). Frame Cord offers that camera as a screen share source.
 
 - `src/renderer/frame/headsetView.ts` opens the Go Live picker with two entries: "Headset view" and "Flat desktop windows...". The picker thumbnail is a snapshot from a small preview (360 p, up to 15 fps). The preview is stopped before the picker opens, and the camera is reopened at the chosen size and frame rate.
-- Go Live options are trimmed for the Frame: 480p or 720p, 30 or 60 fps, default 480p 30.
+- Go Live options are trimmed for the Frame: 480p or 720p, 30 or 60 fps, default 720p 30. Why: [PERFORMANCE.md](PERFORMANCE.md). The picker stores the default as if it had been chosen, so the old 480p30 default is moved to 720p once (`moveOldDefault` in `src/renderer/frame/sources.ts`, patch 0038); a 480p picked later stays.
 - Game audio comes from Vesktop's own venmic app-audio picker in the same dialog.
 - In gamescope, the source list for the flat desktop only has windows, because capturing the whole gamescope screen crashes Chromium.
 - Outside the app, `tools/golive.py` is a bridge for plain Vesktop over the DevTools protocol. It is kept as a fallback and can crop to one eye (`FC_EYE=left|right|full` in `tools/try-vesktop.sh`).
@@ -95,7 +95,7 @@ On the Steam Frame, Chromium can only capture the flat gamescope desktop, never 
 
 Chromium only has software encoders here, and OpenH264 costs a full CPU core. So the Frame's own encoder does the work. The pieces:
 
-1. Main process (`src/main/frameEncoder.ts`, helpers in `frameEncoderCore.ts`): runs ffmpeg with `h264_v4l2m2m`. Input is the SteamVR camera. The filter chain is `fps` then, by default, `hwupload,scale_vulkan,hwdownload` (GPU scaling) to NV12. Output is H.264 Annex B with an access unit delimiter before each frame and SPS/PPS before each keyframe, on stdout. A keyframe is sent every second and there are no B-frames. The camera sends 1080p at the headset rate and the encoder hangs on 1080p, so frames are dropped first, then shrunk.
+1. Main process (`src/main/frameEncoder.ts`, helpers in `frameEncoderCore.ts`): runs ffmpeg with `h264_v4l2m2m`. Input is the SteamVR camera. The filter chain is `fps` then, by default, `hwupload,scale_vulkan,hwdownload` (GPU scaling) to NV12. Output is H.264 Annex B with an access unit delimiter before each frame and SPS/PPS before each keyframe, on stdout. A keyframe is sent every second and there are no B-frames. The camera sends 1080p at the headset rate and the encoder hangs on 1080p, so frames are dropped first, then shrunk, and padded to the encoder's 128x32 steps (the H.264 header crops the padding away). The camera sends RGB, so both scalers are told to convert with BT.709, and the header names it. Do not drop `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`: without it everything but grey gets a wrong colour.
 2. `AnnexBSplitter` cuts the byte stream into access units at the delimiters. Each unit is sent to the renderer over IPC.
 3. Renderer (`src/renderer/frame/hwStream.ts`): Discord gets a placeholder video track, a blank 128x72 frame per access unit. Chromium encodes this tiny picture cheaply.
 4. The renderer finds the SSRC that Chromium uses for the placeholder through `getStats` (`outbound-rtp` whose `mediaSourceId` matches), and tells the worker.

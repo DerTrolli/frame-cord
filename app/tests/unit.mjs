@@ -142,7 +142,7 @@ test("args (cpu): fps filter before scale, -bf 0, -g fps, aud insert, bsf for SP
     const a = c.buildFfmpegArgs("/dev/video3", { ...O, scaler: "cpu" }, {});
     const vf = a[a.indexOf("-vf") + 1];
     assert(vf.startsWith("fps=30,") && vf.indexOf("fps=") < vf.indexOf("scale="), "fps before scale: " + vf);
-    assert(vf.includes("scale=640:360") && vf.endsWith("format=nv12"), "scale+nv12: " + vf);
+    assert(vf.includes("scale=640:360") && vf.includes(":out_color_matrix=bt709") && vf.endsWith("format=nv12,pad=640:384"), "scale+colours+nv12+padding: " + vf);
     eq(a[a.indexOf("-bf") + 1], "0", "-bf");
     eq(a[a.indexOf("-g") + 1], "30", "-g");
     eq(a[a.indexOf("-c:v") + 1], "h264_v4l2m2m", "default codec");
@@ -161,6 +161,8 @@ test("args (vulkan, default scaler): init_hw_device before inputs, fps before hw
     const vf = a[a.indexOf("-vf") + 1];
     assert(vf.indexOf("fps=30") === 0 && vf.indexOf("fps=") < vf.indexOf("hwupload") && vf.indexOf("hwupload") < vf.indexOf("scale_vulkan"), vf);
     assert(vf.includes("scale_vulkan=w=640:h=360:format=nv12") && vf.includes("hwdownload,format=nv12"), vf);
+    // before hwupload it has no effect, and without it scale_vulkan converts RGB with no matrix at all
+    assert(vf.includes("hwupload,setparams=colorspace=bt709,scale_vulkan="), "colour matrix right before scale_vulkan: " + vf);
 });
 test("args: FRAME_CORD_HWENC_INPUT/VF/EXTRA overrides", () => {
     const c = load();
@@ -170,7 +172,37 @@ test("args: FRAME_CORD_HWENC_INPUT/VF/EXTRA overrides", () => {
     assert(!a.includes("-framerate") && !a.includes("/dev/x"), "no v4l2 input");
     eq(a[a.indexOf("-vf") + 1], "null", "vf override");
     assert(!a.includes("-init_hw_device"), "VF override drops vulkan device");
+    assert(!a.join(" ").includes("matrix_coefficients"), "no colour claim about a picture we did not convert");
     assert(a.indexOf("-profile:v") > a.indexOf("-bf"), "extra after -bf");
+});
+test("args: input padded to the encoder's 128x32 steps, cropped back in the stream header", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    eq(c.encoderPadding(854, 480), { width: 896, height: 480, cropRight: 42, cropBottom: 0 }, "480p");
+    eq(c.encoderPadding(1280, 720), { width: 1280, height: 736, cropRight: 0, cropBottom: 16 }, "720p");
+    eq(c.encoderPadding(1920, 1080), { width: 1920, height: 1088, cropRight: 0, cropBottom: 8 }, "1080p");
+    const none = c.buildFfmpegArgs("/dev/v", { ...O, width: 1280, height: 704 }, {});
+    assert(!none.join(" ").includes("pad=") && !none.join(" ").includes("crop_"), "nothing added when it fits");
+    // viewers must see the asked-for size, not the padded one
+    for (const [w, h] of [[854, 480], [1280, 720]]) {
+        const file = path.join(tmpdir(), "s.h264");
+        fs.writeFileSync(file, await encode(c, w, h, 1e6));
+        const out = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", file], { encoding: "utf8" });
+        eq(out.stdout.trim(), `${w},${h}`, "decoded size");
+    }
+});
+test("args: RGB camera colours arrive as BT.709, and the stream header says so", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    // red, green, blue, grey and what BT.709 (limited range) makes of them
+    for (const [rgb, want] of [["ff0000", [63, 102, 240]], ["00ff00", [173, 42, 26]], ["0000ff", [32, 240, 118]], ["808080", [126, 128, 128]]]) {
+        const env = { FRAME_CORD_HWENC_INPUT: `-f lavfi -i color=c=0x${rgb}:size=1920x1080:rate=72,format=bgr0 -t 0.2`, FRAME_CORD_HWENC_EXTRA: "-qp 1" };
+        const file = path.join(tmpdir(), "c.h264");
+        fs.writeFileSync(file, await runFfmpeg(c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler: "cpu" }, env)));
+        const raw = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], { maxBuffer: 1 << 24 }).stdout;
+        const n = 854 * 480, got = [raw[n / 2 + 400], raw[n + n / 8 + 200], raw[n + n / 4 + n / 8 + 200]];
+        assert(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${rgb}: sent ${got}, BT.709 is ${want}`);
+        const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries", "-of", "default=nk=1:nw=1", file], { encoding: "utf8" });
+        eq(probe.stdout.trim().split("\n"), ["tv", "bt709", "bt709", "bt709"], "stream header");
+    }
 });
 test("args: 60 fps changes -g and fps filter", () => {
     const a = load().buildFfmpegArgs("/dev/v", { ...O, fps: 60, scaler: "cpu" }, {});
@@ -1039,6 +1071,24 @@ test("power: describe() status lines", () => {
 });
 
 // stream id router (preload)
+test("usage: /proc stat with spaces and brackets in the name, rss, junk", () => {
+    const c = load();
+    const stat = "12 (V4L2 (x) Cam) S 1 12 12 0 -1 4194304 5 0 0 0 250 50 0 0 20 0 1 0 100 1000 200";
+    eq(c.parseProcStat(stat), 3, "user + system seconds");
+    eq([c.parseProcStat(null), c.parseProcStat("junk")], [null, null], "unreadable");
+    eq([c.parseProcRss("Name:\tx\nVmRSS:\t  2048 kB\n"), c.parseProcRss(null)], [2048, 0], "rss");
+});
+test("usage: percent of one core per kind over the window; new and restarted processes don't spike", () => {
+    const c = load();
+    const m = new c.UsageMeter();
+    const p = (pid, type, cpuSeconds, name) => ({ pid, type, name, cpuSeconds, residentKb: 102400 });
+    eq(m.sample([p(1, "Browser", 100), p(2, "Tab", 50)], 1000), null, "first sample only starts the window");
+    const r = m.sample([p(1, "Browser", 100.5), p(2, "Tab", 55), p(3, "Tab", 900), p(4, "Utility", 7, "Audio Service")], 11000);
+    eq(r, { s: 10, cpu: { Browser: 5, Tab: 50 }, total: 55, mb: { Browser: 100, Tab: 200, "Audio Service": 100 } }, "10 s window");
+    // pid 2 is a new process now (its counter went back), pid 4 has a window
+    const r2 = m.sample([p(1, "Browser", 100.5), p(2, "Tab", 1), p(4, "Utility", 8, "Audio Service")], 21000);
+    eq(r2.cpu, { Browser: 0, Tab: 0, "Audio Service": 10 }, "second window");
+});
 test("StreamRouter: listeners per stream id; an older stream's cleanup leaves the newer one alone", () => {
     const c = load();
     let attached = 0; const r = new c.StreamRouter(() => attached++);
