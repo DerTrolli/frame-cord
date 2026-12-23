@@ -77,6 +77,10 @@ The launcher runs the app (with `nice`, default 5, so the game wins CPU) and wat
 
 If the app stopped the SteamVR camera feed (see below), it leaves the file `~/.local/share/frame-cord/camera-stopped`. When the launcher exits and no instance is running, it starts the feed again. This covers crashes and kills.
 
+## Quitting
+
+On TERM, INT or HUP the app quits the normal way (patch 0030), so the camera restore and ffmpeg cleanup run, with a forced exit after 8 s. At start it logs a `start env:` line with the display variables, to diagnose start failures.
+
 ## Headset view Go Live
 
 On the Steam Frame, Chromium can only capture the flat gamescope desktop, never the VR game. SteamVR publishes the headset view as a V4L2 camera named "SteamVR" (`steamvr-v4l2cam`, usually `/dev/video99`). Frame Cord offers that camera as a screen share source.
@@ -164,7 +168,7 @@ webContents.sendInputEvent                                          dashboard ov
 
 **Helper** (`app/fc-overlay`, one C++ file plus `vkup.hpp`, which is the probe's Vulkan code with partial uploads):
 
-- `VR_Init` as `VRApplication_Overlay` (never starts SteamVR), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
+- `VR_Init` as `VRApplication_Overlay` (meant not to start SteamVR, but `openvr.h` promises that only for `VRApplication_Background`; see [STATUS](STATUS.md#known-bugs-and-risks)), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
 - Per frame notice: copies the dirty rectangle from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check), and once at the start so that the overlay has a texture.
 - Event loop: 11 ms while visible, 100 ms while hidden. Mouse moves are coalesced per poll.
 - Exit order: `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SteamVR's quit event, or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
