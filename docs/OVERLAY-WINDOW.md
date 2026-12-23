@@ -57,7 +57,7 @@ The rules, as tested in `window.hpp`:
   | Head turned to the wrist, off by at most | 25 degrees | 40 degrees |
 
   Height is checked first, so a wrist lower than that, for example in the lap, never shows them, even when turned to the face and looked at.
-- **X:** closes all of Frame Cord. It asks first: "Close Frame Cord?", or "End call and close?" during a call. Yes counts only 0.5 s after the question appears, so a double click on the X cannot answer it. No, or 10 s without an answer, takes the question away and everything stays open.
+- **X:** always there, and it does one thing: it closes the program, after asking "Are you sure you want to close Frame Cord?". It never hides or minimizes the window and does not replace the double press. Yes counts only 0.5 s after the question appears, so a double click on the X cannot answer it. No, or 10 s without an answer, takes the question away. The window, the X and any call stay as they were.
 - **Closing during a call** leaves the voice channel and stops a running stream first, then quits. Not built yet, see step 2.
 - **Resize:** the shape stays the same and the opposite corner stays in place. From 0.5 to 2.6 m wide.
 - **Move:** the window stays level and turns to the head, 0.3 to 4 m away.
@@ -139,7 +139,7 @@ Add the background check from finding 12, with a mock test for "SteamVR is not r
 ### Step 1: the window in the helper (`app/fc-overlay`)
 - Replace `bar.hpp` with `strips.hpp`. The menu bar grows from 512 to 640 pixels and from 0.56 to 0.70 m, so existing tests for size and colour change.
 - **First, a small probe on the Frame** (findings B, C and G): log D-pad down and grip, through a SteamVR action and through the web socket, with and without a game. The result decides how the buttons are read. `fc-input-probe` is the place to add it.
-- New overlays, created after the existing ones so that handle numbers in the mock stay the same: `framecord.window`, `framecord.windowbar` (Pin and X, 256x96, under the bottom right; the question is 640x96 in the same place), `framecord.corner` (128x128, one overlay that sits at the corner nearest to the laser), `framecord.wrist` (256x96, about 10 cm wide).
+- New overlays, created after the existing ones so that handle numbers in the mock stay the same: `framecord.window`, `framecord.windowbar` (Pin and X, 256x96, under the bottom right; the question is 896x96 in the same place), `framecord.corner` (128x128, one overlay that sits at the corner nearest to the laser), `framecord.wrist` (256x96, about 10 cm wide).
 - The window uses the same Vulkan image as the menu tab. No second copy of the page.
 - Connect the rules in `window.hpp`: `Aim` decides about the laser, `Grab` moves, `Resize` pulls a corner, `DoublePress` and `Open` show, hide and pin, `Quit` asks before closing, `open_pose` places, `wrist_seen` shows the wrist buttons.
 - The call state for the wrist buttons already reaches the helper (`call` in the `bar` message).
@@ -169,17 +169,65 @@ Drop the opt-in once step 4 has passed. Then update README, STATUS, DECISIONS an
 
 **Later, not part of this:** resizing with two hands, a shared-texture path without copies, and mute by holding a fist close to the face. The fist gesture waits for the result of `fc-input-probe`.
 
-## 6. Open choices
+## 6. Decided, verified, assumed, open
 
-| Choice | Recommendation | Alternative |
+For whoever judges whether this can be built. "Finding" refers to section 4.
+
+### Decided by Trolli (2026-12-23)
+Record these in DECISIONS.md.
+
+- The window opens when Frame Cord starts.
+- Double press down on the left D-pad hides and shows it, in a call or not. Pin keeps it open.
+- The grab button moves it. The stick of the same hand moves it away (forward) or closer (back).
+- Corners resize it, like Steam's windows.
+- The X is always there and only closes the program, after "Are you sure you want to close Frame Cord?". Trolli confirmed this wording and meaning separately.
+- After closing, it is started again from SteamVR's app list.
+- No Mute, Leave, Hide, Bigger or Smaller buttons and no move bar on the window.
+- Mute and Full mute on the left wrist, only during a call, only when the wrist is held up and turned to the face. Not from the lap.
+- Never fixed to the head.
+
+### Verified
+
+| What | How |
+|---|---|
+| Submitting the page as a Vulkan texture works on the Frame and the compositor survives | Start test over SSH, 2026-12-14 |
+| `SetOverlayRaw` crashes the compositor, scanning overlay handles breaks head tracking | Happened on the Frame, 2026-12-14 |
+| The released menu tab, keyboard, call bar and restart work together | Automated tests with a mock of SteamVR and real Electron, not in the headset |
+| The new rules (double press, pin, X question, move, stick, corners, raised wrist) do what section 2 says | Unit test with made-up movements, not on a person |
+| The left controller has a D-pad that SteamVR reports as `dpad_down` | Valve's documentation |
+| Our hand driver sends grip for a fist and has a D-pad down replacement | Its source code |
+
+### Assumed, not verified
+
+| Assumption | Based on | If it is wrong |
 |---|---|---|
-| After No, what happens to the X? | The question goes away, the X stays. Trolli's words were unclear and the coordinator is asking. | The X disappears too |
-| Does the double press also put the wrist buttons away during a call? | Yes, from Trolli's first message | They stay available for the whole call |
-| Which wrist | Left, decided. Frame Dock also uses the left wrist, so they would overlap if both are installed. | |
-| Double press clashes with a game | Keep D-pad down, and let it be changed | Another button by default |
-| Starting size | 1.0 m wide, 1.2 m away, slightly below eye height | Decide in the headset |
+| SteamVR's laser can be switched on for our window during a game and gives the controllers back afterwards | Frametop and Frame Dock (finding 1) | The window can only be used with the menu open. This would stop the plan. |
+| The D-pad can be read during a game | WayVR's code, Frametop's web socket (B, C) | Another button, or only Pop out in the menu |
+| The grab button can be read during a game | Frame Dock tries it, but warns about it (G) | Hold the trigger on the window's edge |
+| The game gets neither stick nor grab while the window is held | Frametop (I) | The game reacts while the window is moved |
+| The double press rarely disturbs games | Nothing yet (E) | Change the button |
+| A fist keeps the laser steady, and double ring pinches are rare by accident | Nothing yet (H) | Pinch the edge to move, Pop out in the menu to show |
+| The raised wrist limits fit a person | Nothing yet | Change the numbers |
+| The Frame lists Frame Cord in its app list | framecorder and Trolli Tools register the same way (J) | Add it to Steam as a non-Steam app |
+| Our own keyboard in the page is good enough to type with | SteamVR's keyboard is not drawn in games (8) | Voice typing, or no typing in games |
+| The window is cheap enough while shown | The menu tab's submit cost only. Total cost was never measured. | Lower frame rate, or shared textures (14) |
 
-**Decided by Trolli on 2026-12-23:** window open at the start, the D-pad double press, pin, corner resizing, moving with the grab button and stick, X that closes Frame Cord after asking, no extra Mute and Leave on the window, and Mute and Full mute on the raised left wrist only during a call. Record these in DECISIONS.md.
+### What the first headset test must answer
+In this order, because each answer can change what gets built. Do step 0 first. The first two need only a small probe, not the finished window.
+
+1. During a game, does the helper see D-pad down and grab: through a SteamVR action, and through the web socket?
+2. During a game, does the laser come on for a test panel, do clicks and the stick arrive, and does the game get its controllers back?
+3. What does the game do on the double press, on the grab and on the stick?
+4. Does the released menu tab work at all in the headset? It has never been looked at.
+5. What do CPU, GPU and battery show with the page hidden, shown and scrolling?
+
+### Still open
+
+| Question | Plan until answered | Alternative |
+|---|---|---|
+| Does the double press also put the wrist buttons away during a call? **Trolli has been asked.** | Yes | They stay available for the whole call |
+| Starting size | 1.0 m wide, 1.2 m away, slightly below eye height | Decide in the headset |
+| Overlap with Frame Dock, which also uses the left wrist | Accept it, `--wrist right` exists as an option | |
 
 ## 7. Testing
 

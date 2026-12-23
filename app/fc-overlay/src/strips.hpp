@@ -42,7 +42,7 @@ inline Layout tab_layout(bool with_window) {
 }
 inline Layout window_layout() { return {{PIN, 1}, {CLOSE, 1}}; }  // moving and resizing need no buttons
 // Takes the place of Pin and X after a press on X. ASK is only text.
-inline Layout confirm_layout() { return {{ASK, 3}, {YES, 1}, {NO, 1}}; }
+inline Layout confirm_layout() { return {{ASK, 5}, {YES, 1}, {NO, 1}}; }
 inline Layout wrist_layout() { return {{MUTE, 1}, {DEAFEN, 1}}; }
 inline int width(const Layout &l) {
     int n = 0;
@@ -204,7 +204,7 @@ inline const char *label(int b, const State &s) {
         case LEAVE: return "Leave";
         case RESTART: return "Restart";
         case POP: return s.window_open ? "Put back" : "Pop out";
-        case ASK: return s.in_call ? "End call and close?" : "Close Frame Cord?";
+        case ASK: return "Are you sure you want to close Frame Cord?";
         case YES: return "Yes";
         case NO: return "No";
         case PIN: return s.pinned ? "Pinned" : "Pin";

@@ -244,7 +244,7 @@ static void quitting() {
 
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
-        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 640}};
+        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 896}};
     for (auto &a : all) {
         CHECK(strips::width(a.l) == a.w);
         for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == (i.id == strips::ASK ? strips::NONE : i.id));
