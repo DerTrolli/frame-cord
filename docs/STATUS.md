@@ -25,6 +25,16 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 
 PRs #1, #2 and #3 were closed without merging on their own: their work is in #4, so **none of it is on `main`** (including the Lite 480p30 cap and the fixes from the Dec 18 review).
 
+## Code that is not on `main`
+
+| Draft | Holds | State and order |
+| --- | --- | --- |
+| [PR 9](https://github.com/DerTrolli/frame-cord/pull/9), branch `claude/project-thread-g4dpvd` | Patches 0035 (720p30, usage log) and 0036 (padded encoder input), `tools/stream-cost.py` (needed for step 1 of the measurement plan, **only on this branch**) | Merge only after step 1 passes on the headset |
+| [PR 8](https://github.com/DerTrolli/frame-cord/pull/8), branch `claude/project-thread-1k1xzo` | `window.hpp`, `strips.hpp`, `labels.hpp` and their test, not wired into the helper | Text-merges cleanly with `main` and PR 9 |
+| [PR 4](https://github.com/DerTrolli/frame-cord/pull/4), branch `claude/project-thread-axt9ch` | frame.25: welcome screen, installer changes, Lite cap, review fixes | Conflicts with `main`. Its `tools/install.sh` changes reach headsets as soon as they are merged |
+
+Whether all patches apply together has not been tried.
+
 ## Features
 
 | Area | In the headset | Notes |

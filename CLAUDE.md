@@ -2,6 +2,15 @@
 
 Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voice calls and Go Live of the game you are playing, with no PC. It is Vesktop (pinned) plus a patch queue, a SteamVR overlay helper in C++, and a bash installer and launcher. The repository is public.
 
+## Your first job (set by the owner, Dec 23)
+
+Read the entire plan, check that it is feasible, work out what has to be done, and prepare it all. Read everything below before changing anything, including [PERFORMANCE](docs/PERFORMANCE.md) and [OVERLAY-WINDOW](docs/OVERLAY-WINDOW.md) in full. Then:
+
+1. **Check feasibility.** Go through both plans and mark each assumption as confirmed, refuted or only testable on the headset. The big open ones are listed in [ROADMAP](docs/ROADMAP.md#unproven-assumptions-to-check).
+2. **Look at the code that is not on `main`** ([which draft holds what](docs/STATUS.md#code-that-is-not-on-main)) and decide how it gets there: order, rebases, patch numbers.
+3. **Write the work plan** (tasks, order, dependencies, what needs the owner or the headset) into ROADMAP on a draft pull request, and show it to the owner with the open choices.
+4. **Prepare** what can be done without the headset: builds, tests, test scripts. No merge, release or headset action without the owner's go-ahead.
+
 ## Read in this order
 
 1. [docs/STATUS.md](docs/STATUS.md): where the project stands today, what is released, what is untested, open pull requests, known bugs.

@@ -38,6 +38,19 @@ Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY
 - Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in.
 - **Still open:** see section 6 of the document (what No does to the X, whether the double press hides the wrist buttons in a call, clashes of D-pad down with games, starting size).
 
+## Unproven assumptions to check
+
+| Assumption | Decides | How to check |
+| --- | --- | --- |
+| Padding fixes the 480p picture and does not break 720p on the real encoder | PR 9 | [Measurement plan](PERFORMANCE.md#measurement-plan) step 1, headset unworn |
+| framecorder's capture path is clearly cheaper than camera plus ffmpeg | Whether to build our own capture helper | Step 2 |
+| Where the renderer's cost is today | What to slim | Step 3, worn |
+| An overlay can read the D-pad and grab button during a game | The window's controls | A small probe on the Frame ([OVERLAY-WINDOW](OVERLAY-WINDOW.md), step 1, findings B, C, G) |
+| The laser can be aimed from the `pose/tip` action during a game | Using the window in a game | Probe, worn ([finding 4](OVERLAY-WINDOW.md#4-findings-that-shape-the-design)) |
+| Connecting as an overlay can start SteamVR and leave the headset on passthrough | Safety fix before any overlay test | Read `openvr.h` and the helper, then fix first (step 0) |
+| Accidental double ring pinches with tracked hands are rare | Whether the hand gesture can be used | Worn test |
+| A SteamVR app-list entry shows up under Launch Apps | How Frame Cord is started again after X | Headset |
+
 ## The owner's wishes
 
 - Discord starts with the headset, as its own app.
