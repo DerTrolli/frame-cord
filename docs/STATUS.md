@@ -19,7 +19,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | PR | What | State |
 | --- | --- | --- |
 | [#4](https://github.com/DerTrolli/frame-cord/pull/4) frame.25 "ready for friends" | Welcome screen, friendly installer, `install.sh --check/--version/--yes`, Lite 480p30 cap, overlay spawn fix, overnight review fixes, bug-report template | Draft. CI was green on its own branch. **Conflicts with `main`** in `app/VERSION` and `docs/STATUS.md` (keep frame.25) and its patch numbers 0030 to 0032 overlap with `main`'s 0030. Its text calls the Lite cap "frame.24", but the released frame.24 does not contain it. Needs a rebase, renumbering and `app/build.sh --check` again. |
-| [#8](https://github.com/DerTrolli/frame-cord/pull/8) | [Plan](OVERLAY-WINDOW.md) for Discord's own SteamVR window, previews, and unit-tested parts that are not wired in | Draft. |
+| [#8](https://github.com/DerTrolli/frame-cord/pull/8) | Unit-tested parts of Discord's own SteamVR window that are not wired in. The [plan](OVERLAY-WINDOW.md) and its drawings are on `main` | Draft. |
 | [#9](https://github.com/DerTrolli/frame-cord/pull/9) | 720p30 default, padded encoder input (patches 0035, 0036), stream usage log, `tools/stream-cost.py` | Draft, not run on the headset. **Do not merge before step 1 of the [measurement plan](PERFORMANCE.md#measurement-plan) passes**: 0036 also changes the 720p path that works today. It keeps `app/VERSION`, so merging publishes nothing, but the next version bump ships it. |
 | [#6](https://github.com/DerTrolli/frame-cord/pull/6) | Current-state table for the old STATUS | Draft, replaced by this file. Can be closed. |
 
@@ -29,9 +29,9 @@ PRs #1, #2 and #3 were closed without merging on their own: their work is in #4,
 
 | Draft | Holds | State and order |
 | --- | --- | --- |
-| [PR 9](https://github.com/DerTrolli/frame-cord/pull/9), branch `claude/project-thread-g4dpvd` | Patches 0035 (720p30, usage log) and 0036 (padded encoder input), `tools/stream-cost.py` (needed for step 1 of the measurement plan, **only on this branch**) | Merge only after step 1 passes on the headset |
-| [PR 8](https://github.com/DerTrolli/frame-cord/pull/8), branch `claude/project-thread-1k1xzo` | `window.hpp`, `strips.hpp`, `labels.hpp` and their test, not wired into the helper | Text-merges cleanly with `main` and PR 9 |
-| [PR 4](https://github.com/DerTrolli/frame-cord/pull/4), branch `claude/project-thread-axt9ch` | frame.25: welcome screen, installer changes, Lite cap, review fixes | Conflicts with `main`. Its `tools/install.sh` changes reach headsets as soon as they are merged |
+| [PR 9](https://github.com/DerTrolli/frame-cord/pull/9), branch `claude/project-thread-g4dpvd` | Patches 0035 (720p30, usage log) and 0036 (padded encoder input), `tools/stream-cost.py` (needed for step 1 of the measurement plan, **only on this branch**) | **Waits for the headset:** merge only after step 1 of the [measurement plan](PERFORMANCE.md#measurement-plan) passes |
+| [PR 8](https://github.com/DerTrolli/frame-cord/pull/8), branch `claude/project-thread-1k1xzo` | `window.hpp`, `strips.hpp`, `labels.hpp` and their test, not wired into the helper | **Waits for** the first [headset probe](OVERLAY-WINDOW.md#what-the-first-headset-test-must-answer) and the rest of the build steps. Nothing in it has run on a headset. Its plan and pictures are already on `main` |
+| [PR 4](https://github.com/DerTrolli/frame-cord/pull/4), branch `claude/project-thread-axt9ch` | frame.25: welcome screen, installer changes, Lite cap, review fixes | **Waits for** a rebase, new checks and the owner's decision to release. Conflicts with `main`. Its `tools/install.sh` changes reach headsets as soon as they are merged |
 
 Whether all patches apply together has not been tried.
 
