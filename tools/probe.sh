@@ -109,6 +109,9 @@ redact() {
   # factory default names (e.g. "frame") say nothing about you and would garble "frame-cord"
   case "$h" in frame|steamdeck|steamos|localhost) h="" ;; esac
   sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g' "$REPORT"
+  # email addresses (not systemd units such as user@1000.service), Discord invites, Bearer values
+  sed -i -E 's/@([A-Za-z0-9_-]*\.(service|socket|scope|slice|mount|timer))\b/\x01\1/g; s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/<email>/g; s/\x01/@/g' "$REPORT"
+  sed -i -E 's#(discord\.gg(/invite)?|discord(app)?\.com/invite|discord://[^[:space:]"]*invite)/[A-Za-z0-9_-]+#\1/<invite>#gI; s/\b(bearer)([[:space:]]+)[^[:space:]",;]+/\1\2<hidden>/gI' "$REPORT"
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
     sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"

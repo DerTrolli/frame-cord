@@ -13,8 +13,9 @@
 #   install.sh --no-autostart  do not start Frame Cord at login
 #   install.sh --remove        remove everything this script added
 #   install.sh --check         health report to paste into a GitHub issue (read-only,
-#                              works offline; personal data is removed). Also saved to
-#                              ~/.local/share/frame-cord/check.txt. Exit 1 on a problem.
+#                              works offline; common personal data is removed, names can
+#                              remain). Also saved to ~/.local/share/frame-cord/check.txt.
+#                              Exit 1 on a problem.
 #   install.sh --version       print "installed=<version|none>" and "available=<version|unknown>"
 #                              (one quick release check, offline-safe; for the Trolli Tools menu)
 #   install.sh --yes           non-interactive (for the Trolli Tools menu): no banner,
@@ -861,7 +862,8 @@ common_word() {
   return 1
 }
 
-# Remove personal data from stdin: paths, user and host names, addresses, tokens.
+# Remove common personal data from stdin: paths, user and host names, addresses, mail,
+# tokens and other secrets, URL queries, Discord invites. Other names can remain.
 redact() {
   local home_re user host script=""
   home_re="$(sed_escape "$HOME")"
@@ -873,7 +875,19 @@ redact() {
 s/github_pat_[A-Za-z0-9_]+/<token>/g
 s/mfa\\.[A-Za-z0-9_-]{20,}/<token>/g
 s/[MNO][A-Za-z0-9_-]{23,28}\\.[A-Za-z0-9_-]{6,7}\\.[A-Za-z0-9_-]{27,}/<token>/g
-s/[A-Za-z0-9+=_-]{32,}/<token>/g"
+s/[A-Za-z0-9+=_-]{32,}/<token>/g
+s/\\b(bearer)([[:space:]]+)[^[:space:]\"',;]+/\\1\\2<hidden>/gI
+s/(authorization[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)((bearer|basic|bot|token)[[:space:]]+)?[^[:space:]\"',;]+/\\1\\2<hidden>/gI
+s/(FRAME_CORD_TOKEN): set\$/\\1\\x01set/
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*\")[^\"]+\"/\\1<hidden>\"/gI
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*'?)[^[:space:]\"'<][^[:space:]\"']*/\\1<hidden>/gI
+s/\\x01set/: set/
+s!([a-z][a-z0-9+.-]*://)[^/?#[:space:]\"']+@!\\1<hidden>@!gI
+s!((https?|wss?)://[^[:space:]\"'?#]*)\\?[^[:space:]\"']*!\\1?<query>!gI
+s!(discord\\.gg(/invite)?|discord(app)?\\.com/invite|discord://[^[:space:]\"']*invite)/[A-Za-z0-9_-]+!\\1/<invite>!gI
+s/@([A-Za-z0-9_-]*\\.(service|socket|scope|slice|mount|timer))\\b/\\x01\\1/g
+s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/<email>/g
+s/\\x01/@/g"
   [ -z "$HOME" ] || script="$script
 s/$home_re/~/g"
   # Names only as whole words (not inside paths or words like frame-cord), and never
@@ -891,17 +905,34 @@ s/(^|[^[:alnum:]_-])$(sed_escape "$host")([^[:alnum:]_-]|\$)/\\1<host>\\2/gI"
   fi
   script="$script
 s/\\b[0-9]{17,20}\\b/<id>/g
-s/\\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\\b/<mac>/g
+s/(^|[^[:alnum:]])([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}([^[:alnum:]]|\$)/\\1<mac>\\3/g
+s/(^|[^[:alnum:]])([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}([^[:alnum:]]|\$)/\\1<mac>\\3/g
 s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
 s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
 s/(^|[^[:alnum:]:])(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,7}:([0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})?|::[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})([^[:alnum:]:]|\$)/\\1<ip>\\8/g"
   sed -E "$script"
 }
 
+# app.log for --check: an allow list, because the Discord page's console lines carry names,
+# channels and messages, and go on over lines without any prefix. Kept: our own [FrameCord]
+# console lines (first line only), our main process' "[main <time> <level>]" lines and
+# Chromium's own "[pid:date:LEVEL:" lines. Same rule as vlog_public in try-vesktop.sh.
+app_log_public() { # app_log_public FILE
+  tr -d '\000' <"$1" | awk '
+    # inside a page message that has not ended yet: nothing of it may pass
+    inpage { if ($0 ~ /", source: .*\([0-9]+\)$/) inpage = 0; next }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
+      if ($0 !~ /", source: .*\([0-9]+\)$/) inpage = 1
+      if ($0 ~ /^[^]]*\] "\[FrameCord\]/) print
+      next
+    }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'
+}
+
 # do_check: read-only health report. Exit 1 = Frame Cord cannot run (not installed, launcher
 # missing, not ARM64); everything else marked "!" is a hint for the reader, exit 0.
 do_check() {
-  local report="" problems=0 v prev mb pn vid enc line n f
+  local report="" problems=0 v prev mb pn vid enc line n f lines title
   addl() { report="$report$*"$'\n'; }
   good() { addl "✓ $*"; }
   bad() { addl "! $*"; }
@@ -955,18 +986,27 @@ do_check() {
 
   for f in launcher.log app.log; do
     addl ""
-    if [ -f "$BASE/$f" ]; then
+    if [ ! -f "$BASE/$f" ]; then
+      addl "$f: none yet"
+    elif [ "$f" = app.log ]; then
+      title="Last 30 lines of $f (Discord page console left out):"
+      lines="$(app_log_public "$BASE/$f" 2>/dev/null | tail -n 30)"
+      if [ -n "$lines" ]; then
+        addl "$title"
+        report="$report$(printf '%s\n' "$lines" | sed 's/^/  /')"$'\n'
+      else
+        addl "$f: nothing of ours or Chromium's to show (Discord page console left out)"
+      fi
+    else
       addl "Last 30 lines of $f:"
       report="$report$(tail -n 30 "$BASE/$f" 2>/dev/null | tr -d '\000' | sed 's/^/  /')"$'\n'
-    else
-      addl "$f: none yet"
     fi
   done
 
   report="$(printf '%s' "$report" | redact)"
   {
     printf '%sFrame Cord check%s\n' "$ACC" "$RST"
-    printf '%sPaste this into a GitHub issue. Personal data is removed; please look it over first.%s\n\n' "$DIM" "$RST"
+    printf '%sPaste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting.%s\n\n' "$DIM" "$RST"
     printf '%s\n' "$report" | while IFS= read -r line; do
       case "$line" in
         "✓ "*) printf '%s✓%s %s\n' "$GRN" "$RST" "${line#✓ }" ;;
@@ -979,7 +1019,7 @@ do_check() {
   if [ -d "$BASE" ]; then
     {
       printf 'Frame Cord check\n'
-      printf 'Paste this into a GitHub issue. Personal data is removed; please look it over first.\n\n'
+      printf 'Paste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting.\n\n'
       printf '%s\n' "$report"
     } >"$BASE/check.txt" 2>/dev/null || true
   fi

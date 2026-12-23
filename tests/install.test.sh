@@ -1222,7 +1222,7 @@ case_check_report() {
   run_install --check
   expect "not installed: exit 1" eq "$RC" 1
   expect "not installed: says so" has "$OUT" "! Frame Cord is not installed"
-  expect "header" has "$OUT" "Paste this into a GitHub issue. Personal data is removed; please look it over first."
+  expect "header" has "$OUT" "Paste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting."
   expect "not installed: no ANSI" not_has_ansi "$OUT"
   expect "not installed: nothing created" absent "$BASE"
   # Installed: exit 0. A fake ffmpeg that lists the Frame's encoder keeps this
@@ -1240,7 +1240,7 @@ case_check_report() {
   expect "kernel line" has "$OUT" "Kernel: $(uname -r)"
   expect "free space line" has "$OUT" "Free space: 5000 MB"
   expect "report saved" test -s "$BASE/check.txt"
-  expect "saved copy has the header" has "$BASE/check.txt" "Paste this into a GitHub issue."
+  expect "saved copy has the header" has "$BASE/check.txt" "Common personal data is removed, but names can remain: read it before posting."
   # No ffmpeg: warning only.
   mkdir -p "$T/noff"
   for t in bash env dirname uname id mktemp sed head tail awk grep tr sort cat df hostname readlink basename stat pgrep; do
@@ -1296,7 +1296,7 @@ case_check_redaction() {
 2026-12-18 10:11:14 renderer: channel 1234567890123456789 user 987654321098765432
 2026-12-18 10:11:19 chromium 120.0.6099.109 and frame-cord and Frame Cord
 LOG
-  printf 'app log for %s at %s, ip 10.1.2.3\n' "$HOME" "$host" >"$BASE/app.log"
+  printf '[main 2026-12-18T10:11:12.000Z log] app log for %s at %s, ip 10.1.2.3\n' "$HOME" "$host" >"$BASE/app.log"
   FRAME_CORD_TOKEN="$TOKEN" FRAME_CORD_API="http://192.168.1.50:8080" run_install --check
   expect "check exits 0" eq "$RC" 0
   expect "launcher log is included" has "$OUT" "launcher: starting ~/.local/share/frame-cord/app/current"
@@ -1346,6 +1346,130 @@ case_check_read_only() {
   expect "offline: exit 0" eq "$RC" 0
 }
 
+# A log like Electron writes it: page console lines (Discord text), our lines, Chromium's lines.
+page_log() {
+  cat <<'LOG'
+[1234:1223/120000.100000:INFO:CONSOLE:1] "PAGE1 Example Person: see you", source: https://example.com/a.js (1)
+[1234:1223/120000.200000:INFO:CONSOLE:1] "PAGE2 first line of a message
+PAGE3 second line of it
+[999:1223/120000.000000:ERROR:fake.cc(1)] PAGE4 looks like Chromium, is part of the message
+[main 2026-12-23T00:00:00.000Z log] PAGE5 looks like ours, is part of the message
+PAGE6 last line", source: https://example.com/a.js (2)
+[1234:1235:1223/120000.300000:WARNING:CONSOLE(7)] "PAGE7 older console format", source: https://example.com/a.js (7)
+[1234:1223/120000.400000:INFO:CONSOLE:5] "[FrameCord] stream-stats {"fps":30}", source: https://example.com/a.js (5)
+[1234:1223/120000.500000:ERROR:CONSOLE(5)] "[FrameCord] overlay call bar: setup failed Error: boom
+    at PAGE8 (https://example.com/x.js:1:1)", source: https://example.com/a.js (5)
+[1234:1223/120000.600000:INFO:CONSOLE:1] "PAGE9 someone quoting [FrameCord] stream-stats", source: https://example.com/a.js (1)
+[1234:1235:1223/120000.700000:ERROR:gpu_init.cc(523)] CHROMIUM-OWN-LINE
+[1234:1223/120000.800000:WARNING:viz_main_impl.cc(85)] CHROMIUM-SECOND-LINE
+[main 2026-12-23T12:00:00.000Z log] [FrameCord] camera stopped (idle)
+[main 2026-12-23T12:00:01.000Z error] MAIN-ERROR Failed to start: Error: boom
+    at PAGE10 (continuation without a prefix)
+PAGE11 unprefixed line
+LOG
+}
+
+# The kept and dropped lines of page_log, in file $1.
+page_log_checks() {
+  expect "no page console text or continuation lines" not_has "$1" PAGE
+  expect "own console line kept" has "$1" '[FrameCord] stream-stats {"fps":30}'
+  expect "own multi-line console line: first line kept" has "$1" "[FrameCord] overlay call bar: setup failed Error: boom"
+  expect "Chromium line with thread id kept" has "$1" CHROMIUM-OWN-LINE
+  expect "Chromium line without thread id kept" has "$1" CHROMIUM-SECOND-LINE
+  expect "main process line kept" has "$1" "[FrameCord] camera stopped (idle)"
+  expect "main process error kept" has "$1" MAIN-ERROR
+}
+
+case_check_app_log() {
+  fake_install
+  page_log >"$BASE/app.log"
+  # More page lines after ours than the report holds: the tail is taken after filtering.
+  for i in $(seq 1 60); do
+    printf '[1:1223/120001.%s:INFO:CONSOLE:1] "PAGE chatter %s", source: https://example.com/a.js (1)\n' "$i" "$i"
+  done >>"$BASE/app.log"
+  run_install --check
+  expect "check exits 0" eq "$RC" 0
+  page_log_checks "$OUT"
+  page_log_checks "$BASE/check.txt"
+  # 40 lines of ours: the last 30 are shown.
+  for i in $(seq 101 140); do printf '[main 2026-12-23T12:00:00.000Z log] own-%s\n' "$i"; done >"$BASE/app.log"
+  run_install --check
+  expect "tail: 30th from the end kept" has "$OUT" own-111
+  expect "tail: older dropped" not_has "$OUT" own-110
+  # Only page lines: say so.
+  printf '[1:1223/120001.1:INFO:CONSOLE:1] "PAGE only", source: https://example.com/a.js (1)\nPAGE more\n' >"$BASE/app.log"
+  run_install --check
+  expect "nothing left: no page text" not_has "$OUT" PAGE
+  expect "nothing left: says so" has "$OUT" "app.log: nothing of ours or Chromium's to show"
+}
+
+case_vesktop_log_filter() {
+  page_log >"$T/vesktop.log"
+  eval "$(sed -n '/^vlog_public() {/,/^}/p' "$HERE/../tools/try-vesktop.sh")"
+  LOG="$T/vesktop.log" vlog_public >"$T/public"
+  page_log_checks "$T/public"
+}
+
+# Made-up personal data and secrets that common report rules must catch.
+private_lines() {
+  cat <<'LOG'
+mail someone.else+tag@example.co.uk and admin@mail.example.org wrote
+sink bluez_output.AA_BB_CC_DD_EE_FF.1 and /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF
+header Bearer zz9
+authorization: zz8secret
+{"Authorization":"Bot zz7secret"}
+password=zz6secret and client_secret: zz5secret and api-key="zz4 secret words" end
+access_token=zz3secret
+fetch https://zzuser:zzpass@example.com/path/file?sig=zzsig&x=1 done
+page http://example.com/search?q=zzquery#frag
+join discord.gg/zzCodeA or https://discord.com/invite/zzCodeB or https://discordapp.com/invite/zzCodeC
+link https://discord.gg/invite/zzCodeD and discord://-/invite/zzCodeE
+LOG
+}
+
+case_check_redaction_more() {
+  fake_install
+  { private_lines
+    cat <<'LOG'
+FRAME_CORD_TOKEN: set
+keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on
+unit user@1000.service started
+2026-12-18-10-11-12 backup
+LOG
+  } >"$BASE/launcher.log"
+  FRAME_CORD_TOKEN="$TOKEN" run_install --check
+  expect "check exits 0" eq "$RC" 0
+  local f s
+  for f in "$OUT" "$BASE/check.txt"; do
+    for s in someone.else admin@mail AA_BB_CC 'Bearer zz9' zz8secret zz7secret zz6secret zz5secret 'zz4 secret' 'secret words' zz3secret \
+      zzuser zzpass zzsig zzquery zzCodeA zzCodeB zzCodeC zzCodeD zzCodeE; do
+      expect "$s removed ($(basename "$f"))" not_has "$f" "$s"
+    done
+    expect "email marked" has "$f" "<email>"
+    expect "MAC marked" has "$f" "bluez_output.<mac>.1"
+    expect "MAC after an underscore marked" has "$f" "dev_<mac>"
+    expect "URL kept without query" has "$f" "@example.com/path/file?<query> done"
+    expect "invite host kept" has "$f" "discord.gg/<invite>"
+    expect "token setting stays readable" has "$f" "FRAME_CORD_TOKEN: set"
+    expect "harmless key and pass words kept" has "$f" "keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on"
+    expect "systemd unit is not an email" has "$f" "user@1000.service"
+    expect "dated name is not a MAC" has "$f" "2026-12-18-10-11-12 backup"
+  done
+}
+
+# try-vesktop.sh and probe.sh share redact(): email, invite and Bearer rules.
+case_report_redaction_scripts() {
+  local script s
+  for script in try-vesktop.sh probe.sh; do
+    { private_lines; echo "unit user@1000.service started"; } >"$T/report"
+    ( eval "$(sed -n '/^redact() {/,/^}/p' "$HERE/../tools/$script")"; export REPORT="$T/report"; redact )
+    for s in someone.else admin@mail 'Bearer zz9' zzCodeA zzCodeB zzCodeC zzCodeD AA_BB_CC; do
+      expect "$s removed ($script)" not_has "$T/report" "$s"
+    done
+    expect "systemd unit kept ($script)" has "$T/report" "user@1000.service"
+  done
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1356,6 +1480,7 @@ CASES=(
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
   style_and_banner preflight yes_flag check_report check_redaction check_read_only version_flag
+  check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )
 

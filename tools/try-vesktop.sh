@@ -115,6 +115,9 @@ redact() {
   # factory default names (e.g. "frame") say nothing about you and would garble "frame-cord"
   case "$h" in frame|steamdeck|steamos|localhost) h="" ;; esac
   sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g' "$REPORT"
+  # email addresses (not systemd units such as user@1000.service), Discord invites, Bearer values
+  sed -i -E 's/@([A-Za-z0-9_-]*\.(service|socket|scope|slice|mount|timer))\b/\x01\1/g; s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/<email>/g; s/\x01/@/g' "$REPORT"
+  sed -i -E 's#(discord\.gg(/invite)?|discord(app)?\.com/invite|discord://[^[:space:]"]*invite)/[A-Za-z0-9_-]+#\1/<invite>#gI; s/\b(bearer)([[:space:]]+)[^[:space:]",;]+/\1\2<hidden>/gI' "$REPORT"
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
     sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"
@@ -755,8 +758,8 @@ PYV4L2
   wait "$MON_PID" 2>/dev/null
   {
     printf '\n===== Vesktop exited with code %s at %s =====\n' "$rc" "$(date -u '+%H:%M:%S')"
-    # The Discord page's console lines (Chromium "CONSOLE(") can name channels, people and media: they stay out of
-    # the report unless they are our own [FrameCord] lines.
+    # The Discord page's console lines can name channels, people and media: only the lines
+    # vlog_public lets through go into the report.
     printf '\n===== Vesktop log (errors and warnings, last 300 lines, Discord page console left out) =====\n'
     vlog_public | grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox|FrameCord' | tail -300
     printf '\n===== Vesktop log, last 60 lines (Discord page console left out) =====\n'
@@ -766,9 +769,21 @@ PYV4L2
   say "Report written to: $REPORT"
 }
 
-# The Vesktop log without the Discord page's console output (see the report step).
+# The Vesktop log without the Discord page's console output (see the report step). An allow
+# list, the same as app_log_public in install.sh: our [FrameCord] console lines (first line
+# only), "[main ...]" lines and Chromium's own "[pid:date:LEVEL:" lines. Page messages go on
+# over lines without any prefix, so everything else is dropped.
 vlog_public() {
-  awk '!/CONSOLE\(/ || /FrameCord/' "$LOG" 2>/dev/null || true
+  { tr -d '\000' <"$LOG" | LC_ALL=C awk '
+    # inside a page message that has not ended yet: nothing of it may pass
+    inpage { if ($0 ~ /", source: .*\([0-9]+\)$/) inpage = 0; next }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
+      if ($0 !~ /", source: .*\([0-9]+\)$/) inpage = 1
+      if ($0 ~ /^[^]]*\] "\[FrameCord\]/) print
+      next
+    }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'
+  } 2>/dev/null || true
 }
 
 case "${1:-}" in
