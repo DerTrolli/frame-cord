@@ -1,0 +1,46 @@
+# Changelog
+
+Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
+
+## 1.7.2-frame.25 (not released yet)
+- Welcome screen: Frame Cord's own first screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
+- Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
+- SteamVR tab: letters typed quickly no longer overtake Enter or Backspace (patch 0033).
+- The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there. The release job is the only CI step that can write.
+
+Installer and launcher. `tools/install.sh` comes from `main` at every app start, so this part does not wait for a release:
+- The shared Trolli Tools terminal style ("Done:", "Note:", "Problem:", never red), a banner, a free-space and system preflight, and "Next steps" after install.
+- `--check` prints a health report for bug reports. It leaves the Discord page's own log lines out and removes common personal data. `--version` and `--yes` are for the Trolli Tools menu.
+- Launcher v6: with the SteamVR overlay on, a crashed app is started again and the camera feed restored (the overlay helper that was still closing counted as another running Frame Cord). The Restart button no longer lowers the app's priority a step each time.
+- Downloads are https-only and `~/.local/share/frame-cord` is private to your user.
+
+Tools and docs:
+- `get.sh` installs the probe into `~/.local/share/frame-cord-probe` and no longer wipes an installed Frame Cord; the probe hides the user name everywhere; `try-vesktop.sh` keeps the Discord page's console lines out of its report.
+- README rewritten for people trying Frame Cord for the first time; bug report template.
+
+## 1.7.2-frame.24 (Dec 20)
+- Frame Cord quits the normal way on TERM, INT and HUP, so the camera feed and ffmpeg are cleaned up, with a forced exit after 8 s (patch 0030).
+- The start environment is logged, to find out why a start once failed with "Missing X server or $DISPLAY".
+
+## 1.7.2-frame.23 to .15 (Dec 14)
+- .23: overlay call bar stays quiet while Vencord starts; every action logs which path worked.
+- .22: `fc-input-probe` for the hands-free mute gesture.
+- .21: window is always "Frame Cord"; call bar never head-locked; launcher v5.
+- .20: own Frame Cord icon; launcher works from SSH and has a time box.
+- .19: SteamVR overlay phase 2 (keyboard, call bar, Restart); the last 5 `app.log` runs are kept.
+- .18: SteamVR overlay phase 1 (opt-in `FRAME_CORD_OVERLAY=1`).
+- .17 to .16: placeholder backpressure fix; GPU status logged again 15 s after start.
+- .15: Vulkan overlay probe, self-refreshing launcher, clean instance stop, GPU diagnostics.
+
+## 1.7.2-frame.14 to .7 (Dec 14)
+- .14, .13: power profiles (Lite on battery) and Frame Cord branding, then their hardening pass.
+- .12, .11: two bug-hunt passes (encoder stream ids, SSRC resync, stall fallback, installer lock, crash log).
+- .10: `app.log` always written; recovery from an update interrupted by power-off.
+- .9: ships `vr-probe` (overlay phase 0).
+- .8: ffmpeg dies with the app; headset camera feed only while needed.
+- .7: 128x72 stream placeholder; GPU status logged.
+
+## 1.7.2-frame.6 to .1 (Dec 13)
+- .6: hardware-encoded Go Live (ffmpeg `h264_v4l2m2m`).
+- .5 to .2: lean mode, Go Live options trimmed for the Frame (480p/720p, 30/60 fps), closing the window quits the app, own data folder, headset camera at stream size, automated tests (headset view, installer, ARM64 launch test).
+- .1: first release: Vesktop v1.7.2 with Go Live from the SteamVR headset camera.

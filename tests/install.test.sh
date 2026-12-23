@@ -150,6 +150,7 @@ mktar() {
 mkdir -p "\$HOME/record"
 { echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
+[ -x "\$HOME/record/on-start" ] && "\$HOME/record/on-start"
 # Crash on demand: each line of record/crash is used up by one run.
 # A signal name (TRAP, SEGV, TERM) kills the app with it; a number is its exit status.
 if [ -s "\$HOME/record/crash" ]; then
@@ -192,7 +193,8 @@ newenv() {
   mkdir -p "$HOME" "$TMPDIR"
   rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
   mkdir -p "$MOCK/files"
-  unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR
+  unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR NO_COLOR FRAME_CORD_NO_COLOR FRAME_CORD_OS_RELEASE
+  export FRAME_CORD_TEST_FREE_MB=5000 FRAME_CORD_TEST_ARCH=aarch64   # disk-space check must not depend on the test machine
   export FRAME_CORD_API="http://127.0.0.1:$PORT" FRAME_CORD_REPO="$REPO"
   export PATH="$ROOT/shims:$REAL_PATH"
   export DISPLAY=:99 XDG_CURRENT_DESKTOP=test-desktop; unset WAYLAND_DISPLAY FRAME_CORD_STOP_AFTER
@@ -277,13 +279,22 @@ case_launcher_args() {
   expect "newest previous run in app.log.1" eq "$(cat "$L/app.log.1")" run7
   expect "fifth-newest run in app.log.5" eq "$(cat "$L/app.log.5")" run3
   expect "no app.log.6" absent "$L/app.log.6"
-  # Niceness: default 5, FRAME_CORD_NICE overrides, 0 means no nice.
-  base_ni="$(ps -o ni= -p $$ | tr -d " ")"
-  expect "default nice 5 over base" eq "$(recorded nice)" "$((base_ni + 5))"
+  # Niceness: FRAME_CORD_NICE is the level to reach (default 5), 0 means leave it alone.
+  # The expected values hold when the test machine itself runs niced.
+  base_ni="$(nice)"
+  level() { local l="$1"; [ "$base_ni" -le "$l" ] || l="$base_ni"; [ "$l" -le 19 ] || l=19; echo "$l"; }
+  expect "default: nice level 5" eq "$(recorded nice)" "$(level 5)"
   FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=0 "$LAUNCHER"
   expect "nice 0 leaves niceness alone" eq "$(recorded nice)" "$base_ni"
   FRAME_CORD_UPDATE=0 FRAME_CORD_NICE=9 "$LAUNCHER"
-  expect "custom nice 9 over base" eq "$(recorded nice)" "$((base_ni + 9))"
+  expect "custom nice level 9" eq "$(recorded nice)" "$(level 9)"
+  # The Restart button starts the launcher from the already niced app: nothing adds up.
+  FRAME_CORD_UPDATE=0 nice -n 5 "$LAUNCHER"
+  expect "restart from a niced app stays at 5" eq "$(recorded nice)" "$(level "$((base_ni + 5))")"
+  FRAME_CORD_UPDATE=0 nice -n 3 "$LAUNCHER"
+  expect "only the difference is added" eq "$(recorded nice)" "$(level "$((base_ni > 2 ? base_ni + 3 : 5))")"
+  FRAME_CORD_UPDATE=0 nice -n 12 "$LAUNCHER"
+  expect "already higher: left alone" eq "$(recorded nice)" "$(level "$((base_ni + 12))")"
 }
 
 case_no_token() {
@@ -440,7 +451,7 @@ case_reinstall_from() {
   rm -f "$T/dl/frame-cord-3.0.0-arm64.tar.gz.sha256"
   run_install --from "$T/dl/frame-cord-3.0.0-arm64.tar.gz"
   expect "no sidecar: ok" eq "$RC" 0
-  expect "no sidecar: warns" has "$OUT" "no checksum"
+  expect "no sidecar: warns" has "$OUT" "No checksum"
   # Different version keeps the old one as previous.
   mktar 3.1.0 "$T/dl"
   run_install --from "$T/dl/frame-cord-3.1.0-arm64.tar.gz"
@@ -957,8 +968,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=5
-LAUNCHER_SHA_EXPECTED=2ec4926a734f2d7e731ad3b75e804c32f4a7e2c6c031ff992e5a979f9614ab53
+LAUNCHER_VERSION_EXPECTED=6
+LAUNCHER_SHA_EXPECTED=b1e5af58ee23ab84aa4806637b0559ae04766dda9b4e6d818a4365befe2c6c52
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1111,6 +1122,545 @@ case_icon_and_entries() {
   expect "remove deletes the icon" absent "$icon"
 }
 
+
+# True if file $1 contains an ANSI escape.
+has_ansi() { grep -q "$(printf '\033')" "$1"; }
+
+case_style_and_banner() {
+  publish 1.0.0
+  installed
+  expect "install exits 0" eq "$RC" 0
+  expect "no ANSI codes when not a TTY" not_has_ansi "$OUT"
+  expect "banner line 1" has "$OUT" "Frame Cord · Trolli Tools"
+  expect "banner line 2" has "$OUT" "Discord for your Steam Frame"
+  expect "success line says Done" has "$OUT" "Done: Installed version 1.0.0."
+  expect "next steps block" has "$OUT" "Next steps"
+  expect "next steps: open from menu" has "$OUT" "Open Frame Cord from the app menu (or run: frame-cord)"
+  expect "next steps: QR login" has "$OUT" "Log in with the QR code. Use the Discord app on your phone."
+  expect "next steps: headset view" has "$OUT" 'pick "Headset view".'
+  expect "next steps: check hint" has "$OUT" "Problems? Run: ~/.local/share/frame-cord/install.sh --check"
+  NO_COLOR=1 installed
+  expect "NO_COLOR: no ANSI codes" not_has_ansi "$OUT"
+  # Colour on a real terminal (pty): accent prefix, green check; off with NO_COLOR / FRAME_CORD_NO_COLOR=1.
+  pty() { # pty OUTFILE ENV... : run --help-free "--from"-less check under a pty
+    local o="$1"; shift
+    env "$@" python3 -I -c '
+import os, pty, sys
+out = open(sys.argv[1], "wb")
+def rd(fd):
+    d = os.read(fd, 4096)
+    out.write(d)
+    return d
+os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
+pty.spawn(["bash", sys.argv[2], "--check"], rd)
+' "$o" "$INSTALL" </dev/null >/dev/null 2>&1
+  }
+  pty "$T/pty1"
+  expect "TTY: accent colour used" has "$T/pty1" "$(printf '\033[38;2;255;153;51m')"
+  expect "TTY: green used" has "$T/pty1" "$(printf '\033[38;2;62;168;104m')"
+  expect "TTY: never red" not_has "$T/pty1" "$(printf '\033[1;31m')"
+  pty "$T/pty2" NO_COLOR=1
+  expect "TTY + NO_COLOR: plain" not_has_ansi "$T/pty2"
+  pty "$T/pty3" FRAME_CORD_NO_COLOR=1
+  expect "TTY + FRAME_CORD_NO_COLOR=1: plain" not_has_ansi "$T/pty3"
+}
+not_has_ansi() { ! has_ansi "$1"; }
+
+case_preflight() {
+  publish 1.0.0
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk: exits non-zero" test "$RC" -ne 0
+  expect "low disk: friendly message" has "$OUT" "Not enough free space: 100 MB free, 600 MB needed"
+  expect "low disk: nothing installed" absent "$APPS/current"
+  expect "low disk: no launcher" absent "$LAUNCHER"
+  # SteamOS gets no note; anything else gets one.
+  printf 'NAME="SteamOS"\nID=steamos\nPRETTY_NAME="SteamOS Holo"\n' >"$T/os-steamos"
+  printf 'NAME="Other"\nID=other\nPRETTY_NAME="Some Linux"\n' >"$T/os-other"
+  FRAME_CORD_OS_RELEASE="$T/os-steamos" installed
+  expect "SteamOS: installs" eq "$RC" 0
+  expect "SteamOS: no note" not_has "$OUT" "not SteamOS"
+  FRAME_CORD_OS_RELEASE="$T/os-other" installed
+  expect "other OS: still installs" eq "$RC" 0
+  expect "other OS: note names it" has "$OUT" "This is not SteamOS (Some Linux)"
+  # Up to date on a nearly full disk: a repair re-run still works (space is needed only to download).
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, up to date: exit 0" eq "$RC" 0
+  expect "low disk, up to date: says it is low" has "$OUT" "Only 100 MB free"
+  expect "low disk, up to date: launcher kept" test -x "$LAUNCHER"
+  # A newer version on a nearly full disk: stops before downloading, current version kept.
+  publish 1.1.0
+  FRAME_CORD_TEST_FREE_MB=100 installed
+  expect "low disk, update: exits non-zero" test "$RC" -ne 0
+  expect "low disk, update: still on 1.0.0" eq "$(cur)" 1.0.0
+  # Missing tools are named.
+  mkdir -p "$T/nobin"
+  for t in bash env dirname uname id mktemp tar sha256sum sed head basename; do ln -sf "$(command -v "$t")" "$T/nobin/$t"; done
+  PATH="$T/nobin" FRAME_CORD_TOKEN="$TOKEN" "$T/nobin/bash" "$INSTALL" >"$OUT" 2>&1; RC=$?
+  expect "no curl: exits non-zero" test "$RC" -ne 0
+  expect "no curl: says so" has "$OUT" "curl is missing"
+}
+
+case_yes_flag() {
+  publish 1.0.0
+  # --yes must never read stdin: give it a pipe nobody writes to; it must still finish.
+  mkfifo "$T/fifo"
+  ( sleep 20 >"$T/fifo" ) &
+  sleeper=$!
+  FRAME_CORD_TOKEN="$TOKEN" timeout 20 bash "$INSTALL" --yes <"$T/fifo" >"$OUT" 2>&1; RC=$?
+  kill "$sleeper" 2>/dev/null
+  expect "--yes exits 0 without reading stdin" eq "$RC" 0
+  expect "--yes installed" eq "$(cur)" 1.0.0
+  expect "--yes: no banner" not_has "$OUT" "Trolli Tools"
+  expect "--yes: no next steps" not_has "$OUT" "Next steps"
+  expect "--yes: still says where to start" has "$OUT" "Done. Start Frame Cord"
+  run_install --help
+  expect "help documents --check" has "$OUT" "--check"
+  expect "help documents --yes" has "$OUT" "--yes"
+}
+
+# Create a stand-in installed Frame Cord without the mock server.
+fake_install() {
+  mkdir -p "$APPS/1.0.0" "$APPS/0.9.0" "$HOME/.local/bin" "$HOME/.local/share/applications"
+  printf '#!/bin/sh\n' >"$APPS/1.0.0/frame-cord"; chmod +x "$APPS/1.0.0/frame-cord"
+  ln -s 1.0.0 "$APPS/current"; ln -s 0.9.0 "$APPS/previous"
+  printf '#!/bin/sh\n' >"$LAUNCHER"; chmod +x "$LAUNCHER"
+  : >"$HOME/.local/share/applications/frame-cord.desktop"
+}
+
+case_check_report() {
+  # Not installed: exit 1, still a report.
+  run_install --check
+  expect "not installed: exit 1" eq "$RC" 1
+  expect "not installed: says so" has "$OUT" "! Frame Cord is not installed"
+  expect "header" has "$OUT" "Paste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting."
+  expect "not installed: no ANSI" not_has_ansi "$OUT"
+  expect "not installed: nothing created" absent "$BASE"
+  # Installed: exit 0. A fake ffmpeg that lists the Frame's encoder keeps this
+  # independent of the machine (CI runners have no ffmpeg in this job).
+  fake_install
+  mkdir -p "$T/ffbin"
+  printf '#!/bin/sh\necho " V....D h264_v4l2m2m  V4L2 mem2mem H.264 encoder wrapper"\n' >"$T/ffbin/ffmpeg"
+  chmod +x "$T/ffbin/ffmpeg"
+  PATH="$T/ffbin:$PATH" run_install --check
+  expect "fake ffmpeg: encoder found" has "$OUT" "✓ Hardware encoder (h264_v4l2m2m): found"
+  run_install --check
+  expect "installed: exit 0" eq "$RC" 0
+  expect "shows current and previous" has "$OUT" "✓ Frame Cord version: 1.0.0 (previous: 0.9.0)"
+  expect "launcher present" has "$OUT" "✓ Launcher: present"
+  expect "kernel line" has "$OUT" "Kernel: $(uname -r)"
+  expect "free space line" has "$OUT" "Free space: 5000 MB"
+  expect "report saved" test -s "$BASE/check.txt"
+  expect "saved copy has the header" has "$BASE/check.txt" "Common personal data is removed, but names can remain: read it before posting."
+  # No ffmpeg: warning only.
+  mkdir -p "$T/noff"
+  for t in bash env dirname uname id mktemp sed head tail awk grep tr sort cat df hostname readlink basename stat pgrep; do
+    p="$(command -v "$t")" && ln -sf "$p" "$T/noff/$t"
+  done
+  PATH="$T/noff" "$T/noff/bash" "$INSTALL" --check >"$OUT" 2>&1; RC=$?
+  expect "no ffmpeg: still exit 0" eq "$RC" 0
+  expect "no ffmpeg: warning" has "$OUT" "! ffmpeg: not found"
+  # Wrong architecture: a problem.
+  FRAME_CORD_TEST_ARCH=x86_64 run_install --check
+  expect "x86_64: exit 1" eq "$RC" 1
+  expect "x86_64: reported" has "$OUT" "! Architecture: x86_64"
+  # Launcher missing: a problem.
+  rm -f "$LAUNCHER"
+  run_install --check
+  expect "launcher missing: exit 1" eq "$RC" 1
+  expect "launcher missing: reported" has "$OUT" "! Launcher: missing"
+}
+
+case_version_flag() {
+  run_install --version
+  expect "not installed: exit 0" eq "$RC" 0
+  expect "not installed: installed=none" has "$OUT" "installed=none"
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed --version
+  expect "exit 0" eq "$RC" 0
+  expect "installed line" has "$OUT" "installed=1.0.0"
+  expect "available line" has "$OUT" "available=1.1.0"
+  expect "only two lines" eq "$(wc -l <"$OUT")" 2
+  FRAME_CORD_API="http://127.0.0.1:1" run_install --version
+  expect "offline: exit 0" eq "$RC" 0
+  expect "offline: unknown" has "$OUT" "available=unknown"
+}
+
+case_check_redaction() {
+  fake_install
+  local user host
+  user="$(id -un)"; host="$(hostname)"
+  host="${host%%.*}"
+  # Built at run time so the repo never holds a token-shaped string (GitHub push protection).
+  local fake_discord
+  fake_discord="MTIzNDU2Nzg5MDEy""MzQ1Njc4OTA.GabcDE.""abcdefghijklmnopqrstuvwxyz0123456789"
+  cat >"$BASE/launcher.log" <<LOG
+2026-12-18 10:11:12 launcher: starting $HOME/.local/share/frame-cord/app/current
+2026-12-18 10:11:13 launcher: running as $user on $host
+2026-12-18 10:11:14 connected to 192.168.178.42 and fe80::1a2b:3c4d:5e6f%wlan0 and 2001:db8::7
+2026-12-18 10:11:15 mac aa:bb:cc:dd:ee:ff and AA-BB-CC-DD-EE-FF
+2026-12-18 10:11:16 token ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD and github_pat_11ABCDEFG0abcdefghijklmn_opqrstuvwxyz
+2026-12-18 10:11:17 gho_abcdefghijklmnopqrstuvwxyz0123456789 and 0123456789abcdef0123456789abcdef01234567
+2026-12-18 10:11:18 discord $fake_discord
+2026-12-18 10:11:14 renderer: channel 1234567890123456789 user 987654321098765432
+2026-12-18 10:11:19 chromium 120.0.6099.109 and frame-cord and Frame Cord
+LOG
+  printf '[main 2026-12-18T10:11:12.000Z log] app log for %s at %s, ip 10.1.2.3\n' "$HOME" "$host" >"$BASE/app.log"
+  FRAME_CORD_TOKEN="$TOKEN" FRAME_CORD_API="http://192.168.1.50:8080" run_install --check
+  expect "check exits 0" eq "$RC" 0
+  expect "launcher log is included" has "$OUT" "launcher: starting ~/.local/share/frame-cord/app/current"
+  expect "app log is included" has "$OUT" "app log for ~ at"
+  for f in "$OUT" "$BASE/check.txt"; do
+    expect "HOME path gone ($(basename "$f"))" not_has "$f" "$HOME"
+    expect "user name gone ($(basename "$f"))" not_has "$f" "$user"
+    expect "host name gone ($(basename "$f"))" not_has "$f" "$host"
+    expect "IPv4 gone ($(basename "$f"))" not_has "$f" "192.168"
+    expect "IPv4 gone, app log ($(basename "$f"))" not_has "$f" "10.1.2.3"
+    expect "IPv6 gone ($(basename "$f"))" not_has "$f" "1a2b"
+    expect "IPv6 short form gone ($(basename "$f"))" not_has "$f" "2001:db8"
+    expect "MAC gone ($(basename "$f"))" not_has "$f" "aa:bb:cc"
+    expect "MAC with dashes gone ($(basename "$f"))" not_has "$f" "AA-BB-CC"
+    expect "version numbers kept ($(basename "$f"))" has "$f" "120.0.6099.109"
+    expect "our own name kept ($(basename "$f"))" has "$f" "frame-cord and Frame Cord"
+    expect "Discord ids gone ($(basename "$f"))" not_has "$f" "1234567890123456789"
+    expect "ghp token gone ($(basename "$f"))" not_has "$f" "ghp_"
+    expect "github_pat token gone ($(basename "$f"))" not_has "$f" "github_pat_"
+    expect "gho token gone ($(basename "$f"))" not_has "$f" "gho_"
+    expect "hex run gone ($(basename "$f"))" not_has "$f" "0123456789abcdef0123456789abcdef"
+    expect "discord token gone ($(basename "$f"))" not_has "$f" "GabcDE"
+    expect "FRAME_CORD_TOKEN value gone ($(basename "$f"))" not_has "$f" "$TOKEN"
+  done
+  expect "token shown only as set" has "$OUT" "FRAME_CORD_TOKEN: set"
+  expect "timestamps survive" has "$OUT" "2026-12-18 10:11:12 launcher"
+}
+
+case_check_read_only() {
+  publish 1.0.0
+  installed
+  echo "line" >>"$BASE/launcher.log"
+  snap() { ( cd "$HOME" && find . -mindepth 1 \( -type f -o -type l -o -type d \) -printf '%p %y %l\n' | sort; find . -type f ! -name check.txt -exec sha256sum {} + | sort ) ; }
+  snap >"$T/before"
+  t_before="$(ls -A "$TMPDIR" | wc -l)"
+  reqs="$(wc -l <"$MOCK/requests.log")"
+  FRAME_CORD_UPDATE=1 run_install --check
+  expect "check exits 0" eq "$RC" 0
+  snap >"$T/after"
+  # check.txt may be new; everything else must be identical.
+  expect "nothing but check.txt changed" eq "$(diff "$T/before" "$T/after" | grep '^[<>]' | grep -v 'check.txt' | wc -l | tr -d ' ')" 0
+  expect "check.txt written" test -s "$BASE/check.txt"
+  expect "no network used" eq "$(wc -l <"$MOCK/requests.log")" "$reqs"
+  expect "no temp files left" eq "$(ls -A "$TMPDIR" | wc -l)" "$t_before"
+  # Offline: unreachable API changes nothing.
+  FRAME_CORD_API="http://127.0.0.1:1" run_install --check
+  expect "offline: exit 0" eq "$RC" 0
+}
+
+# A log like Electron writes it: page console lines (Discord text), our lines, Chromium's lines.
+page_log() {
+  cat <<'LOG'
+[1234:1223/120000.100000:INFO:CONSOLE:1] "PAGE1 Example Person: see you", source: https://example.com/a.js (1)
+[1234:1223/120000.200000:INFO:CONSOLE:1] "PAGE2 first line of a message
+PAGE3 second line of it
+[999:1223/120000.000000:ERROR:fake.cc(1)] PAGE4 looks like Chromium, is part of the message
+[main 2026-12-23T00:00:00.000Z log] PAGE5 looks like ours, is part of the message
+PAGE6 last line", source: https://example.com/a.js (2)
+[1234:1235:1223/120000.300000:WARNING:CONSOLE(7)] "PAGE7 older console format", source: https://example.com/a.js (7)
+[1234:1223/120000.400000:INFO:CONSOLE:5] "[FrameCord] stream-stats {"fps":30}", source: VesktopRenderer (5)
+[1234:1223/120000.500000:ERROR:CONSOLE(5)] "[FrameCord] overlay call bar: setup failed Error: boom
+    at PAGE8 (https://example.com/x.js:1:1)", source: VesktopRenderer (5)
+[1234:1223/120000.550000:INFO:CONSOLE:1] "[FrameCord] PAGE12 a page message that starts like ours", source: https://example.com/a.js (1)
+[1234:1223/120000.560000:INFO:CONSOLE:1] "[FrameCord] PAGE13 the same over
+two lines", source: https://example.com/a.js (1)
+[1234:1223/120000.600000:INFO:CONSOLE:1] "PAGE9 someone quoting [FrameCord] stream-stats", source: https://example.com/a.js (1)
+[1234:1235:1223/120000.700000:ERROR:gpu_init.cc(523)] CHROMIUM-OWN-LINE
+[1234:1223/120000.800000:WARNING:viz_main_impl.cc(85)] CHROMIUM-SECOND-LINE
+[main 2026-12-23T12:00:00.000Z log] [FrameCord] camera stopped (idle)
+[main 2026-12-23T12:00:01.000Z error] MAIN-ERROR Failed to start: Error: boom
+    at PAGE10 (continuation without a prefix)
+PAGE11 unprefixed line
+LOG
+}
+
+# The kept and dropped lines of page_log, in file $1.
+page_log_checks() {
+  expect "no page console text or continuation lines" not_has "$1" PAGE
+  expect "own console line kept" has "$1" '[FrameCord] stream-stats {"fps":30}'
+  expect "own multi-line console line: first line kept" has "$1" "[FrameCord] overlay call bar: setup failed Error: boom"
+  expect "Chromium line with thread id kept" has "$1" CHROMIUM-OWN-LINE
+  expect "Chromium line without thread id kept" has "$1" CHROMIUM-SECOND-LINE
+  expect "main process line kept" has "$1" "[FrameCord] camera stopped (idle)"
+  expect "main process error kept" has "$1" MAIN-ERROR
+}
+
+case_check_app_log() {
+  fake_install
+  page_log >"$BASE/app.log"
+  # More page lines after ours than the report holds: the tail is taken after filtering.
+  for i in $(seq 1 60); do
+    printf '[1:1223/120001.%s:INFO:CONSOLE:1] "PAGE chatter %s", source: https://example.com/a.js (1)\n' "$i" "$i"
+  done >>"$BASE/app.log"
+  run_install --check
+  expect "check exits 0" eq "$RC" 0
+  page_log_checks "$OUT"
+  page_log_checks "$BASE/check.txt"
+  # 40 lines of ours: the last 30 are shown.
+  for i in $(seq 101 140); do printf '[main 2026-12-23T12:00:00.000Z log] own-%s\n' "$i"; done >"$BASE/app.log"
+  run_install --check
+  expect "tail: 30th from the end kept" has "$OUT" own-111
+  expect "tail: older dropped" not_has "$OUT" own-110
+  # Only page lines: say so.
+  printf '[1:1223/120001.1:INFO:CONSOLE:1] "PAGE only", source: https://example.com/a.js (1)\nPAGE more\n' >"$BASE/app.log"
+  run_install --check
+  expect "nothing left: no page text" not_has "$OUT" PAGE
+  expect "nothing left: says so" has "$OUT" "app.log: nothing of ours or Chromium's to show"
+}
+
+case_vesktop_log_filter() {
+  page_log >"$T/vesktop.log"
+  eval "$(sed -n '/^vlog_public() {/,/^}/p' "$HERE/../tools/try-vesktop.sh")"
+  LOG="$T/vesktop.log" vlog_public >"$T/public"
+  page_log_checks "$T/public"
+}
+
+# Made-up personal data and secrets that common report rules must catch.
+private_lines() {
+  cat <<'LOG'
+mail someone.else+tag@example.co.uk and admin@mail.example.org wrote
+mail zzjane@acme.service-now.com and zzjoe@mail.service.example.com
+sink bluez_output.AA_BB_CC_DD_EE_FF.1 and /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF
+header Bearer zz9
+authorization: zz8secret
+{"Authorization":"Bot zz7secret"}
+password=zz6secret and client_secret: zz5secret and api-key="zz4 secret words" end
+password='zzA quoted words' end
+access_token=zz3secret
+fetch https://zzuser:zzpass@example.com/path/file?sig=zzsig&x=1 done
+page http://example.com/search?q=zzquery#frag
+join discord.gg/zzCodeA or https://discord.com/invite/zzCodeB or https://discordapp.com/invite/zzCodeC
+link https://discord.gg/invite/zzCodeD and discord://-/invite/zzCodeE
+LOG
+}
+
+case_check_redaction_more() {
+  fake_install
+  { private_lines
+    cat <<'LOG'
+FRAME_CORD_TOKEN: set
+keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on
+unit user@1000.service started, stopped user@1001.service.
+2026-12-18-10-11-12 backup
+LOG
+  } >"$BASE/launcher.log"
+  FRAME_CORD_TOKEN="$TOKEN" run_install --check
+  expect "check exits 0" eq "$RC" 0
+  local f s
+  for f in "$OUT" "$BASE/check.txt"; do
+    for s in someone.else admin@mail zzjane zzjoe zzA 'quoted words' AA_BB_CC 'Bearer zz9' zz8secret zz7secret zz6secret zz5secret 'zz4 secret' 'secret words' zz3secret \
+      zzuser zzpass zzsig zzquery zzCodeA zzCodeB zzCodeC zzCodeD zzCodeE; do
+      expect "$s removed ($(basename "$f"))" not_has "$f" "$s"
+    done
+    expect "email marked" has "$f" "<email>"
+    expect "MAC marked" has "$f" "bluez_output.<mac>.1"
+    expect "MAC after an underscore marked" has "$f" "dev_<mac>"
+    expect "URL kept without query" has "$f" "@example.com/path/file?<query> done"
+    expect "invite host kept" has "$f" "discord.gg/<invite>"
+    expect "token setting stays readable" has "$f" "FRAME_CORD_TOKEN: set"
+    expect "harmless key and pass words kept" has "$f" "keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on"
+    expect "systemd unit is not an email" has "$f" "unit user@1000.service started, stopped user@1001.service."
+    expect "dated name is not a MAC" has "$f" "2026-12-18-10-11-12 backup"
+  done
+}
+
+# try-vesktop.sh and probe.sh share redact(): email, invite and Bearer rules.
+case_report_redaction_scripts() {
+  local script s
+  for script in try-vesktop.sh probe.sh; do
+    { private_lines; echo "unit user@1000.service started"; } >"$T/report"
+    ( eval "$(sed -n '/^redact() {/,/^}/p' "$HERE/../tools/$script")"; export REPORT="$T/report"; redact )
+    for s in someone.else admin@mail zzjane zzjoe 'Bearer zz9' zzCodeA zzCodeB zzCodeC zzCodeD AA_BB_CC; do
+      expect "$s removed ($script)" not_has "$T/report" "$s"
+    done
+    expect "systemd unit kept ($script)" has "$T/report" "user@1000.service"
+  done
+}
+
+# get.sh refuses an archive with links, also when the listing is long (grep must read it all).
+case_get_refuses_links() {
+  mkdir -p "$T/st/top/tools" "$T/shim" "$T/st/top/many"
+  ( cd "$T/st/top/many" && seq -f 'a-file-with-a-rather-long-name-to-fill-the-pipe-buffer-%g' 1 3000 | xargs touch )
+  printf '#!/bin/sh\necho probe >>"$HOME/probe-ran"\n' >"$T/st/top/tools/probe.sh"; chmod +x "$T/st/top/tools/probe.sh"
+  ln -s /etc/hostname "$T/st/top/link"
+  tar -czf "$T/links.tar.gz" -C "$T/st" top/link top/tools top/many
+  rm -f "$T/st/top/link"
+  tar -czf "$T/plain.tar.gz" -C "$T/st" top
+  head -c 200 "$T/plain.tar.gz" >"$T/cut.tar.gz"
+  # curl hands out $FAKE_ARCHIVE; nothing talks to systemd.
+  cat >"$T/shim/curl" <<'SHIM'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "$FAKE_ARCHIVE" "$2"; exit; }; shift; done
+exit 1
+SHIM
+  printf '#!/bin/sh\nexit 0\n' >"$T/shim/systemctl"; cp "$T/shim/systemctl" "$T/shim/systemd-run"
+  chmod +x "$T/shim/"*
+  export PATH="$T/shim:$PATH"
+  unset FRAME_CORD_TOKEN FRAME_CORD_REF
+  FAKE_ARCHIVE="$T/links.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "links: refused" test "$RC" -ne 0
+  expect "links: says why" has "$OUT" "Download holds links"
+  expect "links: nothing installed" absent "$HOME/.local/share/frame-cord-probe"
+  FAKE_ARCHIVE="$T/cut.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "unreadable archive: refused" test "$RC" -ne 0
+  expect "unreadable archive: says why" has "$OUT" "Could not read the downloaded archive"
+  FAKE_ARCHIVE="$T/plain.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "plain archive: accepted" eq "$RC" 0
+  expect "plain archive: probe ran" exists "$HOME/probe-ran"
+}
+
+# ---- the overlay helper and the crash restart -------------------------------------------
+
+# A stand-in fc-overlay in the installed version that every app start leaves running for
+# $1 tenths of a second (like a helper that is still closing). $2 = ignore: it ignores TERM.
+# An app start while an earlier helper is still alive is noted in record/overlap.
+lingering_helper() {
+  local onterm="echo term >>\"$HOME/record/helper.log\"; exit 0"
+  [ "${2:-}" != ignore ] || onterm="echo term >>\"$HOME/record/helper.log\""
+  mkdir -p "$HOME/record"
+  cat >"$APPS/current/fc-overlay" <<EOF
+#!/usr/bin/env bash
+trap '$onterm' TERM
+for ((i = 0; i < $1; i++)); do sleep 0.1; done
+EOF
+  cat >"$HOME/record/on-start" <<EOF
+#!/usr/bin/env bash
+for p in \$(cat "$HOME/record/helper.pids" 2>/dev/null); do
+  case "\$(ps -o stat= -p "\$p")" in ''|Z*) ;; *) echo "\$p" >>"$HOME/record/overlap" ;; esac
+done
+setsid bash "$APPS/current/fc-overlay" --socket /nowhere </dev/null >/dev/null 2>&1 &
+echo \$! >>"$HOME/record/helper.pids"
+sleep 0.3
+EOF
+  chmod +x "$APPS/current/fc-overlay" "$HOME/record/on-start"
+}
+kill_helpers() { local p; for p in $(cat "$HOME/record/helper.pids" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done; }
+
+case_crash_restart_with_helper() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  shim_systemctl 0
+  # The helper leaves by itself shortly after the crash: restart, without a TERM.
+  lingering_helper 15
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  touch "$BASE/camera-stopped"
+  # (the marker is dropped at the launcher's own start; the app leaves it again)
+  echo "touch \"$BASE/camera-stopped\"" >>"$HOME/record/on-start"
+  "$LAUNCHER" >/dev/null 2>&1; rc=$?
+  expect "helper still closing: launcher exits 0" eq "$rc" 0
+  expect "helper still closing: app restarted" eq "$(runs)" 2
+  expect "not mistaken for another instance" not_has "$BASE/launcher.log" "another instance"
+  expect "new app started after the old helper was gone" absent "$HOME/record/overlap"
+  expect "no TERM needed" absent "$HOME/record/helper.log"
+  expect "camera restored although the helper is still there" absent "$BASE/camera-stopped"
+  kill_helpers; rm -f "$HOME/record/helper.pids"
+  # A helper that stays gets TERM, then the app is restarted.
+  lingering_helper 600
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  s0=$(date +%s)
+  "$LAUNCHER" >/dev/null 2>&1
+  took=$(( $(date +%s) - s0 ))
+  expect "stuck helper: app restarted" eq "$(runs)" 2
+  expect "stuck helper: it got TERM" has "$HOME/record/helper.log" term
+  expect "stuck helper: gone before the new start" absent "$HOME/record/overlap"
+  expect "stuck helper: bounded wait (took ${took}s)" test "$took" -le 8
+  kill_helpers; rm -f "$HOME/record/helper.pids" "$HOME/record/helper.log"
+  # One that ignores TERM does not hold up the restart for more than about 5 s.
+  lingering_helper 600 ignore
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  s0=$(date +%s)
+  "$LAUNCHER" >/dev/null 2>&1
+  took=$(( $(date +%s) - s0 ))
+  expect "deaf helper: app restarted anyway" eq "$(runs)" 2
+  expect "deaf helper: bounded wait (took ${took}s)" test "$took" -ge 4 -a "$took" -le 10
+  kill_helpers; rm -f "$HOME/record/helper.pids" "$HOME/record/helper.log" "$HOME/record/overlap"
+  # An update comes in while the app runs, and the new version crashes as well: its helper counts too.
+  cp -a "$APPS/1.0.0" "$APPS/1.1.0"
+  lingering_helper 15
+  cp "$APPS/1.0.0/fc-overlay" "$APPS/1.1.0/fc-overlay"
+  # each helper runs from the resolved folder, as the app starts it
+  sed -i "s#bash \"$APPS/current/fc-overlay\"#bash \"\$(readlink -f \"$APPS/current\")/fc-overlay\"#" "$HOME/record/on-start"
+  echo "[ \"\$(wc -l <\"$HOME/record/helper.pids\")\" != 1 ] || ln -sfn 1.1.0 \"$APPS/current\"" >>"$HOME/record/on-start"
+  : >"$HOME/record/count"; printf 'TRAP\nTRAP\n' >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "updated meanwhile: restarted twice" eq "$(runs)" 3
+  expect "updated meanwhile: on the new version" has "$BASE/launcher.log" "starting 1.1.0"
+  expect "updated meanwhile: waited for the new version's helper" absent "$HOME/record/overlap"
+  kill_helpers
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
+# Crash handler, probes and the app's own launcher refresh are not "another Frame Cord".
+case_crash_restart_other_processes() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.1
+  shim_systemctl 0
+  mkdir -p "$HOME/record"
+  printf '#!/usr/bin/env bash\nsleep 20\n' >"$APPS/current/frame-cord-install.sh"
+  cat >"$HOME/record/on-start" <<EOF
+#!/usr/bin/env bash
+[ -e "$HOME/record/others" ] && exit 0
+for n in chrome_crashpad_handler vr-probe fc-input-probe fc-game-probe; do
+  setsid bash -c 'exec -a "\$0" sleep 20' "$APPS/current/\$n" </dev/null >/dev/null 2>&1 &
+  echo \$! >>"$HOME/record/others"
+done
+setsid bash "$APPS/current/frame-cord-install.sh" --refresh-launcher </dev/null >/dev/null 2>&1 &
+echo \$! >>"$HOME/record/others"
+touch "$BASE/camera-stopped"
+sleep 0.3
+EOF
+  chmod +x "$HOME/record/on-start"
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "app restarted" eq "$(runs)" 2
+  expect "camera restored" absent "$BASE/camera-stopped"
+  for p in $(cat "$HOME/record/others"); do kill -KILL "$p" 2>/dev/null; done
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
+# A newer launch that shows up while the crashed app's launcher is waiting is still seen, and
+# neither its helper nor the old one is touched (the newer launch closes the old one itself).
+case_crash_restart_newer_launch() {
+  publish 1.0.0
+  installed
+  export FRAME_CORD_UPDATE=0 FRAME_CORD_RESTART_DELAY=0.5
+  lingering_helper 600
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"
+  "$LAUNCHER" >/dev/null 2>&1 & lp=$!
+  crashed() { grep -q "restart 1 of" "$BASE/launcher.log" 2>/dev/null; }
+  wait_for 5 crashed
+  sleep 1.2   # in the wait for the old helper now
+  spawn_sleeper "$APPS/current/newer-main.sh"; other="$SPAWNED"
+  wait "$lp"; rc=$?
+  expect "old launcher exits 0" eq "$rc" 0
+  expect "leaves the newer instance be" has "$BASE/launcher.log" "another instance is running"
+  expect "no second start" eq "$(runs)" 1
+  expect "helper left to the newer launch" absent "$HOME/record/helper.log"
+  kill "$other" 2>/dev/null; kill_helpers; rm -f "$HOME/record/on-start"
+  # A newer launch that is still closing things (it holds the launch lock) counts too.
+  command -v flock >/dev/null 2>&1 || return 0
+  : >"$HOME/record/count"; echo TRAP >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  "$LAUNCHER" >/dev/null 2>&1 & lp=$!
+  wait_for 5 crashed
+  flock "$BASE/launch.lock" sleep 4 & holder=$!
+  wait "$lp"; rc=$?
+  expect "lock held: exits 0" eq "$rc" 0
+  expect "lock held: no second start" eq "$(runs)" 1
+  expect "lock held: says so" has "$BASE/launcher.log" "another launch is in progress"
+  wait "$holder" 2>/dev/null
+  unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1120,6 +1670,9 @@ CASES=(
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
+  style_and_banner preflight yes_flag check_report check_redaction check_read_only version_flag
+  check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts get_refuses_links
+  crash_restart_with_helper crash_restart_other_processes crash_restart_newer_launch
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )
 

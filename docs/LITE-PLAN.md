@@ -1,7 +1,7 @@
 # Frame Cord Lite: power-aware profiles (plan, Dec 14 2026)
 
 Goal: full Frame Cord when the Frame is plugged in, a lighter mode on battery, and less
-RAM/CPU overall. Decided with the user on Dec 14; since then, battery detection and the Full/Lite profile with its setting and `FRAME_CORD_PROFILE` (items 5, 6 and the detector) have been built (frame.13, patch 0018). The Lite 480p30 cap is in PR 4 and not on `main`. Treat the rest as not built.
+RAM/CPU overall. Decided with the user on Dec 14; since then, battery detection and the Full/Lite profile with its setting and `FRAME_CORD_PROFILE` (items 5, 6 and the detector) have been built (frame.13, patch 0018). The 480p30 limit for streams on battery (item 3) was built and taken out again before release, see there. Treat the rest as not built.
 
 ## What the numbers say
 - Measured on the Frame: 17.2 W with Frame Cord closed, 17.6 W idle in the app, 20.0 W in a
@@ -26,7 +26,7 @@ Calls and streams (biggest):
 1. Stop painting when nobody looks (R): minimise/hide the window when the overlay is hidden,
    and background throttling on battery. Check that a call keeps working (audio pages are exempt).
 2. Discord voice processing off on battery (R), with PipeWire's echo_cancel_source/ns_source as mic.
-3. Go Live on battery: hardware path, 480p30 (R, next stream; never change a live stream).
+3. Go Live on battery: hardware path, 480p30 (R, next stream; never change a live stream). Built on Dec 17, never released, taken out on Dec 23: 480p saves next to nothing against 720p at the same frame rate and is probably garbled today ([PERFORMANCE](PERFORMANCE.md#short-answers)). The code is in the history of PR 4 (commit d07cb88).
 4. Don't auto-watch others' streams / video tiles on battery (decoding is software on Linux).
 Renderer idle (small):
 5. Animation kill-switch CSS and hidden typing dots (R).
