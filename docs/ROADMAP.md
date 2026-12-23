@@ -8,15 +8,61 @@ Discord on the Steam Frame that just works without a PC or the desktop: start th
 
 Within the owner's projects, hand tracking comes first and Frame Cord after it.
 
-## Next, in order
+## Work plan (Dec 23, 2026)
 
-1. **Get a confirmed baseline and check the encoder.** Read the installed version on the headset (not verified since frame.23). Then step 1 of the [measurement plan](PERFORMANCE.md#measurement-plan) (nobody wears the headset, about 4 minutes), which shows whether 480p is garbled today and whether [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) may be merged.
-2. **Make it faster and lighter** (research below). Then steps 2 and 3 of the plan: a framecorder trial, and one live stream with the owner.
-3. **Discord's own SteamVR window.** See the research below. Phases 1 and 2 of the overlay exist behind `FRAME_CORD_OVERLAY=1` and have never been used by hand in the headset.
-4. **Ready for friends** ([PR 4](https://github.com/DerTrolli/frame-cord/pull/4), frame.25): welcome screen, friendlier installer, `install.sh --check`, friend README. It has merge conflicts with `main` and must be renumbered and re-tested; merging publishes it.
-5. **Game-only audio** in Go Live (see known bugs).
-6. **Fist-to-face mute, then a controller menu** (wishes below). Needs the worn input probe first.
-7. README screenshots, then call it beta.
+**Verdict: both plans can be built.** Nothing we found refutes the window or the speed work. What is left to prove needs the headset, and the first two sessions for it are prepared ([DEVICE](DEVICE.md#the-next-two-sessions)). What was checked, and how, is in [OVERLAY-WINDOW, section 6](OVERLAY-WINDOW.md#6-decided-verified-assumed-open) and at the top of [PERFORMANCE](PERFORMANCE.md#feasibility-check-dec-23).
+
+"Owner" means it waits for a decision or a merge, "headset" that it needs the device.
+
+| # | Task | After | Needs | State |
+| --- | --- | --- | --- | --- |
+| 1 | Prepare: helper never starts SteamVR and survives its restarts, in-game probe, corrected `stream-cost.py`, bump job, this plan | | Owner: merge. Publishes nothing | Built, offline tests pass |
+| 2 | Merge [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) as it is (window rules, not compiled into anything) | 1 | Owner: merge. Publishes nothing | Ready, merges cleanly |
+| 3 | **Headset session A**, nobody wears it: encoder picture, colours, 60 fps, keyframe control, framecorder trial | 1 | Headset, owner's go-ahead, a session on the owner's PC | Prepared |
+| 4 | **Headset session B**, worn once: buttons and laser during a game | 1 | Headset, owner wears it | Prepared |
+| 5 | Split [PR 4](https://github.com/DerTrolli/frame-cord/pull/4). Installer part: installer, `get.sh` fix, templates, notices. First fix what blocks it ([list](#what-has-to-change-in-pr-4)) | 1 | Owner: may we push to that branch; merge. **`tools/install.sh` reaches headsets on merge** | To do |
+| 6 | PR 4, app part: welcome screen, helper start fix. Without the 480p battery cap | 5 | Owner: choice 2 | To do, small |
+| 7 | Move to Vesktop 1.7.3 (security fixes, Electron 45.8.2) | 1 | Owner: choice 3 | Tried: 3 of 34 patches need a small edit, our tests pass. Upstream's own checks and an ARM64 build have not run |
+| 8 | [PR 9](https://github.com/DerTrolli/frame-cord/pull/9): padding (0036), 720p default (0035), plus two new patches: right colours, and moving a stored 480p to 720p once | 3 | Headset result | 0035 and 0036 built, the other two to do |
+| 9 | One release with 5 to 8, one test round on the headset | 5, 6, 7, 8 | Owner: merge and release | |
+| 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | 2, 4 | | Rules built, wiring to do |
+| 11 | Window, app side (patch 0040, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 6, 10 | | To do |
+| 12 | Window on the headset, then default | 11 | Headset, worn | |
+| 13 | Own capture helper `fc-stream` | 3 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
+| 14 | Game-only audio, fist-to-face mute, controller menu, README screenshots, beta | 9 | Headset for each | |
+
+Tasks 2, 5, 6 and 7 do not wait for the headset. Task 10 can start on everything except how the buttons are read, which session B decides.
+
+### How the drafts get to `main`
+
+All drafts were merged in a scratch copy on Dec 23: every patch applies and our tests pass ([STATUS](STATUS.md#code-that-is-not-on-main)). Order: this pull request, PR 8, PR 4 (installer, then app), Vesktop 1.7.3, PR 9.
+
+- **Patch numbers:** `main` ends at 0030. PR 4 drops its own 0030 (the cap) and keeps 0031 and 0032, PR 9 keeps 0035 and 0036, the two new stream patches take 0037 and 0038, the window takes 0040.
+- **Conflicts:** PR 4 only in README, `app/VERSION`, DECISIONS and STATUS (keep `main`'s text, add its new lines). PR 8 and PR 9 merge cleanly, but PR 9's `tools/stream-cost.py` gives way to the corrected one from this pull request.
+- `app/VERSION` changes only in the release step, so nothing is published early.
+
+### What has to change in PR 4
+
+1. `install.sh --check` can put lines from Discord's page into a report that people post publicly. Its filter looks for `CONSOLE(`, but Electron 45 writes `INFO:CONSOLE:1]`. Pass only our own lines, then redact them. The same filter in `try-vesktop.sh` has the same hole.
+2. The redaction misses e-mail addresses, MAC addresses with underscores, tokens and invite links.
+3. With the overlay on, a crashed app is not started again and the camera feed is not restored: the helper that is still closing counts as another running Frame Cord (`tools/install.sh`, three places).
+4. The Restart button gives the app a lower priority each time (nice 5, 10, 15, 19), also in `install.sh`.
+5. `get.sh` hides a failed download (missing `pipefail`).
+6. README says more than was tested ("tried on a real Steam Frame before merge", "Works").
+7. The changelog lists work under frame.24 that never shipped.
+
+### Open choices for the owner
+
+| # | Choice | Recommendation |
+| --- | --- | --- |
+| 1 | May we push the fixes and rebases above to the branches of PR 4, 8 and 9? | Yes |
+| 2 | Drop PR 4's 480p30 limit for streams on battery? | Yes. 480p saves next to nothing, and without the padding fix it would move battery users onto the picture that is probably garbled |
+| 3 | Move to Vesktop 1.7.3 with the next release? | Yes, it hardens the app's permission checks |
+| 4 | People who already have 480p stored: switch them to 720p once? | Yes, otherwise the new default reaches only new users. A later choice of 480p stays |
+| 5 | Pin and Block input after a restart | Off |
+| 6 | Starting size of the window | 1.0 m wide, 1.2 m away, then decide in the headset |
+| 7 | Close [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) (replaced by STATUS) | Yes |
+| 8 | When may sessions A and B run? | A first, nobody wears the headset. B needs one song |
 
 ## Speed and load: research results
 
@@ -24,6 +70,7 @@ Full document with sources, commands and the ranked to-do list: [PERFORMANCE.md]
 
 - There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 would add a 480p30 cap for streams started on battery; the research argues against it. **Open choice for the owner.**
 - 720p costs about what 480p does (the source is always 1080p, same bitrate at 30 fps), so 720p30 should be the default (patch 0035, built).
+- **Hardware Go Live has had wrong colours all along** (found Dec 23 by running the same filter here): pure red arrives as a darker red, green and blue shift, only grey is right. One more filter word fixes it ([details](PERFORMANCE.md#wrong-colours)).
 - The biggest known saving is another capture path: SteamVR's picture straight from the GPU to the encoder, reusing code from framecorder (MIT) in a helper of our own. Large job, after the trial in step 2 of the plan.
 - 1080p may be possible after padding, only as far as the Discord account allows it. Not proven.
 
@@ -35,21 +82,26 @@ Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
 - Order: (0) do not let the helper start SteamVR, (1) a small probe on the Frame (can an overlay read the D-pad and grab button during a game?), then the floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, a clean quit and an entry in SteamVR's app list, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
 - Controls the owner decided (Dec 23): the window is open when Frame Cord starts; a double press down on the left D-pad hides and shows it; a pinned window stays on the double press but locks (no buttons, no moving or resizing), and a Block input button also stops clicks while locked; corner resizing, grab button plus stick to move; the X is always there and only closes the program, after "Are you sure you want to close Frame Cord?" (ending a call); Mute and Full mute on the raised left wrist, only during a call, in every state of the window. Details and the tracked-hand equivalents are in section 2 of the document.
-- Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in.
+- Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in. Step 0 is done.
+- Mute, deafen and leave already work without any window: the app listens on `$XDG_RUNTIME_DIR/vesktop.sock` for `run-shortcut toggleMute` and the like (from the code). So the fist gesture does not have to wait for the window.
 - **Still open** (section 6 of the document, which also lists what is verified, what is assumed and what the first headset test must answer): whether pin and Block input survive a restart (planned: off) and the starting size. The owner confirmed that the next double press unlocks and that Block input works only once the window is locked.
 
 ## Unproven assumptions to check
 
-| Assumption | Decides | How to check |
+Checked Dec 23 by reading the sources and running what runs without a headset. The full tables are in the two research documents.
+
+| Assumption | Decides | Verdict |
 | --- | --- | --- |
-| Padding fixes the 480p picture and does not break 720p on the real encoder | PR 9 | [Measurement plan](PERFORMANCE.md#measurement-plan) step 1, headset unworn |
-| framecorder's capture path is clearly cheaper than camera plus ffmpeg | Whether to build our own capture helper | Step 2 |
-| Where the renderer's cost is today | What to slim | Step 3, worn |
-| An overlay can read the D-pad and grab button during a game | The window's controls | A small probe on the Frame ([OVERLAY-WINDOW](OVERLAY-WINDOW.md), step 1, findings B, C, G) |
-| The laser can be aimed from the `pose/tip` action during a game | Using the window in a game | Probe, worn ([finding 4](OVERLAY-WINDOW.md#4-findings-that-shape-the-design)) |
-| Connecting as an overlay can start SteamVR and leave the headset on passthrough | Safety fix before any overlay test | Read `openvr.h` and the helper, then fix first (step 0) |
-| Accidental double ring pinches with tracked hands are rare | Whether the hand gesture can be used | Worn test |
-| A SteamVR app-list entry shows up under Launch Apps | How Frame Cord is started again after X | Headset |
+| 480p is garbled today, padding fixes it and does not break 720p | PR 9 | **Very likely, only testable on the headset** (session A). The driver and ffmpeg sources agree with it, and the hand-recording work saw the same fault and the same cure at a width of 1056 |
+| The stream's colours are right | A new patch | **Refuted** by running the filter here. That the headset shows it too: session A |
+| framecorder's capture path is clearly cheaper than camera plus ffmpeg | Whether to build our own capture helper | **Only testable on the headset** (session A). Its 5 to 7 % is for another source, with sound |
+| Where the renderer's cost is today | What to slim | **Only testable on the headset**, worn, with PR 9's usage log |
+| An overlay can read the D-pad and grab button during a game | The window's controls | **Web socket: confirmed in Frametop's code**, which relies on it in games. SteamVR actions: sources disagree. Both: session B |
+| The laser can be aimed from the `pose/tip` action during a game | Using the window in a game | **Only testable on the headset** (session B). With controllers there is a second way (the model's tip), with tracked hands there is none |
+| SteamVR's laser works on our window in a game, and the game gets its controllers back | The whole window | **Confirmed in two other projects' code**, not by us. Session B |
+| Connecting as an overlay can start SteamVR | Safety | **Treated as true and fixed** (step 0). Never try to reproduce it |
+| Accidental double ring pinches are rare | The hand gesture | **Only testable on the headset** |
+| A list entry for starting Frame Cord exists | How it is started again after X | **Probably there already**: SteamVR's "Launch a program" list shows the desktop entries, and the installer writes one. One look in session B |
 
 ## The owner's wishes
 

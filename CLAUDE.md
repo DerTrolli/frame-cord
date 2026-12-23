@@ -2,14 +2,9 @@
 
 Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voice calls and Go Live of the game you are playing, with no PC. It is Vesktop (pinned) plus a patch queue, a SteamVR overlay helper in C++, and a bash installer and launcher. The repository is public.
 
-## Your first job (set by the owner, Dec 23)
+## Where to start
 
-Read the entire plan, check that it is feasible, work out what has to be done, and prepare it all. Read everything below before changing anything, including [PERFORMANCE](docs/PERFORMANCE.md) and [OVERLAY-WINDOW](docs/OVERLAY-WINDOW.md) in full. Then:
-
-1. **Check feasibility.** For the window, start with section 6 of [OVERLAY-WINDOW](docs/OVERLAY-WINDOW.md) (decided, verified, assumed, first headset test), then the steps in section 5. Go through both plans and mark each assumption as confirmed, refuted or only testable on the headset. The big open ones are listed in [ROADMAP](docs/ROADMAP.md#unproven-assumptions-to-check).
-2. **Look at the code that is not on `main`** ([which draft holds what](docs/STATUS.md#code-that-is-not-on-main)) and decide how it gets there: order, rebases, patch numbers.
-3. **Write the work plan** (tasks, order, dependencies, what needs the owner or the headset) into ROADMAP on a draft pull request, and show it to the owner with the open choices.
-4. **Prepare** what can be done without the headset: builds, tests, test scripts. No merge, release or headset action without the owner's go-ahead.
+The owner's first job of Dec 23 (read everything, check feasibility, plan, prepare) is done. Its result is the [work plan](docs/ROADMAP.md#work-plan-dec-23-2026) with the open choices, and the verdicts in [OVERLAY-WINDOW, section 6](docs/OVERLAY-WINDOW.md#6-decided-verified-assumed-open) and [PERFORMANCE](docs/PERFORMANCE.md#feasibility-check-dec-23). Continue there: take the next task that waits for nobody, and ask the owner for the rest. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 

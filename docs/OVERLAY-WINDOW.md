@@ -105,8 +105,8 @@ Findings marked **(theirs)** come from other projects' documents and have not be
 1. **(theirs)** `VROverlayFlags_MakeOverlaysInteractiveIfVisible` turns on SteamVR's laser during a game, but it also takes the controllers away from the game. So it is set on one overlay, only while a hand points at it, with a short delay after it leaves. [Frametop, "Visibility and VR games"](https://github.com/Frametop/frametop/blob/main/docs/design.md#visibility-and-vr-games). [Frame Dock](https://github.com/guix8/framedock) uses the same approach.
 2. Our addition: the laser must rest on the window for 0.15 s, moving slower than 1 m/s, so that swings in a rhythm game do not take the controllers. It holds for 0.3 s after leaving, and a held button keeps it. The unit test covers simulated swings only.
 3. **(theirs)** The laser starts at the controller's `tip`, about 40 degrees below the controller's own axis. `GetComponentStateForDevicePath` fails while a game runs, `GetComponentState` works. (Frametop, same documents.)
-4. Our hand tracking driver moves `/pose/tip` while running, for gaze and touch. So read the laser from an IVRInput pose action on `/user/hand/*/pose/tip`, as WayVR does, and fall back to the render model's tip. An overlay reading that action during a game on the Frame is **not verified yet**. An earlier test of ours read the trigger as "not ready" that way.
-5. **(theirs)** Set each overlay's mouse scale to its texture size, and do not rely on `SetOverlayIntersectionMask`.
+4. Our hand tracking driver moves `/pose/tip` while running, for gaze and touch. So read the laser from an IVRInput pose action on `/user/hand/*/pose/tip`, as WayVR does, and fall back to the render model's tip. An overlay reading that action during a game on the Frame is **not verified yet**. An earlier test of ours read the trigger as "not ready" that way. With tracked hands there is no fallback, because a hand has no render model with a tip.
+5. **(theirs)** Set each overlay's mouse scale to its texture size, and do not rely on `SetOverlayIntersectionMask`: it works for SteamVR's laser, but not for `ComputeOverlayIntersection`, which `Aim` needs.
 6. Taking input through global action set priorities is an experimental SteamVR developer setting, so we avoid it.
 7. SteamVR 2.19 no longer interrupts laser dragging on grip presses or short tracking loss, and 2.18 improved focus for grab and resize handles. [2.19](https://gamingonlinux.com/2026/12/steamvr-2-19-is-out-now-with-better-streaming-quality), [2.18](https://www.gamingonlinux.com/2026/10/steamvr-2-18-brings-linux-fixes-steam-frame-improvements-new-aurora-environment/).
 
@@ -116,15 +116,15 @@ These findings are lettered so that the numbers around them stay the same.
 
 - **A. The D-pad is on the left controller only**, with its own `dpad_down` click. [Valve's Frame input page](https://partner.steamgames.com/doc/steamhardware/steamframe/input).
 - **B. Whether an overlay can read it during a game is not settled.** WayVR reads its open and close buttons as normal SteamVR actions, without taking them from the game ([input.rs](https://github.com/wayvr-org/wayvr/blob/main/wayvr/src/backend/openvr/input.rs)). Frametop's authors write that SteamVR input reaches only the app that has input focus, so a background app gets nothing ([design-session.md](https://github.com/Frametop/frametop/blob/main/docs/design-session.md)). Our own trigger test also read nothing. This has to be tried on the Frame first.
-- **C. (theirs) There is a second way that works during games.** SteamVR's controller settings page gets live button states over a local web socket (127.0.0.1:27062). Frametop uses it for its double click gesture, and its voice typing listens to D-pad down this way ([vrws.py](https://github.com/Frametop/frametop/blob/main/input/vrws.py), MIT). It is undocumented, so a SteamVR update could break it. Frametop measured about 160 messages a second, so our cost must be measured.
+- **C. (theirs) There is a second way that works during games.** SteamVR's controller settings page gets live button states over a local web socket (127.0.0.1:27062). Frametop uses it for its double click gesture, and its voice typing listens to D-pad down this way ([vrws.py](https://github.com/Frametop/frametop/blob/main/input/vrws.py), MIT). It is undocumented, so a SteamVR update could break it. Frametop measured about 160 messages a second, so our cost must be measured. SteamVR sometimes does not answer a request, so ask again after a second of silence.
 - **D. The game gets the press too**, in both ways. The only way to keep it from the game is SteamVR's experimental "overlay input overrides" setting. That would take every D-pad down press from the game, also single ones, so we do not use it. [Valve's discussion](https://github.com/ValveSoftware/openvr/issues/1236).
 - **E. It can clash with a game.** A game that uses D-pad down reacts to both presses. Games without a Frame binding fall back to their Touch binding, where Valve puts Y on D-pad left, up and right. That leaves D-pad down for X, but Valve's page does not say so. The button must therefore be changeable, in SteamVR's binding page or in our settings. Games have not been checked one by one.
 - **F. It matches XSOverlay.** Its default on Index controllers is a double tap on the left A button, and pinned overlays stay visible when its layout mode closes. [VRChat wiki](https://wiki.vrchat.com/wiki/Community:XSOverlay).
-- **G. (theirs) The grab button may not reach us during a game.** Frame Dock tells its users to grab with the trigger because "some games keep the grip to themselves", and it stops a grab when SteamVR withholds the button. So: read grab as a SteamVR action, then through the web socket. If neither works, the closest option is to hold the trigger on the window's edge. If the button is read past SteamVR's laser, a game may react to it as well, for example by picking something up.
+- **G. (theirs) The grab button may not reach us during a game.** Frame Dock tells its users to grab with the trigger because "some games keep the grip to themselves", and it stops a grab when SteamVR withholds the button. While the laser is on, SteamVR's actions go quiet for overlay apps, and a grab always happens with the laser on. **So the web socket comes first for grab**, the SteamVR action second (changed Dec 23). If neither works, the closest option is to hold the trigger on the window's edge. If the button is read past SteamVR's laser, a game may react to it as well, for example by picking something up.
 - **H. Tracked hands already send matching buttons.** Our hand driver turns a fist into grip, and its table for Frame controllers turns D-pad down into a left ring finger pinch ([fht_hand_remapping.json](https://github.com/DerTrolli/trolli-hand-tracking/blob/main/drivers/steamvr/fht/resources/input/fht_hand_remapping.json)). How often a double ring pinch happens by accident, and whether the laser stays steady while making a fist, is **not verified yet**. If it misfires, the fallback is Pop out in the menu.
 
 - **I. (theirs) While the window is held, the game should get neither stick nor grab.** SteamVR's laser takes the controllers from the game while it is on (finding 1), and a held window keeps it on. The press that starts the grab also falls in that time, because the laser must already rest on the window. Whether both hands are taken, and whether nothing slips through at the start and end, is **not verified yet**. The stick already reaches our helper as scroll events in the menu tab, so it does not need finding B.
-- **J. Starting it from SteamVR's app list** needs an entry there. The installer makes a desktop menu entry today, not a SteamVR one. framecorder registers itself with a `.vrmanifest` file ([apps.rs](https://github.com/coah80/framecorder/blob/main/src/apps.rs)), and our Trolli Tools do the same. Whether the Frame then lists it under Launch Apps is **not verified yet**. The fallback is to add Frame Cord to Steam as a non-Steam app.
+- **J. Starting it from SteamVR's app list** needs an entry there. The installer makes a desktop menu entry today, not a SteamVR one. framecorder registers itself with a `.vrmanifest` file ([apps.rs](https://github.com/coah80/framecorder/blob/main/src/apps.rs)), and our Trolli Tools do the same. Whether the Frame then lists it under Launch Apps is **not verified yet**. The fallback is to add Frame Cord to Steam as a non-Steam app. **Update Dec 23:** SteamVR's "Launch a program" list is Steam's scan of `~/.local/share/applications`, and our installer already writes an entry there. So it may need no work at all. One look in the headset settles it.
 
 **Keyboard**
 
@@ -134,8 +134,17 @@ These findings are lettered so that the numbers around them stay the same.
 
 9. Never use `SetOverlayRaw`. It crashed the Frame's compositor (DECISIONS, 2026-12-14). Use Vulkan `SetOverlayTexture`.
 10. Never scan overlay handles, only `FindOverlay` by key. A scan in our touch helper froze head tracking and passthrough.
-11. **(theirs)** The compositor can crash when an overlay app quits while the headset leaves standby. Clear the textures, destroy the overlays, wait 200 ms, only then free the images, and make no SteamVR calls after `VR_Shutdown`. Our helper waits 150 ms today.
-12. **Possible problem in our current helper.** [framecorder's README](https://github.com/coah80/framecorder#readme) says that connecting as an overlay app can start SteamVR's server, and that a server started this way leaves the headset stuck on passthrough. The helper connects as `VRApplication_Overlay` without checking first. ARCHITECTURE.md says this "never starts SteamVR", but `openvr.h` promises that only for `VRApplication_Background`. Fix: connect once as `VRApplication_Background`, and give up with exit code 3 if that fails. **Not verified on our side, not fixed yet.** Do this before any new headset test.
+11. **(theirs)** The compositor can crash when an overlay app quits while the headset leaves standby. Clear the textures, destroy the overlays, wait 200 ms, only then free the images, and make no SteamVR calls after `VR_Shutdown`. Our helper waits 150 ms after hiding and again 150 ms after destroying, and frees the images after that, so it already meets this.
+12. **Fixed Dec 23.** [framecorder's README](https://github.com/coah80/framecorder#readme) says that connecting as an overlay app can start SteamVR's server, and that a server started this way leaves the headset stuck on passthrough. `openvr.h` promises "never starts SteamVR" only for `VRApplication_Background`. The helper and all probes now connect once as Background, and give up with exit code 3 if that fails (`app/vr-probe/src/vrconnect.hpp`). Do not try to reproduce the fault on a headset. A second gap was closed with it: after SteamVR quits, the helper waits until the server process is gone, because the app starts a new helper one second later.
+
+**More from the sources, for whoever wires the window** (from the code, Dec 23)
+
+- Create an overlay with an absolute position first. The touch helper of our hand tracking skips overlays that are attached to a device.
+- `ComputeOverlayIntersection` hits nothing while the headset is in standby.
+- A moved window can slip off the laser for a moment. Frametop puts an invisible larger overlay behind it to catch that.
+- SteamVR can switch to a temporary room position. The window must not jump then.
+- Outside a game, the Steam menu counts as open, so buttons read as actions may show nothing there. Test in a game.
+- A process that uses SteamVR actions may read zeros from the old `GetControllerState`. So a zero from `fc-input-probe` proves nothing.
 
 **Cost**
 
@@ -147,11 +156,11 @@ General reference: [Valve's overlay overview](https://github.com/ValveSoftware/o
 ## 5. The plan
 
 ### Step 0: safe start
-Add the background check from finding 12, with a mock test for "SteamVR is not running". Draft [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) also changes how the helper is started, so merge or rebase around it.
+**Done Dec 23** (finding 12), with mock tests for "SteamVR is not running", "SteamVR quits slowly" and "SteamVR dies". Not tried on a headset.
 
 ### Step 1: the window in the helper (`app/fc-overlay`)
 - Replace `bar.hpp` with `strips.hpp`. The menu bar grows from 512 to 640 pixels and from 0.56 to 0.70 m, so existing tests for size and colour change.
-- **First, a small probe on the Frame** (findings B, C and G): log D-pad down and grip, through a SteamVR action and through the web socket, with and without a game. The result decides how the buttons are read. `fc-input-probe` is the place to add it.
+- **First, a small probe on the Frame** (findings B, C and G): log D-pad down and grip, through a SteamVR action and through the web socket, with and without a game. The result decides how the buttons are read. **Built Dec 23:** `fc-game-probe` with `tools/game-probe.py`, which also answers whether the laser works on a test panel. How to run it: [DEVICE](DEVICE.md#session-b-buttons-and-laser-in-a-game-worn-once).
 - New overlays, created after the existing ones so that handle numbers in the mock stay the same: `framecord.window`, `framecord.windowbar` (Pin, Block input and X, 512x96, under the bottom right; the question is 896x96 in the same place), `framecord.corner` (128x128, one overlay that sits at the corner nearest to the laser), `framecord.wrist` (256x96, about 10 cm wide).
 - The window uses the same Vulkan image as the menu tab. No second copy of the page.
 - Connect the rules in `window.hpp`: `Aim` decides about the laser, `Grab` moves, `Resize` pulls a corner, `DoublePress` and `Open` show, hide, pin, lock and block (`controls()` and `clicks()` say what may take the laser), `Quit` asks before closing, `open_pose` places, `wrist_seen` shows the wrist buttons.
@@ -160,7 +169,10 @@ Add the background check from finding 12, with a mock test for "SteamVR is not r
 - The helper reports place, pin, lock and block to the app when they change, and gets them back after a helper restart.
 - A grab counts only if the button goes down while the laser is on the window, so an object held in the game does not grab it. A move ends when the button is released, when the hand is lost for over 1 s, or when the window is hidden.
 - Default bindings for `frame_controller`, `fht_hand`, `knuckles`, `oculus_touch` and `ft_pointer`.
-- Loop times: 11 ms while in use, about 33 ms while shown, 100 ms while hidden.
+- Loop times: 11 ms while in use, about 33 ms while shown, at most 50 ms while hidden. (100 ms could miss a quick second press when the button is read by polling. The web socket reports every change, so it has no such limit.)
+- **Fix in PR 8's rules before or while wiring them** (review Dec 23, by reading and calculating): a wide window grabbed off its middle drifts away instead of following the hand (`Grab::carry`, the important one); walking counts as pushing; the 1 s rule for a lost hand is missing; looking straight up opens the window behind the head; a double press during the X question; `Aim` must get one combined hit for picture, corners and button row, or it flickers between them; section 2 says 4 m and the code keeps 3 m; the label "Unlock" is not drawn. The font needs its licence notice once its pictures are compiled in.
+- The laser serves one hand or both, sources disagree. The first press with the other hand may only move the laser there.
+- A locked window can still stop the fingers of our Touch feature. Tell Touch when it is locked.
 - Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-hidden`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
 - The mock needs mouse events for the new overlays, scripted head and hand poses, and pose actions.
 
@@ -168,10 +180,10 @@ Add the background check from finding 12, with a mock test for "SteamVR is not r
 - New line from helper to app: `{"t":"surface","s":"win"|"tab"}`, so the app knows which keyboard to use.
 - Keyboard inside the page, German and English layout. It opens when a text field gets focus, shrinks Discord's area and types through the existing `typeText` path.
 - Paint only if the tab is visible, or if the window is open, in view and the headset is not in standby.
-- New line from helper to app after Yes: `{"t":"quit_app"}`. The app leaves the voice channel (`selectVoiceChannel(null)`, as the Leave button does today), stops the stream, waits until Discord reports it has left (at most 2 s), then quits with exit code 0 so that the launcher does not restart it. If the app does not answer within 5 s, the helper stops it the way Restart does today.
+- New line from helper to app after Yes: `{"t":"quit_app"}`. The app leaves the voice channel (`selectVoiceChannel(null)`, as the Leave button does today), stops the stream, waits until Discord reports it has left (at most 2 s), then quits with exit code 0 so that the launcher does not restart it. If the app does not answer within 5 s, the helper ends the launcher first and then the app, so that the launcher does not start it again.
 - An entry in SteamVR's app list, see finding J. Uninstalling must remove it.
 - Environment: `FRAME_CORD_OVERLAY_WRIST=left|right|off`, `FRAME_CORD_OVERLAY_WINDOW=0` to start hidden.
-- Patch numbers in use elsewhere on 2026-12-23: 0030 to 0032 in PR 4 (`main` has its own 0030) and 0035 in the performance work.
+- Patch numbers: see the [work plan](ROADMAP.md#how-the-drafts-get-to-main).
 
 ### Step 3: Touch and Gaze select (in `frame-hand-tests`)
 Both find overlays through a fixed list of keys (`touch/touchd/touchd.cpp` and `gazehit`). Add `framecord.dashboard`, `framecord.callbar`, `framecord.window`, `framecord.windowbar`, `framecord.corner` and `framecord.wrist`. Corners must answer to a pinch only, never to touch.
@@ -215,23 +227,27 @@ Record these in DECISIONS.md.
 | The left controller has a D-pad that SteamVR reports as `dpad_down` | Valve's documentation |
 | Our hand driver sends grip for a fist and has a D-pad down replacement | Its source code |
 
-### Assumed, not verified
+### Assumptions, checked Dec 23
 
-| Assumption | Based on | If it is wrong |
+**Verdict: the window can be built as planned.** Nothing refutes it. "Confirmed" here means confirmed in the source code of programs that do it, not by us on a headset.
+
+| Assumption | Verdict | If it is wrong |
 |---|---|---|
-| SteamVR's laser can be switched on for our window during a game and gives the controllers back afterwards | Frametop and Frame Dock (finding 1) | The window can only be used with the menu open. This would stop the plan. |
-| The D-pad can be read during a game | WayVR's code, Frametop's web socket (B, C) | Another button, or only Pop out in the menu |
-| The grab button can be read during a game | Frame Dock tries it, but warns about it (G) | Hold the trigger on the window's edge |
-| The game gets neither stick nor grab while the window is held | Frametop (I) | The game reacts while the window is moved |
-| The double press rarely disturbs games | Nothing yet (E) | Change the button |
-| A fist keeps the laser steady, and double ring pinches are rare by accident | Nothing yet (H) | Pinch the edge to move, Pop out in the menu to show |
-| The raised wrist limits fit a person | Nothing yet | Change the numbers |
-| The Frame lists Frame Cord in its app list | framecorder and Trolli Tools register the same way (J) | Add it to Steam as a non-Steam app |
-| Our own keyboard in the page is good enough to type with | SteamVR's keyboard is not drawn in games (8) | Voice typing, or no typing in games |
-| The window is cheap enough while shown | The menu tab's submit cost only. Total cost was never measured. | Lower frame rate, or shared textures (14) |
+| SteamVR's laser can be switched on for our window during a game and gives the controllers back afterwards | **Confirmed in the code** of Frametop and Frame Dock (finding 1). On our headset: session B | The window can only be used with the menu open. This would stop the plan. |
+| The D-pad can be read during a game | **Confirmed in the code** for the web socket (C). As a SteamVR action: sources disagree (B), session B | Another button, or only Pop out in the menu |
+| The grab button can be read during a game | **Partly refuted** as a SteamVR action: it goes quiet while the laser is on (G). Web socket: as above | Hold the trigger on the window's edge |
+| The laser can be aimed from `pose/tip` during a game | **Only on the headset** (session B). Controllers have a second way, tracked hands have none | With tracked hands: Touch and Gaze only |
+| The game gets neither stick nor grab while the window is held | **Confirmed in the code** for what SteamVR hands to the game (I). Start and end of the grab: only on the headset | The game reacts while the window is moved |
+| The double press rarely disturbs games | **Only on the headset** (E) | Change the button |
+| A fist keeps the laser steady, and double ring pinches are rare by accident | **Only on the headset** (H) | Pinch the edge to move, Pop out in the menu to show |
+| The raised wrist limits fit a person | **Only on the headset** | Change the numbers |
+| The Frame lists Frame Cord in its app list | **Probably already does** (J) | Add it to Steam as a non-Steam app |
+| Our own keyboard in the page is good enough to type with | **Only on the headset**. That SteamVR's is not drawn in games is confirmed by Frametop's notes (8) | Voice typing, or no typing in games |
+| The window is cheap enough while shown | **Only on the headset**: the total cost was never measured | Lower frame rate |
+| Shared textures (14) can remove the copies | **Not for this plan**: Electron gives file handles that need an extra native module to pass on | Keep the copies |
 
 ### What the first headset test must answer
-In this order, because each answer can change what gets built. Do step 0 first. The first two need only a small probe, not the finished window.
+In this order, because each answer can change what gets built. The first two need only the probe ([session B](DEVICE.md#session-b-buttons-and-laser-in-a-game-worn-once)), not the finished window.
 
 1. During a game, does the helper see D-pad down and grab: through a SteamVR action, and through the web socket?
 2. During a game, does the laser come on for a test panel, do clicks and the stick arrive, and does the game get its controllers back?
@@ -294,4 +310,4 @@ Files marked "new" are on the branch of PR 8.
 | `app/tests/overlay/window-test.cpp` | Unit test for the new parts (new) |
 | `app/patches/0024`, `0025`, `0029` | Electron side of the released overlay |
 
-Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and the wrist position from Frame Dock. No code was copied from them so far.
+Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and the wrist position from Frame Dock. The web socket protocol in `tools/game-probe.py` and the server check in `vrconnect.hpp` follow Frametop and Frame Dock; the code is our own.

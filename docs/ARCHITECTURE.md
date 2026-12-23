@@ -168,10 +168,10 @@ webContents.sendInputEvent                                          dashboard ov
 
 **Helper** (`app/fc-overlay`, one C++ file plus `vkup.hpp`, which is the probe's Vulkan code with partial uploads):
 
-- `VR_Init` as `VRApplication_Overlay` (meant not to start SteamVR, but `openvr.h` promises that only for `VRApplication_Background`; see [STATUS](STATUS.md#known-bugs-and-risks)), `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
+- `VR_Init` first as `VRApplication_Background`, which never starts SteamVR, and only if that worked as `VRApplication_Overlay`; without a running server it ends with exit code 3 (`app/vr-probe/src/vrconnect.hpp`, shared with the probes). Then `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
 - Per frame notice: copies the dirty rectangle from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check), and once at the start so that the overlay has a texture.
 - Event loop: 11 ms while visible, 100 ms while hidden. Mouse moves are coalesced per poll.
-- Exit order: `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SteamVR's quit event, or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
+- Exit order: `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SIGHUP, SteamVR's quit event (then it disconnects and waits until the server process is gone, at most 20 s, so that the helper the app starts next cannot reach a dying server), when the server process has died (no more SteamVR calls then), or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
 
 Not in phases 1 and 2: lower frame rates on battery, hand-tracking input, a world overlay for the page.
 
