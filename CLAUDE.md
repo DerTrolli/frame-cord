@@ -8,7 +8,8 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 2. [docs/ROADMAP.md](docs/ROADMAP.md): what comes next, the owner's wishes, what was rejected and why.
 3. [docs/WORKING-RULES.md](docs/WORKING-RULES.md): the owner's standing rules. They apply to every change.
 4. [docs/DEVICE.md](docs/DEVICE.md): **read before anything touches a headset.** Safety rules, how to test, measurements and lessons.
-5. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
+5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). Both describe code that sits in draft pull requests 9 and 8, not on `main`.
+6. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
 
 ## Five things that will hurt if you miss them
 

@@ -19,7 +19,8 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | PR | What | State |
 | --- | --- | --- |
 | [#4](https://github.com/DerTrolli/frame-cord/pull/4) frame.25 "ready for friends" | Welcome screen, friendly installer, `install.sh --check/--version/--yes`, Lite 480p30 cap, overlay spawn fix, overnight review fixes, bug-report template | Draft. CI was green on its own branch. **Conflicts with `main`** in `app/VERSION` and `docs/STATUS.md` (keep frame.25) and its patch numbers 0030 to 0032 overlap with `main`'s 0030. Its text calls the Lite cap "frame.24", but the released frame.24 does not contain it. Needs a rebase, renumbering and `app/build.sh --check` again. |
-| [#8](https://github.com/DerTrolli/frame-cord/pull/8) | Plan for Discord's own SteamVR window, previews, and unit-tested parts that are not wired in | Draft. |
+| [#8](https://github.com/DerTrolli/frame-cord/pull/8) | [Plan](OVERLAY-WINDOW.md) for Discord's own SteamVR window, previews, and unit-tested parts that are not wired in | Draft. |
+| [#9](https://github.com/DerTrolli/frame-cord/pull/9) | 720p30 default, padded encoder input (patches 0035, 0036), stream usage log, `tools/stream-cost.py` | Draft, not run on the headset. **Do not merge before step 1 of the [measurement plan](PERFORMANCE.md#measurement-plan) passes**: 0036 also changes the 720p path that works today. It keeps `app/VERSION`, so merging publishes nothing, but the next version bump ships it. |
 | [#6](https://github.com/DerTrolli/frame-cord/pull/6) | Current-state table for the old STATUS | Draft, replaced by this file. Can be closed. |
 
 PRs #1, #2 and #3 were closed without merging on their own: their work is in #4, so **none of it is on `main`** (including the Lite 480p30 cap and the fixes from the Dec 18 review).
@@ -49,13 +50,13 @@ Automated tests (CI on ARM64): headset view, unit, end to end in Electron, probe
 
 Found by reading code or from device runs; "not verified" means nobody has reproduced it.
 
-1. **The default 480p stream may be sheared.** It is 854x480, and the hardware encoder sheared frames for another width that is not a multiple of 128 when fed through ffmpeg. Only 720p was tested on the headset. Not verified. Check with a viewer, or with a padded size.
+1. **The default 480p stream is probably garbled.** It is 854x480, and the encoder expects rows in steps of 128 while ffmpeg writes others. Read from the code and simulated, not seen on the headset ([details](PERFORMANCE.md#480p-is-probably-garbled-from-the-code-not-seen)). The same code reads past the end of a 720p picture, which has been harmless so far. Fix in [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (patch 0036), not merged.
 2. **`tools/get.sh` deletes an installed Frame Cord** (verified by reading, on `main`): it replaces `~/.local/share/frame-cord`, where the app is installed. It is the old Phase 0 probe bootstrap; do not run it. Fixed in PR #4.
 3. **If `fc-overlay` cannot be started** (missing, not executable), the app logs it and never retries (`main`, overlay only). Fixed in PR #4.
 4. **Other review findings from Dec 18** are not fixed on `main`: a partial socket write in `fc-overlay` can corrupt its line protocol; a rare torn frame in the overlay shared memory; a failed Vulkan scaler is retried on every Go Live (6 s delay each time); the installer's self-update comes from `main` without a checksum.
-5. **The renderer uses about 53 % of a core while streaming**, cause not profiled.
+5. **The renderer's current cost is unknown.** The often quoted 53 % of a core was measured on frame.6; frame.7 then shrank what it processes, and nobody has measured since.
 6. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
 7. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.
 8. The bump pull requests that CI opens get no checks of their own (GitHub does not start workflows for them); run `app/build.sh --check` on the branch.
-9. **The overlay helper may start SteamVR** if it is not running, which another project reports can leave the headset stuck on passthrough. It connects without checking first, and ARCHITECTURE used to say it never starts SteamVR. Not verified, not fixed. Fix it before the next overlay test ([plan, finding 12](https://github.com/DerTrolli/frame-cord/blob/claude/project-thread-1k1xzo/docs/OVERLAY-WINDOW.md)).
+9. **The overlay helper may start SteamVR** if it is not running, which another project reports can leave the headset stuck on passthrough. It connects without checking first, and ARCHITECTURE used to say it never starts SteamVR. Not verified, not fixed. Fix it before the next overlay test ([plan, finding 12](OVERLAY-WINDOW.md)).
 10. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.

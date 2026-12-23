@@ -1,6 +1,6 @@
 # Roadmap
 
-Priorities as of Dec 23, 2026. The owner asked for two research tracks first (speed, and Discord's own VR window); their results fill the marked places below.
+Priorities as of Dec 23, 2026, including the two research tracks the owner asked for (speed, and Discord's own VR window).
 
 ## Goal
 
@@ -10,23 +10,26 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 
 ## Next, in order
 
-1. **Get a confirmed baseline.** Read the installed version on the headset (not verified since frame.23), update to the newest release, and check voice, Go Live at the default 480p30 and at 720p30 with someone watching. 480p may be broken ([STATUS](STATUS.md#known-bugs-and-risks)).
-2. **Make it faster and lighter.** See the research below. The known biggest cost is the renderer, about 53 % of a core while streaming.
+1. **Get a confirmed baseline and check the encoder.** Read the installed version on the headset (not verified since frame.23). Then step 1 of the [measurement plan](PERFORMANCE.md#measurement-plan) (nobody wears the headset, about 4 minutes), which shows whether 480p is garbled today and whether [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) may be merged.
+2. **Make it faster and lighter** (research below). Then steps 2 and 3 of the plan: a framecorder trial, and one live stream with the owner.
 3. **Discord's own SteamVR window.** See the research below. Phases 1 and 2 of the overlay exist behind `FRAME_CORD_OVERLAY=1` and have never been used by hand in the headset.
 4. **Ready for friends** ([PR 4](https://github.com/DerTrolli/frame-cord/pull/4), frame.25): welcome screen, friendlier installer, `install.sh --check`, friend README. It has merge conflicts with `main` and must be renumbered and re-tested; merging publishes it.
 5. **Game-only audio** in Go Live (see known bugs).
 6. **Fist-to-face mute, then a controller menu** (wishes below). Needs the worn input probe first.
 7. README screenshots, then call it beta.
 
-<!-- RESEARCH-PERF: filled from the "Make Frame Cord faster and lighter" research -->
 ## Speed and load: research results
 
-_Pending: that research was still running when this was written._
+Full document with sources, commands and the ranked to-do list: [PERFORMANCE.md](PERFORMANCE.md).
 
-<!-- RESEARCH-OVERLAY: filled from the "Give Discord its own SteamVR window" research -->
+- There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 would add a 480p30 cap for streams started on battery; the research argues against it. **Open choice for the owner.**
+- 720p costs about what 480p does (the source is always 1080p, same bitrate at 30 fps), so 720p30 should be the default (patch 0035, built).
+- The biggest known saving is another capture path: SteamVR's picture straight from the GPU to the encoder, reusing code from framecorder (MIT) in a helper of our own. Large job, after the trial in step 2 of the plan.
+- 1080p may be possible after padding, only as far as the Discord account allows it. Not proven.
+
 ## Own SteamVR window: research results
 
-Full document with sources, previews and test steps: [docs/OVERLAY-WINDOW.md](https://github.com/DerTrolli/frame-cord/blob/claude/project-thread-1k1xzo/docs/OVERLAY-WINDOW.md) (draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8); once merged it is `docs/OVERLAY-WINDOW.md`). Read it before touching the overlay.
+Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY-WINDOW.md) (its unwired code is in draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8)). Read it before touching the overlay.
 
 - Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
@@ -53,7 +56,7 @@ Full document with sources, previews and test steps: [docs/OVERLAY-WINDOW.md](ht
 | A full fork of Vesktop, or our own Discord client | A patch queue keeps updates a one-line pin change. |
 | Capture through gamescope's PipeWire node or the screen-share portal | It only shows the flat 2D desktop. The SteamVR camera is used instead. |
 | Left eye / right eye streams | The crops zoomed in far too much (removed in frame.3). |
-| 1080p or higher Go Live, other frame rates than 30 and 60 | Capped to 480p or 720p at 30 or 60 fps to protect the game (frame.4). The speed research may change the default. |
+| Other frame rates than 30 and 60, sizes above 720p | Capped in frame.4 to protect the game. 1080p is being looked at again ([PERFORMANCE](PERFORMANCE.md#1080p)). |
 | Software encoding for Go Live | About one full core for about 20 fps. Kept only as the fallback. |
 | Building Chromium to get a hardware encoder | Not needed: ffmpeg's frames are swapped into Discord's stream. |
 | HEVC or AV1 streams | HEVC crashes ffmpeg's encoder path, there is no AV1 hardware encoder, and the swap path is H.264. |

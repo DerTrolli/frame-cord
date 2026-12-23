@@ -80,7 +80,7 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 | Power, Frame Cord closed / idle / call + 720p30 hardware stream | 17.2 W / 17.6 W / 20.0 W | Dec 14 |
 | Go Live 720p30, Beat Saber, software encode | Frame Cord about 111 % of a core, about 20 fps reached, CPU to 88 °C within a minute | Dec 14, frame.3/4 |
 | Same with hardware encode | about 68 % (app 57 % + ffmpeg 11 %), hottest zone avg 91 °C against 94 | Dec 14, frame.6, a different song |
-| Renderer process while streaming | about 53 % of a core: the largest remaining cost, not yet profiled | Dec 14, frame.6 |
+| Renderer process while streaming | about 53 % of a core. **Out of date**: frame.7 changed what it processes, not measured since | Dec 14, frame.6 |
 | Encode pipeline alone, 720p30 2.5 Mbit, Vulkan scaler / CPU scaler | ffmpeg 7 % / 22 % of a core | Dec 20, no game |
 | Same while playing Beat Saber, two runs | no stutter noticed; GPU clock stayed at its 903 MHz maximum (one dip to 834); SoC 2 to 5 °C warmer with either scaler | Dec 20 |
 | SteamVR camera feed running unused | about 14 % of a core (why it is stopped when idle) | Dec 14 |
@@ -95,6 +95,6 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 - Electron's battery events do not work on Linux; power state comes from `/sys/class/power_supply`.
 - An older app instance makes a new one quit at once. The launcher stops the old one first.
 - The perf script's redaction once turned the word "frame" into "<host>". Read logs with that in mind.
-- The hardware encoder through ffmpeg sheared frames for a camera width of 1056, which is not a multiple of 128. 1280x720 works. The default 480p stream is 854x480, which is not aligned either and **has no recorded headset test**: see [STATUS](STATUS.md#known-bugs-and-risks).
+- The hardware encoder through ffmpeg sheared frames for a camera width of 1056, which is not a multiple of 128. 1280x720 works. The default 480p stream is 854x480, which is not aligned either and **has no recorded headset test**: see [STATUS](STATUS.md#known-bugs-and-risks). Do not pad or resize without reading [PERFORMANCE.md](PERFORMANCE.md#encoder-findings).
 - `fc-input-probe` run headless (hands not connected) could not read finger curls (IVRInput error 13). It has to be run while the headset is worn and hands are tracked before a gesture design is chosen.
 - A CI release only happens if the whole `app` build passes. CI's `shellcheck` can be stricter than a local one; watch both the `app` and `ci` workflows.
