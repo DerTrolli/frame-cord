@@ -13,7 +13,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 | Discord as a tab in the SteamVR menu, with a call bar under it (Mute, Deafen, Leave, Restart) and SteamVR's keyboard | Built and tested against a mock. Opt-in: `FRAME_CORD_OVERLAY=1`. |
 | Tab started on a real Frame over SSH (phase 1, frame.18) | Done on 2026-12-14: 0.29 ms per submitted frame, the compositor survived. |
 | Looking at it and using it in the headset | **Not verified.** Neither phase has a recorded in-headset test. |
-| Rules for the floating window: laser, moving, corner resizing, double press, pin, wrist, view check, settings (`app/fc-overlay/src/window.hpp`) | Written, unit tested. **Not wired into the helper.** |
+| Rules for the floating window: laser, moving, corner resizing, double press, pin, the question before closing, wrist, view check, settings (`app/fc-overlay/src/window.hpp`) | Written, unit tested. **Not wired into the helper.** |
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | Written, unit tested. **Not wired in.** They will replace `bar.hpp`. |
 | The floating window itself, wrist buttons, keyboard for use in a game | **Not built.** |
 
@@ -21,33 +21,47 @@ Nothing in this branch changes how the released app behaves.
 
 ## 2. What it should look like
 
-Trolli described these controls on 2026-12-23. They follow XSOverlay (which Trolli uses on PC) and Steam's own windows. The summary has been sent to Trolli to confirm. The pictures are drawings, not headset pictures. The buttons and corner marks are rendered by the real code.
+Trolli described these controls in two messages on 2026-12-23. They follow XSOverlay (which Trolli uses on PC) and Steam's own windows. The pictures are drawings, not headset pictures. The buttons and corner marks are rendered by the real code.
 
 | Open and close | During a call |
 |---|---|
 | ![Window in a game](overlay-window/in-game.png) | ![Wrist buttons](overlay-window/wrist.png) |
 | **Move** | **Resize** |
 | ![Carrying the window](overlay-window/move.png) | ![Pulling a corner](overlay-window/resize.png) |
+| **Close Frame Cord** | |
+| ![Question after the X](overlay-window/close.png) | |
 | **Typing in a game** | **From the SteamVR menu** |
 | ![Keyboard inside the window](overlay-window/keyboard.png) | ![Pop out in the menu tab](overlay-window/menu-tab.png) |
 
 | Action | Controllers | Tracked hands |
 |---|---|---|
-| Open or close the window, in a call or not | Press down on the left D-pad twice, quickly | Touch thumb and ring finger of the left hand twice, quickly |
+| Show or hide the window, in a call or not | Press down on the left D-pad twice, quickly | Touch thumb and ring finger of the left hand twice, quickly |
 | Move | Point at the window, hold the grab button | Point at the window, make a fist and hold it |
-| Nearer or farther while moving | Stick, or push and pull the hand | Push and pull the hand (the window goes 3 times as far) |
+| Nearer or farther while moving | Stick of the same hand: forward is away, back is closer. Pushing and pulling the hand works too. | Push and pull the hand (the window goes 3 times as far) |
 | Resize | Pull a corner with the trigger | Pull a corner with a pinch |
-| Pin, X, clicks in Discord | Trigger | Pinch |
-| Wrist buttons (Show, Mute) | Other hand's laser and trigger | Other hand's laser and pinch |
+| Pin, X, Yes, No, clicks in Discord | Trigger | Pinch |
+| Wrist buttons (Mute, Full mute) | Other hand's laser and trigger | Other hand's laser and pinch |
 
 The rules, as tested in `window.hpp`:
 
-- **Double press:** opens the window, or closes it. A pinned window stays.
-- **Wrist buttons:** only during a Discord call, on the left wrist, when it is turned to the face and looked at. Closing with a double press puts them away too. The next double press or the next call brings them back. With a pinned window the double press only puts the wrist buttons away or brings them back.
-- **X:** closes the window, also a pinned one, and removes the pin.
+- **Start:** the window is open when Frame Cord starts.
+- **Double press:** hides the window, or shows it again. A pinned window stays.
+- **Wrist buttons:** Mute and Full mute (Discord's Deafen). Only during a Discord call, on the left wrist. Hiding the window with a double press puts them away too. The next double press or the next call brings them back. With a pinned window the double press only puts the wrist buttons away or brings them back.
+- **Raised wrist:** all of these must hold for 0.2 s. The numbers are starting values, tested with made-up poses and not yet on a person.
+
+  | Condition | To appear | To stay |
+  |---|---|---|
+  | Height compared with the eyes | from 0.25 m below to 0.30 m above | from 0.32 m below to 0.30 m above |
+  | Distance from the eyes | under 0.8 m | same |
+  | Wrist turned to the face, off by at most | 45 degrees | 60 degrees |
+  | Head turned to the wrist, off by at most | 25 degrees | 40 degrees |
+
+  Height is checked first, so a wrist lower than that, for example in the lap, never shows them, even when turned to the face and looked at.
+- **X:** closes all of Frame Cord. It asks first: "Close Frame Cord?", or "End call and close?" during a call. Yes counts only 0.5 s after the question appears, so a double click on the X cannot answer it. No, or 10 s without an answer, takes the question away and everything stays open.
+- **Closing during a call** leaves the voice channel and stops a running stream first, then quits. Not built yet, see step 2.
 - **Resize:** the shape stays the same and the opposite corner stays in place. From 0.5 to 2.6 m wide.
 - **Move:** the window stays level and turns to the head, 0.3 to 4 m away.
-- **Place:** it stays where it was put. When opened again it returns there if that is still in front and in reach, otherwise it opens straight ahead. It starts closed.
+- **Place:** it stays where it was put. When shown again it returns there if that is still in front and in reach, otherwise it opens straight ahead.
 - **No Mute, Leave, Hide, Bigger or Smaller buttons and no move bar on the window.** Discord's own Mute and Leave are in the picture.
 - **Never fixed to the head.** Trolli rejected a head-locked display (removed in frame.21).
 
@@ -93,8 +107,11 @@ These findings are lettered so that the numbers around them stay the same.
 - **D. The game gets the press too**, in both ways. The only way to keep it from the game is SteamVR's experimental "overlay input overrides" setting. That would take every D-pad down press from the game, also single ones, so we do not use it. [Valve's discussion](https://github.com/ValveSoftware/openvr/issues/1236).
 - **E. It can clash with a game.** A game that uses D-pad down reacts to both presses. Games without a Frame binding fall back to their Touch binding, where Valve puts Y on D-pad left, up and right. That leaves D-pad down for X, but Valve's page does not say so. The button must therefore be changeable, in SteamVR's binding page or in our settings. Games have not been checked one by one.
 - **F. It matches XSOverlay.** Its default on Index controllers is a double tap on the left A button, and pinned overlays stay visible when its layout mode closes. [VRChat wiki](https://wiki.vrchat.com/wiki/Community:XSOverlay).
-- **G. (theirs) The grab button may not reach us during a game.** Frame Dock tells its users to grab with the trigger because "some games keep the grip to themselves", and it stops a grab when SteamVR withholds the button. So: read grab as a SteamVR action, then through the web socket. If neither works, the closest option is to hold the trigger on the window's edge. A game may also react to the grab button, for example by picking something up.
-- **H. Tracked hands already send matching buttons.** Our hand driver turns a fist into grip, and its table for Frame controllers turns D-pad down into a left ring finger pinch ([fht_hand_remapping.json](https://github.com/DerTrolli/trolli-hand-tracking/blob/main/drivers/steamvr/fht/resources/input/fht_hand_remapping.json)). How often a double ring pinch happens by accident, and whether the laser stays steady while making a fist, is **not verified yet**. If it misfires, the fallback is Show on the wrist or Pop out in the menu.
+- **G. (theirs) The grab button may not reach us during a game.** Frame Dock tells its users to grab with the trigger because "some games keep the grip to themselves", and it stops a grab when SteamVR withholds the button. So: read grab as a SteamVR action, then through the web socket. If neither works, the closest option is to hold the trigger on the window's edge. If the button is read past SteamVR's laser, a game may react to it as well, for example by picking something up.
+- **H. Tracked hands already send matching buttons.** Our hand driver turns a fist into grip, and its table for Frame controllers turns D-pad down into a left ring finger pinch ([fht_hand_remapping.json](https://github.com/DerTrolli/trolli-hand-tracking/blob/main/drivers/steamvr/fht/resources/input/fht_hand_remapping.json)). How often a double ring pinch happens by accident, and whether the laser stays steady while making a fist, is **not verified yet**. If it misfires, the fallback is Pop out in the menu.
+
+- **I. (theirs) While the window is held, the game should get neither stick nor grab.** SteamVR's laser takes the controllers from the game while it is on (finding 1), and a held window keeps it on. The press that starts the grab also falls in that time, because the laser must already rest on the window. Whether both hands are taken, and whether nothing slips through at the start and end, is **not verified yet**. The stick already reaches our helper as scroll events in the menu tab, so it does not need finding B.
+- **J. Starting it from SteamVR's app list** needs an entry there. The installer makes a desktop menu entry today, not a SteamVR one. framecorder registers itself with a `.vrmanifest` file ([apps.rs](https://github.com/coah80/framecorder/blob/main/src/apps.rs)), and our Trolli Tools do the same. Whether the Frame then lists it under Launch Apps is **not verified yet**. The fallback is to add Frame Cord to Steam as a non-Steam app.
 
 **Keyboard**
 
@@ -122,21 +139,23 @@ Add the background check from finding 12, with a mock test for "SteamVR is not r
 ### Step 1: the window in the helper (`app/fc-overlay`)
 - Replace `bar.hpp` with `strips.hpp`. The menu bar grows from 512 to 640 pixels and from 0.56 to 0.70 m, so existing tests for size and colour change.
 - **First, a small probe on the Frame** (findings B, C and G): log D-pad down and grip, through a SteamVR action and through the web socket, with and without a game. The result decides how the buttons are read. `fc-input-probe` is the place to add it.
-- New overlays, created after the existing ones so that handle numbers in the mock stay the same: `framecord.window`, `framecord.windowbar` (Pin and X, 256x96, under the bottom right), `framecord.corner` (128x128, one overlay that sits at the corner nearest to the laser), `framecord.wrist` (256x96, about 10 cm wide).
+- New overlays, created after the existing ones so that handle numbers in the mock stay the same: `framecord.window`, `framecord.windowbar` (Pin and X, 256x96, under the bottom right; the question is 640x96 in the same place), `framecord.corner` (128x128, one overlay that sits at the corner nearest to the laser), `framecord.wrist` (256x96, about 10 cm wide).
 - The window uses the same Vulkan image as the menu tab. No second copy of the page.
-- Connect the rules in `window.hpp`: `Aim` decides about the laser, `Grab` moves, `Resize` pulls a corner, `DoublePress` and `Open` open, close and pin, `open_pose` places, `wrist_seen` shows the wrist buttons.
+- Connect the rules in `window.hpp`: `Aim` decides about the laser, `Grab` moves, `Resize` pulls a corner, `DoublePress` and `Open` show, hide and pin, `Quit` asks before closing, `open_pose` places, `wrist_seen` shows the wrist buttons.
 - The call state for the wrist buttons already reaches the helper (`call` in the `bar` message).
 - A grab counts only if the button goes down while the laser is on the window, so an object held in the game does not grab it. A move ends when the button is released, when the hand is lost for over 1 s, or when the window is hidden.
 - Default bindings for `frame_controller`, `fht_hand`, `knuckles`, `oculus_touch` and `ft_pointer`.
 - Loop times: 11 ms while in use, about 33 ms while shown, 100 ms while hidden.
-- Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-open`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
+- Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-hidden`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
 - The mock needs mouse events for the new overlays, scripted head and hand poses, and pose actions.
 
 ### Step 2: the app side (Electron patch 0040)
 - New line from helper to app: `{"t":"surface","s":"win"|"tab"}`, so the app knows which keyboard to use.
 - Keyboard inside the page, German and English layout. It opens when a text field gets focus, shrinks Discord's area and types through the existing `typeText` path.
 - Paint only if the tab is visible, or if the window is open, in view and the headset is not in standby.
-- Environment: `FRAME_CORD_OVERLAY_WRIST=left|right|off`, `FRAME_CORD_OVERLAY_WINDOW=1`.
+- New line from helper to app after Yes: `{"t":"quit_app"}`. The app leaves the voice channel (`selectVoiceChannel(null)`, as the Leave button does today), stops the stream, waits until Discord reports it has left (at most 2 s), then quits with exit code 0 so that the launcher does not restart it. If the app does not answer within 5 s, the helper stops it the way Restart does today.
+- An entry in SteamVR's app list, see finding J. Uninstalling must remove it.
+- Environment: `FRAME_CORD_OVERLAY_WRIST=left|right|off`, `FRAME_CORD_OVERLAY_WINDOW=0` to start hidden.
 - Patch numbers in use elsewhere on 2026-12-23: 0030 to 0032 in PR 4 (`main` has its own 0030) and 0035 in the performance work.
 
 ### Step 3: Touch and Gaze select (in `frame-hand-tests`)
@@ -154,12 +173,13 @@ Drop the opt-in once step 4 has passed. Then update README, STATUS, DECISIONS an
 
 | Choice | Recommendation | Alternative |
 |---|---|---|
-| Is section 2 what Trolli meant? | Yes, as written there. In particular: the double press also puts the wrist buttons away. | Wrist buttons stay available for the whole call |
+| After No, what happens to the X? | The question goes away, the X stays. Trolli's words were unclear and the coordinator is asking. | The X disappears too |
+| Does the double press also put the wrist buttons away during a call? | Yes, from Trolli's first message | They stay available for the whole call |
 | Which wrist | Left, decided. Frame Dock also uses the left wrist, so they would overlap if both are installed. | |
 | Double press clashes with a game | Keep D-pad down, and let it be changed | Another button by default |
 | Starting size | 1.0 m wide, 1.2 m away, slightly below eye height | Decide in the headset |
 
-**Decided by Trolli on 2026-12-23:** wrist buttons only during a call, the D-pad double press, pin, corner resizing, moving with the grab button, X at the bottom right, and no extra Mute and Leave on the window. Record these in DECISIONS.md once Trolli has confirmed the summary.
+**Decided by Trolli on 2026-12-23:** window open at the start, the D-pad double press, pin, corner resizing, moving with the grab button and stick, X that closes Frame Cord after asking, no extra Mute and Leave on the window, and Mute and Full mute on the raised left wrist only during a call. Record these in DECISIONS.md.
 
 ## 7. Testing
 
@@ -172,7 +192,7 @@ app/tests/overlay.sh <patched source dir>                # everything for the ov
 
 To look at the button rows, build `app/tests/overlay/window-test.cpp` and give it a directory. It writes each row there as a picture. `app/fc-overlay/tools/gen-labels.py` makes `labels.hpp` again after a label changes.
 
-Results on 2026-12-23: the window part passed 205 of 205 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
+Results on 2026-12-23: the window part passed 474 of 474 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
 
 **On the Frame, over SSH, before anyone puts it on.** Announce it first, and never run it during a game.
 
@@ -183,14 +203,14 @@ grep -i -E 'overlay|helper' ~/.local/share/frame-cord/app.log | tail -40
 pgrep -x vrcompositor                                    # same number as before: it did not crash
 ```
 
-The overlay also needs the gamescope session's environment, which a plain SSH shell may not have. The app log says whether the overlay started. Once step 1 exists, add `FRAME_CORD_OVERLAY_WINDOW=1` so that the window opens by itself.
+The overlay also needs the gamescope session's environment, which a plain SSH shell may not have. The app log says whether the overlay started. Once step 1 exists, the window opens by itself, so the same commands test it.
 
 **In the headset, only after that passed.** One instruction at a time, each run limited in time:
 
 1. Menu tab: picture, laser position, click, scroll, keyboard, call bar.
-2. Pop out, close the menu: the window stays. Double press closes and opens it, pin keeps it, X closes it, grab moves it, corners resize it.
-3. In a game: the game keeps its controllers until a hand rests on the window, and gets them back afterwards. Note what the game does on the double press and on the grab.
-4. Wrist buttons: only in a call. With controllers, then with hand tracking. Count accidental double ring pinches while playing.
+2. Pop out, close the menu: the window stays. Double press hides and shows it, pin keeps it, grab and stick move it, corners resize it. X asks, No keeps everything, Yes closes Frame Cord. Repeat Yes during a call: the call must end for the others too.
+3. In a game: the game keeps its controllers until a hand rests on the window, and gets them back afterwards. Note what the game does on the double press, on the grab and on the stick while the window is held.
+4. Wrist buttons: only in a call, only when raised. Turn the wrist in the lap ten times: nothing may appear. With controllers, then with hand tracking. Count accidental double ring pinches while playing.
 5. Typing in a game.
 6. CPU use and battery draw with the window hidden, shown, and out of view.
 

@@ -77,11 +77,15 @@ static void moving() {
     CHECK(near(win.x.y, 0) && angle(win.z, eye - win.p) < 0.5f);  // level, turned to the head
     CHECK(near(win.p + rotate(win, g.off * -1), laser.p - laser.z * g.dist, 0.02f));  // the grabbed point is on the laser
     const float d = g.dist;
-    g.scroll(2);
-    CHECK(g.dist > d * 1.15f && g.dist < d * 1.2f);
-    g.scroll(100);
+    g.stick(0.1f, 1);
+    CHECK(near(g.dist, d));  // a stick at rest is never exactly 0
+    g.stick(1, 0.2f);
+    CHECK(g.dist > d * 1.2f && g.dist < d * 1.3f);  // forward: away
+    g.stick(-1, 0.2f);
+    CHECK(near(g.dist, d));
+    g.stick(1, 100);
     CHECK(near(g.dist, 4));
-    g.scroll(-100);
+    g.stick(-1, 100);
     CHECK(near(g.dist, 0.3f));
 }
 
@@ -92,9 +96,19 @@ static void seeing() {
     CHECK(in_view(head, front, 1, false) && !in_view(head, back, 1, true));
     CHECK(!in_view(head, side, 1, false) || in_view(head, side, 1, true));
     // wrist in front of the chest, buttons up to the eyes; and with the arm hanging
-    const Pose chip = facing({-0.1f, 1.3f, -0.35f}, head.p);
+    const Pose chip = facing({-0.1f, 1.4f, -0.35f}, head.p);
     CHECK(!wrist_seen(head, chip, false));  // looking ahead: it stays away
-    CHECK(wrist_seen(aim_at(head.p, {-0.1f, 1.35f, -0.4f}), chip, false));
+    CHECK(wrist_seen(aim_at(head.p, {-0.1f, 1.4f, -0.4f}), chip, false));
+    // height decides first: looked at and turned to the face, from the lap (0.6 m below the eyes) to above the head
+    for (int cm = -80; cm <= 60; cm++) {
+        const float y = cm / 100.0f;
+        const Pose c = facing({-0.1f, head.p.y + y, -0.35f}, head.p);
+        const Pose look = aim_at(head.p, c.p);
+        if (y < -0.255f || y > 0.305f) CHECK(!wrist_seen(look, c, false));
+        if (y > -0.245f && y < 0.295f) CHECK(wrist_seen(look, c, false));
+        if (y < -0.325f) CHECK(!wrist_seen(look, c, true));
+        if (y > -0.315f && y < 0.295f) CHECK(wrist_seen(look, c, true));  // no flicker at the limit
+    }
     CHECK(!wrist_seen(aim_at(head.p, chip.p), facing(chip.p, chip.p + V3{0, -1, 0.1f}), true));  // the wrist is turned away
     Latch l{0.2, 0.15};
     CHECK(!l.update(true, 0) && !l.update(true, 0.1) && l.update(true, 0.21) && l.update(false, 0.3) && !l.update(false, 0.5));
@@ -182,7 +196,9 @@ static void opening_and_closing() {
     CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7}, 4) == 1);                      // three are not two double presses
     CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7, 1.9, 2.0}, 4) == 2);
     Open o;
-    CHECK(!o.window && !o.wrist());
+    CHECK(o.window && !o.wrist());  // open when Frame Cord starts
+    o.double_press();
+    CHECK(!o.window);
     o.double_press();
     CHECK(o.window && !o.wrist());  // no call: no wrist buttons
     o.double_press();
@@ -200,8 +216,8 @@ static void opening_and_closing() {
     CHECK(o.window && !o.wrist());  // pinned: it stays, the rest goes
     o.double_press();
     CHECK(o.window && o.wrist());
-    o.close();
-    CHECK(!o.window && !o.pinned && o.wrist());  // the X closes a pinned one too
+    o.put_back();
+    CHECK(!o.window && !o.pinned && o.wrist());  // Put back works on a pinned one too
     o.show();
     o.double_press();
     CHECK(!o.window && !o.wrist());
@@ -212,12 +228,26 @@ static void opening_and_closing() {
     CHECK(o.wrist());
 }
 
+static void quitting() {
+    Quit q;
+    CHECK(!q.yes(0));  // never without the question
+    q.ask(5);
+    CHECK(q.asking && !q.yes(5.2) && q.yes(5.6));
+    q.no();
+    CHECK(!q.asking && !q.yes(6));
+    q.ask(7);
+    q.update(16);
+    CHECK(q.asking);
+    q.update(17.1);
+    CHECK(!q.asking && !q.yes(17.2));
+}
+
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
-        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}};
+        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 640}};
     for (auto &a : all) {
         CHECK(strips::width(a.l) == a.w);
-        for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == i.id);
+        for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == (i.id == strips::ASK ? strips::NONE : i.id));
         CHECK(strips::hit(a.l, 3, 48) == strips::NONE && strips::hit(a.l, 64, 3) == strips::NONE && strips::hit(a.l, (float)a.w + 5, 48) == strips::NONE);
         for (int k = 0; k < 2; k++) {
             strips::State s;
@@ -267,6 +297,7 @@ int main(int argc, char **argv) {
     resizing();
     pushing();
     opening_and_closing();
+    quitting();
     drawing(argc > 1 ? argv[1] : nullptr);
     printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);
     return failed ? 1 : 0;

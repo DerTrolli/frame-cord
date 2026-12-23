@@ -128,7 +128,10 @@ struct Grab {
         at = laser.p;
         off = local(win, win.p - (hit.on ? laser.p - laser.z * hit.dist : fallback_point));
     }
-    void scroll(float dy) { dist = std::clamp(dist * std::exp(dy * 0.08f), 0.3f, 4.0f); }
+    // The stick of the same hand, -1..1, for dt seconds: forward pushes the window away, back pulls it closer.
+    void stick(float y, float dt) {
+        if (std::fabs(y) > 0.15f) dist = std::clamp(dist * std::exp(y * dt * 1.2f), 0.3f, 4.0f);
+    }
     // The next pose of the window
     Pose carry(const Pose &laser, const Pose &win, V3 eye, double t) {
         if (t - t0 < 0.15) {
@@ -205,9 +208,9 @@ struct DoublePress {
 };
 
 // What is open. A double press opens the window, or closes it unless it is pinned. The wrist buttons are for calls
-// only; closing puts them away as well, opening or joining a call brings them back.
+// only; closing puts them away as well, opening or joining a call brings them back. The window is open at the start.
 struct Open {
-    bool window = false, pinned = false, in_call = false, wrist_away = false;
+    bool window = true, pinned = false, in_call = false, wrist_away = false;
     bool wrist() const { return in_call && !wrist_away; }
     void call(bool on) {
         if (on && !in_call) wrist_away = false;
@@ -218,9 +221,20 @@ struct Open {
         else if (!pinned) window = false, wrist_away = true;
         else wrist_away = !wrist_away;
     }
-    void close() { window = pinned = false; }        // the X: also for a pinned window
-    void show() { window = true; }                   // Pop out, or Show on the wrist
+    void put_back() { window = pinned = false; }  // Put back in the menu tab: also for a pinned window
+    void show() { window = true, wrist_away = false; }  // Pop out in the menu tab
     void pin() { pinned = !pinned; }
+};
+
+// The X closes all of Frame Cord, so it asks first. No, or no answer for a while, takes the question away.
+struct Quit {
+    static constexpr double WAIT = 10, SETTLE = 0.5;  // a double click on the X must not land on Yes
+    bool asking = false;
+    double t0 = 0;
+    void ask(double t) { asking = true, t0 = t; }
+    void no() { asking = false; }
+    bool yes(double t) const { return asking && t - t0 >= SETTLE; }
+    void update(double t) { asking = asking && t - t0 < WAIT; }
 };
 
 // On while `want` holds for `rise` seconds, off when it has not held for `fall` seconds.
@@ -243,10 +257,13 @@ inline bool in_view(const Pose &head, const Pose &win, float w, bool was) {
     float half = std::atan2(w / 2, std::max(len(to), 0.1f)) * DEG;
     return angle(head.z * -1, to) - half < (was ? 72.0f : 62.0f);
 }
-// The wrist buttons show when the wrist is turned to the face and looked at.
+// The wrist buttons show when the wrist is held up near the head, turned to the face and looked at. A wrist turned
+// in the lap is too low, however it is turned and wherever the wearer looks. Heights in metres from the eyes.
+constexpr float RAISED = -0.25f, LOWERED = -0.32f, TOO_HIGH = 0.3f;
 inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) {
     V3 to = chip.p - head.p;
-    return len(to) < 0.8f && angle(chip.z, to * -1) < (was ? 60.0f : 45.0f) && angle(head.z * -1, to) < (was ? 50.0f : 35.0f);
+    if (to.y < (was ? LOWERED : RAISED) || to.y > TOO_HIGH) return false;
+    return len(to) < 0.8f && angle(chip.z, to * -1) < (was ? 60.0f : 45.0f) && angle(head.z * -1, to) < (was ? 40.0f : 25.0f);
 }
 // On top of the wrist, readable from the elbow side: 5 cm above the controller's pose, 8 cm toward the arm (the
 // place Frame Dock found for the Frame's controllers, MIT).

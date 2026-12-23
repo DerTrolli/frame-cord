@@ -9,7 +9,8 @@ the Trolli Tools style sheet (Inter SemiBold).
 import pathlib
 from PIL import Image, ImageDraw, ImageFont
 
-LABELS = ["Mute", "Muted", "Deafen", "Deaf", "Leave", "Restart", "Pop out", "Put back", "Hide", "Show", "Pin", "Pinned"]
+LABELS = ["Mute", "Muted", "Deafen", "Deaf", "Leave", "Restart", "Pop out", "Put back", "Full mute", "Pin", "Pinned", "Yes", "No",
+          "Close Frame Cord?", "End call and close?"]
 PX = 24
 here = pathlib.Path(__file__).resolve().parent.parent
 font = ImageFont.truetype(str(here / "fonts/Inter-SemiBold.otf"), PX)

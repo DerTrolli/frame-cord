@@ -17,10 +17,10 @@ namespace strips {
 
 constexpr int H = 96, CELL = 128, PAD = 8;  // PAD: between the cell edge and the button
 
-enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, PIN, CLOSE, TOGGLE };
+enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, PIN, CLOSE, ASK, YES, NO };
 inline const char *id_name(int b) {
-    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "pin", "close", "toggle"};
-    return b >= 0 && b <= TOGGLE ? n[b] : "";
+    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "pin", "close", "ask", "yes", "no"};
+    return b >= 0 && b <= NO ? n[b] : "";
 }
 
 struct State {
@@ -41,7 +41,9 @@ inline Layout tab_layout(bool with_window) {
     return l;
 }
 inline Layout window_layout() { return {{PIN, 1}, {CLOSE, 1}}; }  // moving and resizing need no buttons
-inline Layout wrist_layout() { return {{TOGGLE, 1}, {MUTE, 1}}; }
+// Takes the place of Pin and X after a press on X. ASK is only text.
+inline Layout confirm_layout() { return {{ASK, 3}, {YES, 1}, {NO, 1}}; }
+inline Layout wrist_layout() { return {{MUTE, 1}, {DEAFEN, 1}}; }
 inline int width(const Layout &l) {
     int n = 0;
     for (const Item &i : l) n += i.cells;
@@ -54,7 +56,7 @@ inline int hit(const Layout &l, float x, float y) {
     float x0 = 0;
     for (const Item &i : l) {
         float x1 = x0 + (float)(i.cells * CELL);
-        if (x < x1) return x >= x0 + PAD && x < x1 - PAD ? i.id : NONE;
+        if (x < x1) return x >= x0 + PAD && x < x1 - PAD && i.id != ASK ? i.id : NONE;
         x0 = x1;
     }
     return NONE;
@@ -176,8 +178,7 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
             cv.arc(cx, cy, 13, 4, 330, 270, fg);
             cv.triangle(cx + 2, cy - 21, cx + 2, cy - 6, cx + 15, cy - 13, fg);
             break;
-        case POP:  // a window with an arrow leaving it (or coming back)
-        case TOGGLE: {
+        case POP: {  // a window with a plus (or a minus: put it back)
             cv.round_rect(cx - 19, cy - 14, 38, 28, 6, fg);
             cv.round_rect(cx - 15, cy - 10, 30, 20, 3, bg);
             bool out = !s.window_open;
@@ -199,13 +200,15 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
 inline const char *label(int b, const State &s) {
     switch (b) {
         case MUTE: return s.muted ? "Muted" : "Mute";
-        case DEAFEN: return s.deafened ? "Deaf" : "Deafen";
+        case DEAFEN: return "Full mute";  // Discord's Deafen: microphone and sound off
         case LEAVE: return "Leave";
         case RESTART: return "Restart";
         case POP: return s.window_open ? "Put back" : "Pop out";
+        case ASK: return s.in_call ? "End call and close?" : "Close Frame Cord?";
+        case YES: return "Yes";
+        case NO: return "No";
         case PIN: return s.pinned ? "Pinned" : "Pin";
         case CLOSE: return "";  // the cross says it
-        case TOGGLE: return s.window_open ? "Hide" : "Show";
     }
     return "";
 }
@@ -219,10 +222,15 @@ inline void render(Canvas &cv, const Layout &l, const State &s, int hover, int p
         const float w = (float)(i.cells * CELL), x = x0 + PAD, y = PAD, bw = w - 2 * PAD, bh = H - 2 * PAD;
         const bool warn = (b == MUTE && s.muted) || (b == DEAFEN && s.deafened) || (b == LEAVE && s.in_call) || (b == PIN && s.pinned), dim = b == LEAVE && !s.in_call;
         const uint32_t bg = dim || pressed == b ? PANEL : hover == b ? LINE : CARD, fg = dim ? DIM : warn ? ACCENT : TEXT;
+        if (b == ASK) {
+            cv.text(label(b, s), x0 + w / 2, (H - labels::H) / 2, TEXT);
+            x0 += w;
+            continue;
+        }
         cv.round_rect(x, y, bw, bh, 16, warn ? ACCENT : bg);
         if (warn) cv.round_rect(x + 4, y + 4, bw - 8, bh - 8, 12, bg);
         icon(cv, b, x0 + w / 2, b == CLOSE ? 48 : 34, s, bg, fg);
-        cv.text(label(b, s), x0 + w / 2, 54, fg);
+        cv.text(label(b, s), x0 + w / 2, b == YES || b == NO ? (H - labels::H) / 2 : 54, fg);
         x0 += w;
     }
 }
