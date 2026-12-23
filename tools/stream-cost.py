@@ -2,9 +2,9 @@
 """Measures what a Frame Cord stream costs on the Steam Frame. Run it on the headset (see docs/PERFORMANCE.md).
 
   stream-cost.py encoder [--secs 15]   Nobody has to wear the headset, no Discord. For 480p, 720p and 1080p:
-                                       is the hardware encoder's picture correct (without and with
-                                       padding), and what does camera -> scale ->
-                                       encode cost? About 3 minutes. Starts SteamVR's camera feed if it is off and
+                                       is the hardware encoder's picture correct (with and without
+                                       padding), are its colours, and what does camera -> scale ->
+                                       encode cost? About 4 minutes. Starts SteamVR's camera feed if it is off and
                                        puts it back afterwards.
   stream-cost.py watch [--secs 600]    Only looks: every 10 s, CPU per process and per thread of Frame Cord, ffmpeg,
                                        SteamVR's camera feed and the busiest others. Run it during a normal stream.
@@ -12,7 +12,7 @@
 CPU is percent of ONE core. Battery watts are only printed while the battery discharges.
 Changes no settings, needs no root, writes to ~/fc-stream-cost-<mode>.txt and a temporary folder.
 """
-import argparse, glob, os, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, fcntl, glob, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
 
 TICK = os.sysconf("SC_CLK_TCK")
 UNIT = "steamvr-v4l2cam"
@@ -100,39 +100,95 @@ def fmt(v, unit=""):
 
 # ---- encoder -------------------------------------------------------------------------------------
 
-def encode_args(w, h, fps, source, vf_in, out, frames=None, pad=True):
+def encode_args(w, h, fps, source, vf_in, out, frames=None, pad=True, colours=False):
     """The app's own pipeline (frameEncoderCore.ts). pad: fill up to the encoder's steps of 128 x 32 and crop
-    back in the stream header (patch 0036); without it as in frame.24 and before."""
+    back in the stream header (patch 0036); without it as in frame.24 and before. colours: name the matrix for the
+    RGB camera picture, also in the stream header (patch 0037); without it scale_vulkan uses none, and everything
+    that is not grey gets a wrong colour."""
     pw, ph = -(-w // 128) * 128, -(-h // 32) * 32
-    vf = f"{vf_in}hwupload,scale_vulkan=w={w}:h={h}:format=nv12,hwdownload,format=nv12"
+    vf = f"{vf_in}hwupload,{'setparams=colorspace=bt709,' if colours else ''}scale_vulkan=w={w}:h={h}:format=nv12,hwdownload,format=nv12"
     if pad:
         vf += f",pad={pw}:{ph}"
     bsf = "dump_extra=freq=keyframe,h264_metadata=aud=insert" + (f":crop_right={pw - w}:crop_bottom={ph - h}" if pad else "")
+    if colours:
+        bsf += ":video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
     rate = str(round(min(max(w * h * fps * 0.08, 2.5e6), 8e6)))
     return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk",
             *source, "-an", "-vf", vf, "-c:v", "h264_v4l2m2m", "-b:v", rate, "-maxrate", rate, "-bufsize", rate, "-g", str(fps), "-bf", "0",
             *(["-frames:v", str(frames)] if frames else []), "-bsf:v", bsf, "-f", "h264", out]
 
 
-def picture_check(w, h, tmp, pad):
-    """Encodes a known test picture on the hardware and compares it with the original."""
-    out = f"{tmp}/check{h}.h264"
-    src, name = f"testsrc2=size={w}x{h}:rate=30", f"{w}x{h} {'padded' if pad else 'as in frame.24'}"
+def run_encoder(cmd, out):
+    """Runs one short encode; returns None or what went wrong."""
     if os.path.exists(out):
         os.remove(out)
     try:
-        r = subprocess.run(encode_args(w, h, 30, ["-f", "lavfi", "-i", src], "", out, 60, pad), capture_output=True, text=True, timeout=25)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     except subprocess.TimeoutExpired:
-        return f"PICTURE {name}: FAILED, the encoder hung (stopped after 25 s)"
+        return "the encoder hung (stopped after 25 s)"
     if r.returncode or not os.path.exists(out) or not os.path.getsize(out):
-        return f"PICTURE {name}: FAILED, exit {r.returncode}: {r.stderr.strip()[-200:]}"
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", out, "-f", "lavfi", "-i", src, "-lavfi",
-                        "[0]setpts=N/30/TB,format=nv12[a];[1]trim=end_frame=60,format=nv12[b];[a][b]psnr=shortest=1", "-f", "null", "-"],
-                       capture_output=True, text=True, timeout=60)
-    psnr = re.search(r"PSNR.*", r.stderr)
-    size = re.search(r"Video: h264.*?(\d{3,4}x\d{3,4})", r.stderr)
-    frames = re.findall(r"frame=\s*(\d+)", r.stderr)
-    return f"PICTURE {name}: decoded {size.group(1) if size else '?'}, {frames[-1] if frames else '?'} of 60 frames, {psnr.group(0) if psnr else 'no PSNR: ' + r.stderr.strip()[-200:]}"
+        return f"exit {r.returncode}: {r.stderr.strip()[-200:]}"
+    return None
+
+
+def picture_check(w, h, tmp, pad, fps=30, again=True):
+    """Encodes a known test picture on the hardware and compares it with the original. The picture goes in as NV12:
+    scale_vulkan refuses YUV420P, and this check is about the layout, not about colours."""
+    out, n = f"{tmp}/check.h264", 2 * fps
+    src, name = f"testsrc2=size={w}x{h}:rate={fps}", f"{w}x{h} at {fps} fps, {'padded' if pad else 'as in frame.24'}"
+    err = run_encoder(encode_args(w, h, fps, ["-f", "lavfi", "-i", src], "format=nv12,", out, n, pad), out)
+    result, ok = f"FAILED, {err}", False
+    if not err:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", out, "-f", "lavfi", "-i", src, "-lavfi",
+                            f"[0]setpts=N/{fps}/TB,format=nv12[a];[1]trim=end_frame={n},format=nv12[b];[a][b]psnr=shortest=1", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=60)
+        psnr = re.search(r"PSNR.*average:(\S+)", r.stderr)
+        size = re.search(r"Video: h264.*?(\d{3,4}x\d{3,4})", r.stderr)
+        frames = re.findall(r"frame=\s*(\d+)", r.stderr)
+        got = int(frames[-1]) if frames else 0
+        db = float(psnr.group(1)) if psnr else 0.0
+        ok = bool(size) and size.group(1) == f"{w}x{h}" and got == n and db >= 20
+        verdict = "OK" if ok else "GARBLED" if psnr and db < 20 else "INCOMPLETE"
+        result = (f"{verdict}, decoded {size.group(1) if size else '?'}, {got} of {n} frames, "
+                  + (f"{db:.1f} dB, {os.path.getsize(out) * 8 / max(got, 1) * fps / 1e6:.2f} Mbit/s" if psnr else "no PSNR: " + r.stderr.strip()[-200:]))
+    say(f"PICTURE {name}: {result}")
+    if not ok and again and (err or "INCOMPLETE" in result):  # the encoder is known to fail now and then
+        say("  once more:")
+        picture_check(w, h, tmp, pad, fps, again=False)
+
+
+def colour_check(tmp, colours):
+    """One flat red, green and blue picture each, as RGB like the camera's. Prints Y, Cb, Cr as decoded."""
+    good = {"red": (63, 102, 240), "green": (173, 42, 26), "blue": (32, 240, 118)}  # BT.709, TV range
+    got, w, h = {}, 1280, 720
+    for name, rgb in (("red", "FF0000"), ("green", "00FF00"), ("blue", "0000FF")):
+        out = f"{tmp}/colour.h264"
+        err = run_encoder(encode_args(w, h, 30, ["-f", "lavfi", "-i", f"color=c=0x{rgb}:size={w}x{h}:rate=30,format=bgr0"], "", out, 10, True, colours), out)
+        if err:
+            return say(f"COLOURS: FAILED, {err}")
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", out, "-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
+                             capture_output=True, timeout=30).stdout
+        if len(raw) != w * h * 3 // 2:
+            return say(f"COLOURS: FAILED, {len(raw)} bytes decoded")
+        got[name] = (raw[w * (h // 2) + w // 2], raw[w * h + w // 2 * (h // 4) + w // 4], raw[w * h * 5 // 4 + w // 2 * (h // 4) + w // 4])
+    ok = all(abs(a - b) <= 4 for n in good for a, b in zip(got[n], good[n]))
+    say(f"COLOURS {'with the BT.709 fix' if colours else 'as in frame.24'}: {'OK' if ok else 'WRONG'}, "
+        + ", ".join(f"{n} {got[n]} (should be {good[n]})" for n in good))
+
+
+def keyframe_control():
+    """Can the encoder make a keyframe on request (V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)? Decides how long the GOP may be."""
+    for d in sorted(glob.glob("/sys/class/video4linux/video*")):
+        name = read(d + "/name").strip()
+        if "enc" not in name.lower():
+            continue
+        q = bytearray(struct.pack("II32s4i3I", 0x009909E5, 0, b"", 0, 0, 0, 0, 0, 0, 0))
+        try:
+            with open("/dev/" + os.path.basename(d), "rb+", buffering=0) as f:
+                fcntl.ioctl(f, 0xC0445624, q)  # VIDIOC_QUERYCTRL
+            say(f"KEYFRAME ON REQUEST {name}: yes")
+        except OSError as e:
+            say(f"KEYFRAME ON REQUEST {name}: no ({e.strerror})")
 
 
 def camera_device():
@@ -189,9 +245,12 @@ def encoder(secs):
     was_on = subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0
     tmp = tempfile.mkdtemp(prefix="fc-stream-cost-")
     try:
+        keyframe_control()
         for w, h in SIZES:
-            for pad in (False, True):
-                say(picture_check(w, h, tmp, pad))
+            picture_check(w, h, tmp, True)
+        picture_check(1280, 720, tmp, True, fps=60)
+        for fix in (False, True):
+            colour_check(tmp, fix)
         subprocess.run(["systemctl", "--user", "stop", UNIT])
         phase("camera feed off", secs, None, tmp)
         subprocess.run(["systemctl", "--user", "start", UNIT])
@@ -207,8 +266,11 @@ def encoder(secs):
         runs = [("no encoder", None)] + [(f"{h}p{fps}", (w, h, fps)) for (w, h), fps in [(s, 30) for s in SIZES]]
         # forwards and backwards, so that slow warming up does not favour one size
         for name, size in runs + runs[::-1]:
-            cmd = size and encode_args(*size, ["-f", "v4l2", "-i", dev], f"fps={size[2]},", f"{tmp}/live.h264")
+            cmd = size and encode_args(*size, ["-f", "v4l2", "-i", dev], f"fps={size[2]},", f"{tmp}/live.h264", colours=True)
             phase(name, secs, cmd, tmp)
+        # Last, because without padding the encoder may read past the end of a frame
+        for w, h in SIZES:
+            picture_check(w, h, tmp, False)
     finally:
         subprocess.run(["systemctl", "--user", "start" if was_on else "stop", UNIT])
         shutil.rmtree(tmp, ignore_errors=True)
@@ -262,7 +324,8 @@ def main():
     p.add_argument("mode", choices=["encoder", "watch"])
     p.add_argument("--secs", type=int)
     a = p.parse_args()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that "finally" puts the camera feed back
+    for s in (signal.SIGTERM, signal.SIGHUP):  # also when the SSH connection drops
+        signal.signal(s, lambda *_: sys.exit(143))  # so that "finally" puts the camera feed back
     path = os.path.expanduser(f"~/fc-stream-cost-{a.mode}.txt")
     with open(path, "w") as OUT:
         try:

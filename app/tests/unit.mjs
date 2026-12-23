@@ -142,7 +142,7 @@ test("args (cpu): fps filter before scale, -bf 0, -g fps, aud insert, bsf for SP
     const a = c.buildFfmpegArgs("/dev/video3", { ...O, scaler: "cpu" }, {});
     const vf = a[a.indexOf("-vf") + 1];
     assert(vf.startsWith("fps=30,") && vf.indexOf("fps=") < vf.indexOf("scale="), "fps before scale: " + vf);
-    assert(vf.includes("scale=640:360") && vf.endsWith("format=nv12,pad=640:384"), "scale+nv12+padding: " + vf);
+    assert(vf.includes("scale=640:360") && vf.includes(":out_color_matrix=bt709") && vf.endsWith("format=nv12,pad=640:384"), "scale+colours+nv12+padding: " + vf);
     eq(a[a.indexOf("-bf") + 1], "0", "-bf");
     eq(a[a.indexOf("-g") + 1], "30", "-g");
     eq(a[a.indexOf("-c:v") + 1], "h264_v4l2m2m", "default codec");
@@ -161,6 +161,8 @@ test("args (vulkan, default scaler): init_hw_device before inputs, fps before hw
     const vf = a[a.indexOf("-vf") + 1];
     assert(vf.indexOf("fps=30") === 0 && vf.indexOf("fps=") < vf.indexOf("hwupload") && vf.indexOf("hwupload") < vf.indexOf("scale_vulkan"), vf);
     assert(vf.includes("scale_vulkan=w=640:h=360:format=nv12") && vf.includes("hwdownload,format=nv12"), vf);
+    // before hwupload it has no effect, and without it scale_vulkan converts RGB with no matrix at all
+    assert(vf.includes("hwupload,setparams=colorspace=bt709,scale_vulkan="), "colour matrix right before scale_vulkan: " + vf);
 });
 test("args: FRAME_CORD_HWENC_INPUT/VF/EXTRA overrides", () => {
     const c = load();
@@ -170,6 +172,7 @@ test("args: FRAME_CORD_HWENC_INPUT/VF/EXTRA overrides", () => {
     assert(!a.includes("-framerate") && !a.includes("/dev/x"), "no v4l2 input");
     eq(a[a.indexOf("-vf") + 1], "null", "vf override");
     assert(!a.includes("-init_hw_device"), "VF override drops vulkan device");
+    assert(!a.join(" ").includes("matrix_coefficients"), "no colour claim about a picture we did not convert");
     assert(a.indexOf("-profile:v") > a.indexOf("-bf"), "extra after -bf");
 });
 test("args: input padded to the encoder's 128x32 steps, cropped back in the stream header", async () => {
@@ -185,6 +188,20 @@ test("args: input padded to the encoder's 128x32 steps, cropped back in the stre
         fs.writeFileSync(file, await encode(c, w, h, 1e6));
         const out = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", file], { encoding: "utf8" });
         eq(out.stdout.trim(), `${w},${h}`, "decoded size");
+    }
+});
+test("args: RGB camera colours arrive as BT.709, and the stream header says so", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    // red, green, blue, grey and what BT.709 (limited range) makes of them
+    for (const [rgb, want] of [["ff0000", [63, 102, 240]], ["00ff00", [173, 42, 26]], ["0000ff", [32, 240, 118]], ["808080", [126, 128, 128]]]) {
+        const env = { FRAME_CORD_HWENC_INPUT: `-f lavfi -i color=c=0x${rgb}:size=1920x1080:rate=72,format=bgr0 -t 0.2`, FRAME_CORD_HWENC_EXTRA: "-qp 1" };
+        const file = path.join(tmpdir(), "c.h264");
+        fs.writeFileSync(file, await runFfmpeg(c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler: "cpu" }, env)));
+        const raw = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], { maxBuffer: 1 << 24 }).stdout;
+        const n = 854 * 480, got = [raw[n / 2 + 400], raw[n + n / 8 + 200], raw[n + n / 4 + n / 8 + 200]];
+        assert(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${rgb}: sent ${got}, BT.709 is ${want}`);
+        const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries", "-of", "default=nk=1:nw=1", file], { encoding: "utf8" });
+        eq(probe.stdout.trim().split("\n"), ["tv", "bt709", "bt709", "bt709"], "stream header");
     }
 });
 test("args: 60 fps changes -g and fps filter", () => {

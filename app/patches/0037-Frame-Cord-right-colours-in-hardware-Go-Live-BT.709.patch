@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 22:42:45 +0000
+Subject: [PATCH] Frame Cord: right colours in hardware Go Live (BT.709)
+
+The SteamVR camera sends RGB. ffmpeg's scale_vulkan takes the colour matrix from its input, which
+is "none" for RGB, so the encoder got green as brightness and viewers saw red, green and blue
+shifted (greys were right). The CPU scaler converted with BT.601. Both now convert with BT.709 and
+the stream header names it.
+---
+ src/main/frameEncoderCore.ts | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 14b03e2..6c7618c 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -98,11 +98,15 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+     const vulkan = (o.scaler ?? "vulkan") === "vulkan";
+     const pad = encoderPadding(o.width, o.height);
+     const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
++    // The camera sends RGB. scale_vulkan takes the colour matrix from its input, which for RGB is
++    // "none": everything but grey got a wrong colour. The CPU scaler uses BT.601 unless told
++    // otherwise. Convert with BT.709 on both paths and say so in the stream header, so that
++    // viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
+     const vf =
+         env.FRAME_CORD_HWENC_VF ||
+         (vulkan
+-            ? `fps=${o.fps},hwupload,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
+-            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear,format=nv12`) +
++            ? `fps=${o.fps},hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
++            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12`) +
+             (padded ? `,pad=${pad.width}:${pad.height}` : "");
+     return [
+         ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
+@@ -134,7 +138,10 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
+         "-bsf:v",
+         "dump_extra=freq=keyframe,h264_metadata=aud=insert" +
+-            (padded ? `:crop_right=${pad.cropRight}:crop_bottom=${pad.cropBottom}` : ""),
++            (padded ? `:crop_right=${pad.cropRight}:crop_bottom=${pad.cropBottom}` : "") +
++            (env.FRAME_CORD_HWENC_VF
++                ? ""
++                : ":video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"),
+         "-f",
+         "h264",
+         "pipe:1"
