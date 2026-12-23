@@ -39,7 +39,7 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view (bo
 | --- | --- |
 | Voice chat, mic, speakers, camera | Works (tested on a Frame) |
 | Go Live of the headset view, hardware encoded | Works (tested on a Frame: full Beat Saber song at 720p30) |
-| Battery saver (Lite on battery) | Works; a new Go Live on battery is capped at 480p30 |
+| Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates and rollback | Works |
 | Sharing only the game's sound | Not working yet: the game's audio may not appear in the audio picker |
 | Discord as a SteamVR dashboard tab | Experimental, off by default (`FRAME_CORD_OVERLAY=1`) |
@@ -112,7 +112,7 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_API` | `https://api.github.com` | GitHub API address |
 | `FRAME_CORD_TOKEN` | none | GitHub token with read access, for a private repository (saved with mode 600) |
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
-| `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations, and new Go Live streams capped at 480p30 |
+| `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
 | `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab with keyboard and call bar (opt-in, gamescope only, see docs/ARCHITECTURE.md) |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |

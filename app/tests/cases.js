@@ -323,31 +323,6 @@ test("off the Frame: Vesktop's options, default and no clamping", () => {
     eq([...src.streamFps(true)], ["30", "60"], "Frame fps");
     eq({ ...src.defaultQuality(true) }, { resolution: "480", frameRate: "30" }, "Frame default");
 });
-test("Lite caps a new stream at 480p30 without touching the saved choice; Full and off-Frame do not", () => {
-    const cap = (r, f, p, frame = true) => src.capForProfile({ resolution: r, frameRate: f }, p, frame);
-    eq(cap(720, 60, "lite"), { resolution: 480, frameRate: 30 }, "720p60 -> 480p30");
-    eq(cap(720, 30, "lite"), { resolution: 480, frameRate: 30 }, "720p30 -> 480p30");
-    eq(cap(480, 60, "lite"), { resolution: 480, frameRate: 30 }, "480p60 -> 480p30");
-    eq(cap(480, 30, "lite"), { resolution: 480, frameRate: 30 }, "480p30 stays");
-    eq(cap(0, 60, "lite"), { resolution: 480, frameRate: 30 }, "source -> 480p");
-    eq(cap(360, 15, "lite"), { resolution: 360, frameRate: 15 }, "lower values are never raised");
-    eq(cap(720, 60, "full"), { resolution: 720, frameRate: 60 }, "Full keeps the choice");
-    eq(cap(1080, 60, "lite", false), { resolution: 1080, frameRate: 60 }, "off the Frame nothing is capped");
-    const q = { resolution: 720, frameRate: 60 };
-    src.capForProfile(q, "lite", true);
-    eq(q, { resolution: 720, frameRate: 60 }, "the input object is not modified");
-    const saved = window.VesktopNative;
-    try {
-        window.VesktopNative = { ...saved, frame: { isGamescope: true } };
-        src.setPowerProfile("lite");
-        eq(src.capForProfile({ resolution: 720, frameRate: 60 }), { resolution: 480, frameRate: 30 }, "uses the page's profile");
-        src.setPowerProfile("full");
-        eq(src.capForProfile({ resolution: 720, frameRate: 60 }), { resolution: 720, frameRate: 60 }, "back to Full");
-    } finally {
-        src.setPowerProfile("full");
-        window.VesktopNative = saved;
-    }
-});
 test("isFrame() follows VesktopNative.frame.isGamescope; clampQuality's default uses it", () => {
     const saved = window.VesktopNative;
     try {
