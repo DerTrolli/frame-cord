@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 22:43:06 +0000
+Subject: [PATCH] Frame Cord: move the old 480p stream default to 720p once
+
+Opening the picker stores the default, so 720p by default reached only new users. A stored 480p30
+becomes 720p30 the first time this version starts on the Frame. A 480p picked later stays, and so
+does 480p60, which somebody chose by hand.
+---
+ src/renderer/frame/sources.ts            | 15 +++++++++++++++
+ src/renderer/patches/screenShareFixes.ts |  4 +++-
+ src/renderer/settings.ts                 |  2 ++
+ 3 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
+index 77f6ea4..e4221ef 100644
+--- a/src/renderer/frame/sources.ts
++++ b/src/renderer/frame/sources.ts
+@@ -39,6 +39,21 @@ export const streamResolutionLabels = (frame = isFrame()) => (frame ? ["480", "7
+ export const streamFps = (frame = isFrame()) => (frame ? FRAME_FPS : VESKTOP_FPS);
+ export const defaultQuality = (frame = isFrame()) => (frame ? DEFAULT_QUALITY : VESKTOP_DEFAULT_QUALITY);
+ 
++/**
++ * Opening the picker stores the default as if it had been chosen, so the new default would only
++ * reach new users. Move the old default (480p30) to 720p once; a 480p picked after that stays, and
++ * so does 480p60, which somebody chose by hand.
++ */
++export function moveOldDefault(
++    state: { screenshareQuality?: { resolution: string; frameRate: string }; frameDefault720?: boolean },
++    frame = isFrame()
++) {
++    if (!frame || state.frameDefault720) return;
++    state.frameDefault720 = true;
++    const q = state.screenshareQuality;
++    if (q?.resolution === "480" && q.frameRate === "30") state.screenshareQuality = { ...DEFAULT_QUALITY };
++}
++
+ /**
+  * Clamp any resolution (height, 0 = source) and frame rate to the Frame's options.
+  * Off the Frame nothing is clamped (Vesktop's behaviour).
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index eab4bce..34e8bbd 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -9,7 +9,7 @@ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+-import { clampQuality, defaultQuality, isFrame } from "renderer/frame/sources";
++import { clampQuality, defaultQuality, isFrame, moveOldDefault } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+@@ -20,6 +20,8 @@ const logger = new Logger("VesktopStreamFixes");
+ 
+ const PRESET_CUSTOM = 3;
+ 
++moveOldDefault(State.store);
++
+ // resolution 0 means source resolution
+ function getStreamQuality() {
+     const { resolution = defaultQuality().resolution, frameRate = defaultQuality().frameRate } =
+diff --git a/src/renderer/settings.ts b/src/renderer/settings.ts
+index 0d496b1..cff47d0 100644
+--- a/src/renderer/settings.ts
++++ b/src/renderer/settings.ts
+@@ -39,6 +39,8 @@ interface TState {
+         resolution: string;
+         frameRate: string;
+     };
++    /** Frame Cord: the old 480p default was moved to 720p (see moveOldDefault) */
++    frameDefault720?: boolean;
+ }
+ 
+ const stateKey = "VesktopState";
