@@ -17,13 +17,13 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | # | Task | After | Needs | State |
 | --- | --- | --- | --- | --- |
 | 1 | Prepare: helper never starts SteamVR and survives its restarts, in-game probe, corrected `stream-cost.py`, bump job, this plan | | Owner: merge. Publishes nothing | Built, offline tests pass |
-| 2 | Merge [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) as it is (window rules, not compiled into anything) | 1 | Owner: merge. Publishes nothing | Ready, merges cleanly |
+| 2 | Merge [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules, not compiled into anything) | 1 | Owner: merge. Publishes nothing | **Ready.** The review's fixes are in |
 | 3 | **Headset session A**, nobody wears it: encoder picture, colours, 60 fps, keyframe control, framecorder trial | 1 | Headset, owner's go-ahead, a session on the owner's PC | Prepared |
 | 4 | **Headset session B**, worn once: buttons and laser during a game | 1 | Headset, owner wears it | Prepared |
-| 5 | Split [PR 4](https://github.com/DerTrolli/frame-cord/pull/4). Installer part: installer, `get.sh` fix, templates, notices. First fix what blocks it ([list](#what-has-to-change-in-pr-4)) | 1 | Owner: may we push to that branch; merge. **`tools/install.sh` reaches headsets on merge** | To do |
-| 6 | PR 4, app part: welcome screen, helper start fix. Without the 480p battery cap | 5 | Owner: choice 2 | To do, small |
+| 5 | Merge [PR 4](https://github.com/DerTrolli/frame-cord/pull/4): installer and launcher now, welcome screen and helper start fix with the next version | 1 | Owner: merge, choice 2. **`tools/install.sh` reaches headsets on merge** | **Ready for the owner.** Fixes are in, offline tests pass. Best after one run over SSH in a temporary home folder on the headset (can go with session A) |
+| 6 | (Now part of 5) | | | |
 | 7 | Move to Vesktop 1.7.3 (security fixes, Electron 45.8.2) | 1 | Owner: choice 3 | Tried: 3 of 34 patches need a small edit, our tests pass. Upstream's own checks and an ARM64 build have not run |
-| 8 | [PR 9](https://github.com/DerTrolli/frame-cord/pull/9): padding (0036), 720p default (0035), plus two new patches: right colours, and moving a stored 480p to 720p once | 3 | Headset result | 0035 and 0036 built, the other two to do |
+| 8 | [PR 9](https://github.com/DerTrolli/frame-cord/pull/9): 720p default (0035), padding (0036), right colours (0037), a stored 480p moves to 720p once (0038) | 3 | Headset result, choice 4 | Built, offline tests pass |
 | 9 | One release with 5 to 8, one test round on the headset | 5, 6, 7, 8 | Owner: merge and release | |
 | 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | 2, 4 | | Rules built, wiring to do |
 | 11 | Window, app side (patch 0040, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 6, 10 | | To do |
@@ -35,30 +35,30 @@ Tasks 2, 5, 6 and 7 do not wait for the headset. Task 10 can start on everything
 
 ### How the drafts get to `main`
 
-All drafts were merged in a scratch copy on Dec 23: every patch applies and our tests pass ([STATUS](STATUS.md#code-that-is-not-on-main)). Order: this pull request, PR 8, PR 4 (installer, then app), Vesktop 1.7.3, PR 9.
+All drafts are up to date with `main` since Dec 23, and all of them merged together pass our tests ([STATUS](STATUS.md#code-that-is-not-on-main)). Order: this pull request, PR 8, PR 4, Vesktop 1.7.3, PR 9. In this order they merge without conflicts.
 
-- **Patch numbers:** `main` ends at 0030. PR 4 drops its own 0030 (the cap) and keeps 0031 and 0032, PR 9 keeps 0035 and 0036, the two new stream patches take 0037 and 0038, the window takes 0040.
-- **Conflicts:** PR 4 only in README, `app/VERSION`, DECISIONS and STATUS (keep `main`'s text, add its new lines). PR 8 and PR 9 merge cleanly, but PR 9's `tools/stream-cost.py` gives way to the corrected one from this pull request.
-- `app/VERSION` changes only in the release step, so nothing is published early.
+- **Patch numbers:** `main` ends at 0030. PR 4 has 0031 and 0032, PR 9 has 0035 to 0038, the window takes 0040.
+- **Two choices are built as commits of their own**, so that a "no" is one revert: the 480p limit on battery taken out of PR 4 (choice 2), and patch 0038 in PR 9 (choice 4).
+- `app/VERSION` changes only in the release step, so nothing is published early. That also makes a split of PR 4 unnecessary: on merge only the installer and launcher go out, the app part waits for the next version.
 
-### What has to change in PR 4
+### What was fixed in PR 4
 
-1. `install.sh --check` can put lines from Discord's page into a report that people post publicly. Its filter looks for `CONSOLE(`, but Electron 45 writes `INFO:CONSOLE:1]`. Pass only our own lines, then redact them. The same filter in `try-vesktop.sh` has the same hole.
-2. The redaction misses e-mail addresses, MAC addresses with underscores, tokens and invite links.
-3. With the overlay on, a crashed app is not started again and the camera feed is not restored: the helper that is still closing counts as another running Frame Cord (`tools/install.sh`, three places).
-4. The Restart button gives the app a lower priority each time (nice 5, 10, 15, 19), also in `install.sh`.
-5. `get.sh` hides a failed download (missing `pipefail`).
-6. README says more than was tested ("tried on a real Steam Frame before merge", "Works").
-7. The changelog lists work under frame.24 that never shipped.
+1. `install.sh --check` could put lines from Discord's page into a report that people post publicly. Its filter looked for `CONSOLE(`, but Electron 45 writes `INFO:CONSOLE:1]`. Now only our own and Chromium's own lines pass, and they are redacted. A page line that only starts like ours is recognised by its source. Same in `try-vesktop.sh`.
+2. The redaction missed e-mail addresses, MAC addresses with underscores, tokens and invite links.
+3. With the overlay on, a crashed app was not started again and the camera feed was not restored: the helper that was still closing counted as another running Frame Cord. The launcher now waits for that helper, at most about 5 s.
+4. The Restart button gave the app a lower priority each time (nice 5, 10, 15, 19).
+5. `get.sh` could accept an archive with links in it, which it means to refuse.
+6. README said more than was tested.
+7. The changelog listed work under frame.24 that never shipped with it.
 
 ### Open choices for the owner
 
 | # | Choice | Recommendation |
 | --- | --- | --- |
-| 1 | May we push the fixes and rebases above to the branches of PR 4, 8 and 9? | Yes |
-| 2 | Drop PR 4's 480p30 limit for streams on battery? | Yes. 480p saves next to nothing, and without the padding fix it would move battery users onto the picture that is probably garbled |
+| 1 | May we push the fixes and rebases to the branches of PR 4, 8 and 9? | **Decided Dec 23: yes, done** |
+| 2 | Drop PR 4's 480p30 limit for streams on battery? (Prepared that way, one revert puts it back) | Yes. 480p saves next to nothing, and without the padding fix it would move battery users onto the picture that is probably garbled |
 | 3 | Move to Vesktop 1.7.3 with the next release? | Yes, it hardens the app's permission checks |
-| 4 | People who already have 480p stored: switch them to 720p once? | Yes, otherwise the new default reaches only new users. A later choice of 480p stays |
+| 4 | People who already have 480p stored: switch them to 720p once? (Prepared that way, one revert takes it out) | Yes, otherwise the new default reaches only new users. A later choice of 480p stays |
 | 5 | Pin and Block input after a restart | Off |
 | 6 | Starting size of the window | 1.0 m wide, 1.2 m away, then decide in the headset |
 | 7 | Close [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) (replaced by STATUS) | Yes |
@@ -68,9 +68,9 @@ All drafts were merged in a scratch copy on Dec 23: every patch applies and our 
 
 Full document with sources, commands and the ranked to-do list: [PERFORMANCE.md](PERFORMANCE.md).
 
-- There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 would add a 480p30 cap for streams started on battery; the research argues against it. **Open choice for the owner.**
+- There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 had a 480p30 limit for streams started on battery; the research argues against it, so it is taken out there. **Open choice for the owner.**
 - 720p costs about what 480p does (the source is always 1080p, same bitrate at 30 fps), so 720p30 should be the default (patch 0035, built).
-- **Hardware Go Live has had wrong colours all along** (found Dec 23 by running the same filter here): pure red arrives as a darker red, green and blue shift, only grey is right. One more filter word fixes it ([details](PERFORMANCE.md#wrong-colours)).
+- **Hardware Go Live has had wrong colours all along** (found Dec 23 by running the same filter here): pure red arrives as a darker red, green and blue shift, only grey is right. One more filter word fixes it (patch 0037, built) ([details](PERFORMANCE.md#wrong-colours)).
 - The biggest known saving is another capture path: SteamVR's picture straight from the GPU to the encoder, reusing code from framecorder (MIT) in a helper of our own. Large job, after the trial in step 2 of the plan.
 - 1080p may be possible after padding, only as far as the Discord account allows it. Not proven.
 
