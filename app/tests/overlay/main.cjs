@@ -277,7 +277,7 @@ app.whenReady().then(async () => {
         assert(pid, "helper pid");
         await js('window.__setVoice({ mute: true, ch: "9" })');  // the new helper must be told
         const t = tex();
-        const inits = () => (mock().match(/VR_InitInternal2/g) || []).length;
+        const inits = () => (mock().match(/VR_InitInternal2 type=2/g) || []).length;
         assert(inits() === 1, "one VR_Init so far");
         process.kill(pid, "SIGKILL");
         await waitFor(() => !overlay.status().connected, 5000, "disconnected");
@@ -297,7 +297,7 @@ app.whenReady().then(async () => {
     });
 
     await test("stop: helper leaves cleanly (exit 0, safe order), socket and shared memory removed", async () => {
-        const starts = () => (mock().match(/VR_InitInternal2/g) || []).length;
+        const starts = () => (mock().match(/VR_InitInternal2 type=2/g) || []).length;
         await overlay.stop();
         assert(logs.some(l => /helper exited \(code 0, signal null\)/.test(l)), "exit code 0\n" + logs.join("\n"));
         const m = mock();

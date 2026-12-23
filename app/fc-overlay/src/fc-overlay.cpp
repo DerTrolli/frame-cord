@@ -22,8 +22,9 @@
 // JSON lines (see docs/ARCHITECTURE.md). The shared memory file layout is fixed (see HDR_* below
 // and src/main/frameOverlayCore.ts). The helper exits when the socket closes.
 // Exit codes: 0 ok (socket closed, SIGTERM, "quit", or SteamVR quit), 2 bad option, 3 VR_Init
-// failed (SteamVR not running), 4 overlay creation failed, 5 no usable Vulkan, 6 uploads stopped
+// failed (SteamVR not running; the helper never starts it), 4 overlay creation failed, 5 no usable Vulkan, 6 uploads stopped
 // after 10 consecutive SetOverlayTexture errors, 7 cannot connect to the socket.
+#include "../../vr-probe/src/vrconnect.hpp"
 #include "bar.hpp"
 #include "vkup.hpp"
 
@@ -429,8 +430,8 @@ int main(int argc, char **argv) {
     }
 
     vr::EVRInitError ierr = vr::VRInitError_None;
-    vr::IVRSystem *sys = vr::VR_Init(&ierr, vr::VRApplication_Overlay);
-    if (!sys || ierr != vr::VRInitError_None) {
+    vr::IVRSystem *sys = connect_to_running_steamvr(ierr);  // never starts SteamVR
+    if (!sys) {
         logf("VR_Init failed: %s (%s)", vr::VR_GetVRInitErrorAsSymbol(ierr), vr::VR_GetVRInitErrorAsEnglishDescription(ierr));
         sock.send_line("{\"t\":\"error\",\"code\":3,\"msg\":\"VR_Init failed\"}");
         return 3;

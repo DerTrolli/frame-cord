@@ -11,6 +11,8 @@
 // SetOverlayTexture records type, handle, format and size; $OPENVR_MOCK_TEXTURE_ERROR=<code> makes it return
 // that EVROverlayError. A "TOTAL ..." line with the call counts is written at VR_ShutdownInternal.
 // $OPENVR_MOCK_INITFAIL=1 makes VR_InitInternal2 fail with VRInitError_Init_NoServerForBackgroundApp.
+// $OPENVR_MOCK_NOSERVER=1: SteamVR does not run. A background app gets that same error; any other app type starts the
+// server, as openvr.h allows, which is recorded as "SERVER STARTED" (a test failure for everything we ship).
 // $OPENVR_MOCK_HANDS=1 (for fc-input-probe): two hand devices with poses, controller types and legacy state, plus an
 // IVRInput whose left skeleton curls into a fist (see FakeInput). Without it no tracked device exists and IVRInput is absent.
 //
@@ -51,6 +53,7 @@ namespace {
 std::recursive_mutex g_mu;
 FILE *g_log = nullptr;
 bool g_inited = false;
+EVRApplicationType g_type = VRApplication_Other;
 
 bool hands_mode() { return getenv("OPENVR_MOCK_HANDS") != nullptr; }
 
@@ -516,6 +519,14 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
         *e = VRInitError_Init_NoServerForBackgroundApp;
         return 0;
     }
+    if (getenv("OPENVR_MOCK_NOSERVER")) {
+        if (t == VRApplication_Background) {
+            *e = VRInitError_Init_NoServerForBackgroundApp;
+            return 0;
+        }
+        rec("SERVER STARTED by application type %d", (int)t);
+    }
+    g_type = t;
     g_inited = true;
     g_fc_dash = 0;
     g_fc_visible = false;
@@ -524,6 +535,11 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
     return 42;
 }
 VR_INTERFACE void VR_CALLTYPE VR_ShutdownInternal() {
+    if (g_type == VRApplication_Background) {  // the "does SteamVR run?" check before the real connection
+        rec("background check disconnected");
+        g_inited = false;
+        return;
+    }
     rec("VR_ShutdownInternal");
     rec("TOTAL SetOverlayTexture=%d errors=%d ClearOverlayTexture=%d SetOverlayRaw=%d", g_tex_calls, g_tex_errors, g_clear_calls, g_raw_calls);
     g_inited = false;

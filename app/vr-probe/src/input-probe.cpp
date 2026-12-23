@@ -11,8 +11,8 @@
 // after --seconds (default 60, at most 600), on SIGINT/SIGTERM or on VREvent_Quit.
 //
 //   fc-input-probe [--seconds N] [--hz N] [--log FILE]
-// Exit codes: 0 ok, 2 bad option, 3 VR_Init failed.
-#include <openvr.h>
+// Exit codes: 0 ok, 2 bad option, 3 VR_Init failed (SteamVR does not run; this never starts it).
+#include "vrconnect.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -188,8 +188,8 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
 
     vr::EVRInitError ierr = vr::VRInitError_None;
-    vr::IVRSystem *sys = vr::VR_Init(&ierr, vr::VRApplication_Overlay);
-    if (!sys || ierr != vr::VRInitError_None) {
+    vr::IVRSystem *sys = connect_to_running_steamvr(ierr);
+    if (!sys) {
         logf("VR_Init failed: %s (%s)", vr::VR_GetVRInitErrorAsSymbol(ierr), vr::VR_GetVRInitErrorAsEnglishDescription(ierr));
         return 3;
     }

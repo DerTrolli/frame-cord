@@ -138,6 +138,13 @@ OPENVR_MOCK_INITFAIL=1 "$probe" --seconds 2 >"$work/out4.txt" 2>&1
 rc=$?
 [ "$rc" -eq 3 ] && ok "exit code 3 when VR_Init fails" || bad "exit code $rc when VR_Init fails"
 has "$work/out4.txt" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp' "VR_Init error reported"
+for t in vr-probe fc-input-probe; do
+    : >"$m"
+    OPENVR_MOCK_NOSERVER=1 "$work/b/bin/$t" --seconds 2 >"$work/noserver.txt" 2>&1
+    rc=$?
+    [ "$rc" -eq 3 ] && ok "$t: exit code 3 when SteamVR does not run" || bad "$t: exit code $rc when SteamVR does not run"
+    hasnt "$m" 'SERVER STARTED' "$t: does not start SteamVR"
+done
 "$probe" --bogus >/dev/null 2>&1
 [ "$?" -eq 2 ] && ok "exit code 2 for a bad option" || bad "exit code for a bad option"
 hasnt "$work/out4.txt" 'SUMMARY' "no summary without VR"

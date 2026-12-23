@@ -180,6 +180,13 @@ test("failure paths: VR_Init fails (3), no Vulkan (5), no socket (7), bad option
         eq((await s.exited).code, 3, "VR_Init failure exit code");
         await s.msg(m => m.t === "error" && m.code === 3, "error message to Electron");
     } finally { await s.close(); }
+    // SteamVR does not run: the helper must leave without starting its server (stuck passthrough, STATUS known bug 9)
+    s = await session("noserver", { env: { OPENVR_MOCK_NOSERVER: "1" } });
+    try {
+        eq((await Promise.race([s.exited, sleep(5000).then(() => ({ code: "still running" }))])).code, 3, "exit code without SteamVR");
+        await s.msg(m => m.t === "error" && m.code === 3, "error message to Electron without SteamVR");
+        assert(!/SERVER STARTED|VR_InitInternal2 type=2/.test(s.mocklog()), "SteamVR was started\n" + s.mocklog());
+    } finally { await s.close(); }
     s = await session("novk", { env: { VK_DRIVER_FILES: "/nonexistent", VK_ICD_FILENAMES: "/nonexistent" } });
     try {
         eq((await s.exited).code, 5, "no Vulkan exit code");
