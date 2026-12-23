@@ -5,6 +5,7 @@ Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<
 ## 1.7.2-frame.25 (not released yet)
 - Welcome screen: Frame Cord's own first screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
 - Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
+- SteamVR tab: letters typed quickly no longer overtake Enter or Backspace (patch 0033).
 - The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there. The release job is the only CI step that can write.
 
 Installer and launcher. `tools/install.sh` comes from `main` at every app start, so this part does not wait for a release:

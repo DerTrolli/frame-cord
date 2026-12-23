@@ -19,7 +19,7 @@ async function waitFor(fn, ms, what) {
     for (;;) {
         const v = await fn();
         if (v) return v;
-        if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+        if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + (typeof what === "function" ? await what() : what));
         await sleep(25);
     }
 }
@@ -158,7 +158,15 @@ app.whenReady().then(async () => {
         await sleep(500);
         assert(hides() === h0, "no HideKeyboard between two fields");
         script("char 61"); script("char 0a"); script("char 62"); script("char 63"); script("char 08");
-        await waitFor(async () => (await js("ta.value")) === "a\nb", 5000, "textarea text a, newline, b: " + (await js("JSON.stringify(ta.value)")));
+        const text = async () => "textarea text a, newline, b: " + (await js("JSON.stringify(ta.value)"));
+        await waitFor(async () => (await js("ta.value")) === "a\nb", 5000, text);
+    });
+
+    await test("keyboard: typed as fast as it goes, letters never overtake Enter or Backspace", async () => {
+        await js("ta.value = ''");
+        const rounds = 40;
+        for (let i = 0; i < rounds; i++) for (const c of ["61", "0a", "62", "63", "08"]) script("char " + c);
+        await waitFor(async () => (await js("ta.value")) === "a\nb".repeat(rounds), 15000, async () => "every letter in its place: " + (await js("JSON.stringify(ta.value)")));
     });
 
     await test("keyboard: contenteditable (Slate-like) box: multi line, aria-label, text typed, Enter is a key (sends), Backspace edits", async () => {

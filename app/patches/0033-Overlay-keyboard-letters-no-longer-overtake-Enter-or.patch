@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frame Cord build <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 23:28:58 +0000
+Subject: [PATCH] Overlay keyboard: letters no longer overtake Enter or
+ Backspace
+
+sendInputEvent returns before the page has handled the key, and insertText
+takes another way into the page. Typed quickly, or with the headset busy,
+"a", Enter, "b" became "ab", Enter. Each key now waits until the page has
+seen its keyup, or half a second if it never does.
+---
+ src/main/frameOverlay.ts | 63 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index 94dbcd9..e1664a4 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -51,6 +51,18 @@ import {
+     slotOffset
+ } from "./frameOverlayCore";
+ 
++// How the overlay learns that the page has handled a key, see pressKey()
++const KEY_WAIT_MS = 500;
++const KEY_WORLD = 1077; // any number that nobody else uses; 999 is Electron's own for preload scripts
++const WATCH_KEYUP = `
++    globalThis.keyDone = new Promise(done => {
++        // one task later: an editor may clear its box just after the key that sent the message
++        addEventListener("keyup", () => setTimeout(() => done(1), 0), { capture: true, once: true });
++        setTimeout(() => done(0), ${KEY_WAIT_MS});
++    });
++    0;
++`;
++
+ export interface FrameOverlayOptions {
+     helper: string;
+     socketPath: string;
+@@ -274,8 +286,9 @@ export class FrameOverlay {
+ 
+     /**
+      * Text from the SteamVR keyboard becomes key events and inserted text in the focused element. Typed text goes
+-     * through webContents.insertText, which is asynchronous and not ordered with sendInputEvent: each piece is
+-     * awaited, and the pieces of successive messages are queued, so that "ab", Backspace, "c" stay in order.
++     * through webContents.insertText, which is asynchronous and not ordered with sendInputEvent: each piece and
++     * each key is awaited, and the pieces of successive messages are queued, so that "ab", Backspace, "c" stay in
++     * order.
+      */
+     private typeText(text: string) {
+         this.typing = this.typing.then(() => this.typeNow(text)).catch(() => {});
+@@ -285,26 +298,44 @@ export class FrameOverlay {
+         try {
+             this.focusPage();
+             for (const op of keyOps(text)) {
+-                if (op.kind === "text") {
+-                    let t: NodeJS.Timeout | undefined;
+-                    const guard = new Promise<void>(r => (t = setTimeout(r, 1000))); // a lost insert must not stall typing
+-                    await Promise.race([this.wc.insertText(op.text), guard]);
+-                    clearTimeout(t);
+-                } else if (op.key === "Enter") {
+-                    // keyDown for handlers (Discord sends on Enter), char so that a textarea gets its newline
+-                    this.wc.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+-                    this.wc.sendInputEvent({ type: "char", keyCode: "\r" });
+-                    this.wc.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+-                } else {
+-                    this.wc.sendInputEvent({ type: "keyDown", keyCode: op.key });
+-                    this.wc.sendInputEvent({ type: "keyUp", keyCode: op.key });
+-                }
++                if (op.kind === "text") await this.within(1000, this.wc.insertText(op.text));
++                else await this.pressKey(op.key);
+             }
+         } catch (e) {
+             this.log(`keyboard input failed: ${String(e)}`);
+         }
+     }
+ 
++    /**
++     * Presses a key and waits until the page has handled it. sendInputEvent returns at once, so text typed right
++     * after Enter or Backspace could overtake the key ("ab", Enter instead of "a", Enter, "b"). The keyup is
++     * watched from a script world of our own, the page notices nothing. A key whose keyup never shows up here (it
++     * goes to another frame, or the page changes) holds up typing for KEY_WAIT_MS. The order holds as long as the
++     * page answers within about a second. While a page loads there is no waiting: scripts would only run afterwards.
++     */
++    private async pressKey(key: string) {
++        const watch = !this.wc.isLoadingMainFrame();
++        if (watch) await this.inOwnWorld(WATCH_KEYUP);
++        this.wc.sendInputEvent({ type: "keyDown", keyCode: key });
++        // keyDown for handlers (Discord sends on Enter), char so that a textarea gets its newline
++        if (key === "Enter") this.wc.sendInputEvent({ type: "char", keyCode: "\r" });
++        this.wc.sendInputEvent({ type: "keyUp", keyCode: key });
++        if (watch) await this.inOwnWorld("globalThis.keyDone");
++    }
++
++    private inOwnWorld(code: string) {
++        const done = this.wc.executeJavaScriptInIsolatedWorld(KEY_WORLD, [{ code }]).catch(() => {});
++        return this.within(KEY_WAIT_MS, done);
++    }
++
++    /** Waits for a promise, but no longer than ms: a lost answer must not stall typing. */
++    private async within(ms: number, p: Promise<unknown>) {
++        let t: NodeJS.Timeout | undefined;
++        const guard = new Promise<void>(r => (t = setTimeout(r, ms)));
++        await Promise.race([p, guard]);
++        clearTimeout(t);
++    }
++
+     /**
+      * Restart Frame Cord: the launcher stops the running instance (TERM, which runs our normal quit, so the
+      * helper leaves SteamVR in the safe order) and starts a new one, also when this process is the problem.
