@@ -292,10 +292,10 @@ test("installStreamStats: the timer runs only while a connection is active, and 
     b.connectionState = "closed"; await timers[2].f();
 });
 
-test("Go Live options: only 480/720 and 30/60, default 480p 30", () => {
+test("Go Live options: only 480/720 and 30/60, default 720p 30", () => {
     eq([...src.FRAME_RESOLUTIONS], ["480", "720"], "resolutions");
     eq([...src.FRAME_FPS], ["30", "60"], "fps");
-    eq({ ...src.DEFAULT_QUALITY }, { resolution: "480", frameRate: "30" }, "default");
+    eq({ ...src.DEFAULT_QUALITY }, { resolution: "720", frameRate: "30" }, "default");
 });
 
 test("clampQuality maps every old or Discord option onto the Frame's options", () => {
@@ -321,7 +321,7 @@ test("off the Frame: Vesktop's options, default and no clamping", () => {
     eq({ ...src.defaultQuality(false) }, { resolution: "720", frameRate: "30" }, "default 720p30");
     eq([...src.streamResolutions(true)], ["480", "720"], "Frame options");
     eq([...src.streamFps(true)], ["30", "60"], "Frame fps");
-    eq({ ...src.defaultQuality(true) }, { resolution: "480", frameRate: "30" }, "Frame default");
+    eq({ ...src.defaultQuality(true) }, { resolution: "720", frameRate: "30" }, "Frame default");
 });
 test("isFrame() follows VesktopNative.frame.isGamescope; clampQuality's default uses it", () => {
     const saved = window.VesktopNative;
