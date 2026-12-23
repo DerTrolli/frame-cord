@@ -33,9 +33,10 @@ Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY
 
 - Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
-- Order: (0) do not let the helper start SteamVR, (1) floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
+- Order: (0) do not let the helper start SteamVR, (1) a small probe on the Frame (can an overlay read the D-pad and grab button during a game?), then the floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, a clean quit and an entry in SteamVR's app list, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
+- Controls the owner decided (Dec 23): the window is open when Frame Cord starts; a double press down on the left D-pad hides and shows it; pin, corner resizing, grab button plus stick to move; X closes all of Frame Cord after asking (ending a call); Mute and Full mute on the raised left wrist, only during a call. Details and the tracked-hand equivalents are in section 2 of the document.
 - Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in.
-- **Open choice for the owner:** how to call the window in a game (recommended: buttons on the left wrist), which wrist, starting size.
+- **Still open:** see section 6 of the document (what No does to the X, whether the double press hides the wrist buttons in a call, clashes of D-pad down with games, starting size).
 
 ## The owner's wishes
 
