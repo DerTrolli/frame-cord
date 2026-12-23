@@ -15,7 +15,7 @@ app/build.sh             # the same, then builds app/out/frame-cord-<version>-ar
 
 The patches in `app/patches/` are `git format-patch` output on top of the pinned Vesktop commit (`VESKTOP_COMMIT` in `app/UPSTREAM`). To change one, work in a tree where each patch is a commit:
 
-1. Make the tree. `app/build.sh --keep /tmp/vk` leaves a patched checkout in `/tmp/vk` (patches applied and staged). Or clone Vesktop, check out `VESKTOP_COMMIT` and run `git am <repo>/app/patches/*.patch`, which gives one commit per patch.
+1. Make the tree: clone Vesktop, check out `VESKTOP_COMMIT` and run `git am <repo>/app/patches/*.patch`, which gives one commit per patch. (`app/build.sh --keep DIR` is for looking at the result only: it **deletes `DIR` first**, builds the whole package unless you add `--check`, and leaves the patches staged rather than committed, so step 4 does not work from it.)
 2. Edit the code in the tree and commit it. Put each change in the commit of the patch it belongs to (for example with `git commit --fixup` and `git rebase -i --autosquash`), or add a new commit for a new patch.
 3. Run `pnpm install` and `pnpm test` in the tree for the upstream checks.
 4. Write the patches back into the repo. This is the command we use, with `<VESKTOP_COMMIT>` from `app/UPSTREAM`:
@@ -31,13 +31,25 @@ The patches in `app/patches/` are `git format-patch` output on top of the pinned
 
 Patch commit messages: a short subject (for example "Frame Cord: headset camera on demand ..."), then a few plain lines on what and why. New source files carry the GPL-3.0-or-later header.
 
+## Changing the installer or launcher
+
+`tools/install.sh` reaches installed headsets as soon as it is on `main`: each app start fetches it from there and runs `--refresh-launcher`. The only checks on the device are `bash -n` and `--help`, and `install.sh --rollback` does not undo it. Run `tests/install.test.sh` and treat a merge like a release. If you change the launcher text inside it, raise `frame-cord-launcher-version` so the app also refreshes old launchers from the copy it ships with.
+
 ## Releasing
 
 CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>` and the version looks like `1.7.2-frame.9` (Vesktop version, then our counter).
 
+- **Do not start the `app` workflow by hand on a branch:** a manual run builds and publishes a release from that branch.
 - To release: change `app/VERSION` in your pull request (or a follow-up commit). When it reaches `main` and all checks pass, the release is built and published.
 - If you do not bump it, `main` builds and tests but publishes nothing.
 - The launcher on every Frame picks up the new release on its next start.
+
+Before you push a version bump, `app/build.sh --check` must pass locally or on the pull request, and after the merge watch both the `app` and `ci` workflows: the release appears only if `app` passes.
+
+## Rolling back
+
+- On one headset: `~/.local/share/frame-cord/install.sh --rollback` swaps to the previous version and stops the background update from installing the one you left. `install.sh` (no argument) updates again. Only two versions are kept.
+- For everyone: there is no "unpublish" step in CI. Revert the change on `main`, raise `app/VERSION` and let CI publish the fixed release; installed launchers never downgrade. The owner can delete a bad release on GitHub, which stops new installs of it but does not remove it from headsets that have it.
 
 ## Vesktop bumps
 

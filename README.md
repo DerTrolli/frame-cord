@@ -42,15 +42,20 @@ Frame Cord is not affiliated with Discord, Valve, or the Vencord/Vesktop project
 
 ## Docs
 
+Working on Frame Cord, as a person or an agent? Start with [CLAUDE.md](CLAUDE.md).
+
+- [Status](docs/STATUS.md): what works, what is untested, known bugs
+- [Roadmap](docs/ROADMAP.md)
+- [Performance research](docs/PERFORMANCE.md) and [own SteamVR window](docs/OVERLAY-WINDOW.md)
+- [The headset](docs/DEVICE.md): safety rules, testing, measurements
 - [Architecture](docs/ARCHITECTURE.md): patch queue, build and release, launcher, Go Live and the hardware encoder
 - [Testing](docs/TESTING.md): every test suite, what CI runs, what only the Frame can check
 - [Contributing](CONTRIBUTING.md): how to change a patch, release, and bump Vesktop
 - [Decisions](docs/DECISIONS.md)
-- [Status](docs/STATUS.md)
 
 ## Settings (environment variables)
 
-Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The first block is read by the installer and launcher, the second by the app.
+Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The installer and launcher read the update, restart, nice and repository settings; the app reads the rest.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -69,6 +74,11 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The fi
 | `FRAME_CORD_HWENC_SCALER` | `vulkan` | `cpu` scales on the CPU instead of the GPU |
 | `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
 | `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
+| `FRAME_CORD_PROFILE` | auto | `full` or `lite` overrides the power profile |
+| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab (experimental) |
+| `FRAME_CORD_OVERLAY_BIN`, `_SCROLL`, `_BAR_GAP` | built in | Overlay helper path, scroll pixels per step (100), call bar gap in metres (0.14) |
+| `FRAME_CORD_STOP_AFTER` | none | For tests: quit after this many seconds |
+| `FRAME_CORD_LOG` | on | `0` stops the app from setting up `app.log` itself |
 | `FRAME_CORD_SETPRIV` | `setpriv` | `setpriv` binary used to make ffmpeg die with the app |
 
 The Phase 0 scripts in `tools/` have a few more (`FRAME_CORD_REF`, `FRAME_CORD_WATCH_MIN`, `FRAME_CORD_REPORT_DIR`, `FC_EYE`, `FC_GOLIVE`); see the comments at the top of each script.

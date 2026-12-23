@@ -1,7 +1,7 @@
 # Frame Cord Lite: power-aware profiles (plan, Dec 14 2026)
 
 Goal: full Frame Cord when the Frame is plugged in, a lighter mode on battery, and less
-RAM/CPU overall. Decided with the user on Dec 14; nothing here is built yet unless marked.
+RAM/CPU overall. Decided with the user on Dec 14; since then, battery detection and the Full/Lite profile with its setting and `FRAME_CORD_PROFILE` (items 5, 6 and the detector) have been built (frame.13, patch 0018). The Lite 480p30 cap is in PR 4 and not on `main`. Treat the rest as not built.
 
 ## What the numbers say
 - Measured on the Frame: 17.2 W with Frame Cord closed, 17.6 W idle in the app, 20.0 W in a
