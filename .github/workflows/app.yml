@@ -1,6 +1,7 @@
 name: app
 # Frame Cord app = Vesktop at the pin in app/UPSTREAM + the patch queue in app/patches.
 #   push / PR touching app/**  -> app/build.sh --check (patches apply, upstream lint + types)
+#   PR                         -> also the full ARM64 build with its launch test; publishes nothing
 #   push to main touching app/** or manual run -> full build; publishes release
 #   app-v<app/VERSION> unless it already exists (bump app/VERSION to release)
 on:
@@ -49,7 +50,7 @@ jobs:
           path: ${{ runner.temp }}/frame-cord-test-tools.tar.gz
           if-no-files-found: error
   build:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
     # Read-only: this job runs upstream install scripts. Only the small release job below can write.
     permissions:
@@ -82,6 +83,8 @@ jobs:
           if-no-files-found: error
   release:
     needs: build
+    # Never from a pull request
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
