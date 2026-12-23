@@ -70,7 +70,7 @@ The rules, as tested in `window.hpp`:
   | Head turned to the wrist, off by at most | 25 degrees | 40 degrees |
 
   Height is checked first, so a wrist lower than that, for example in the lap, never shows them, even when turned to the face and looked at.
-- **X:** always there, and it does one thing: it closes the program, after asking "Are you sure you want to close Frame Cord?". It never hides or minimizes the window and does not replace the double press. Yes counts only 0.5 s after the question appears, so a double click on the X cannot answer it. No, 10 s without an answer, or a double press takes the question away. A locked window has no X, so it cannot be asked there. The window, the X and any call stay as they were.
+- **X:** there whenever the window is open and not locked, and it does one thing: it closes the program, after asking "Are you sure you want to close Frame Cord?". It never hides or minimizes the window and does not replace the double press. Yes counts only 0.5 s after the question appears, so a double click on the X cannot answer it. No, 10 s without an answer, or a double press takes the question away. The window, the X and any call then stay as they were.
 - **Closing during a call** leaves the voice channel and stops a running stream first, then quits. Not built yet, see step 2.
 - **Resize:** the shape stays the same and the opposite corner stays in place. From 0.5 to 2.6 m wide.
 - **Move:** the window stays level and turns to the head, 0.3 to 4 m away.
@@ -197,7 +197,7 @@ Record these in DECISIONS.md.
 - Block input: the pinned window then takes no clicks after the double press.
 - The grab button moves it. The stick of the same hand moves it away (forward) or closer (back).
 - Corners resize it, like Steam's windows.
-- The X is always there and only closes the program, after "Are you sure you want to close Frame Cord?". Trolli confirmed this wording and meaning separately.
+- The X only closes the program, never hides the window, and disappears only while the window is locked. It asks first: "Are you sure you want to close Frame Cord?". Trolli confirmed this wording and meaning separately.
 - After closing, it is started again from SteamVR's app list.
 - No Mute, Leave, Hide, Bigger or Smaller buttons and no move bar on the window.
 - Mute and Full mute on the left wrist, only during a call, only when the wrist is held up and turned to the face. Not from the lap. They work in every state of the window.
