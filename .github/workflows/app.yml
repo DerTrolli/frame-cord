@@ -32,6 +32,22 @@ jobs:
           npx playwright install --with-deps chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
       - run: app/build.sh --check
+      # The helper and the probes against the real ARM64 OpenVR library. Without this they were first compiled that way on
+      # main. The archive holds what the headset tests in docs/DEVICE.md need; nothing here is published as a release.
+      - name: Headset test tools
+        run: |
+          t="$RUNNER_TEMP/frame-cord-test-tools"
+          app/vr-probe/build.sh "$t"
+          app/fc-overlay/build.sh "$t"
+          cp tools/game-probe.py tools/stream-cost.py "$t/"
+          rc=0; "$t/fc-game-probe" --read legacy --seconds 1 || rc=$?
+          [ "$rc" -eq 3 ] || { echo "expected exit code 3 without SteamVR, got $rc"; exit 1; }
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/frame-cord-test-tools.tar.gz" frame-cord-test-tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-cord-test-tools
+          path: ${{ runner.temp }}/frame-cord-test-tools.tar.gz
+          if-no-files-found: error
   build:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm

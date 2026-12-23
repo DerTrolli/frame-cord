@@ -8,7 +8,7 @@
 //   3. whether legacy controller state and ButtonPress events reach an overlay app;
 //   4. where the hands are relative to the head (to tune "close to the middle of the face").
 // It draws nothing and creates no overlay. It polls at --hz (default 10, ~80 IPC calls/s) and stops
-// after --seconds (default 60, at most 600), on SIGINT/SIGTERM or on VREvent_Quit.
+// after --seconds (default 60, at most 600), on SIGINT, SIGTERM or SIGHUP or on VREvent_Quit.
 //
 //   fc-input-probe [--seconds N] [--hz N] [--log FILE]
 // Exit codes: 0 ok, 2 bad option, 3 VR_Init failed (SteamVR does not run; this never starts it).

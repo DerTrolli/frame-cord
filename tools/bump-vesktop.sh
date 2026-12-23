@@ -29,7 +29,8 @@ if [ "$latest" != "$current" ]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp/v.tgz" \
-    "https://github.com/Vencord/Vesktop/releases/download/v$latest/vesktop-$latest-arm64.tar.gz"
+    "https://github.com/Vencord/Vesktop/releases/download/v$latest/vesktop-$latest-arm64.tar.gz" \
+    || { echo "Vesktop v$latest is out, but its ARM64 file cannot be downloaded (yet)." >&2; exit 1; }
   tar -tzf "$tmp/v.tgz" "vesktop-$latest-arm64/vesktop" >/dev/null
   sha="$(sha256sum "$tmp/v.tgz" | cut -d' ' -f1)"
   sed -i "s/^VESKTOP_VERSION=.*/VESKTOP_VERSION=\"$latest\"/; s/^VESKTOP_SHA256=.*/VESKTOP_SHA256=\"$sha\"/" "$FILE"
