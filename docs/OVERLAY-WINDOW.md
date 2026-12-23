@@ -141,7 +141,7 @@ app/tests/overlay.sh <patched source dir>                # everything for the ov
 
 To look at the button rows, build `app/tests/overlay/window-test.cpp` and give it a directory. It writes each row there as a picture. `app/fc-overlay/tools/gen-labels.py` makes `labels.hpp` again after a label changes.
 
-Results on 2026-12-23: the window part passed 177 of 177 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts and the ARM64 build were not run there. They run in GitHub's checks.
+Results on 2026-12-23: the window part passed 177 of 177 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
 
 **On the Frame, over SSH, before anyone puts it on.** Announce it first, and never run it during a game.
 
