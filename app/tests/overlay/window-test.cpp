@@ -257,6 +257,22 @@ static void quitting() {
     CHECK(!q.asking && !q.yes(17.2));
 }
 
+// The POP button of the menu tab: it says what it does, and while the window is locked that is Unlock (Open::show)
+static void unlocking() {
+    strips::State s;
+    CHECK(!strcmp(strips::label(strips::POP, s), "Pop out"));
+    s.window_open = true;
+    CHECK(!strcmp(strips::label(strips::POP, s), "Put back"));
+    strips::State l = s;
+    l.locked = true;
+    CHECK(!strcmp(strips::label(strips::POP, l), "Unlock") && !(l == s));  // and the row is drawn again
+    Open o;
+    o.pin(), o.block_input(), o.double_press();
+    CHECK(o.locked && !o.controls() && !o.clicks());
+    o.show();
+    CHECK(o.window && !o.locked && o.controls() && o.clicks() && o.pinned);
+}
+
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
         {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 512}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 896}};
@@ -266,7 +282,7 @@ static void drawing(const char *dir) {
         CHECK(strips::hit(a.l, 3, 48) == strips::NONE && strips::hit(a.l, 64, 3) == strips::NONE && strips::hit(a.l, (float)a.w + 5, 48) == strips::NONE);
         for (int k = 0; k < 2; k++) {
             strips::State s;
-            s.muted = s.in_call = s.window_open = s.pinned = s.blocked = k;
+            s.muted = s.in_call = s.window_open = s.pinned = s.blocked = s.locked = k;
             for (const strips::Item &i : a.l) {  // every label exists and fits its button
                 bool found = i.id == strips::CLOSE;  // has no label
                 for (const labels::Label &b : labels::ALL) found |= !strcmp(b.text, strips::label(i.id, s)) && b.w <= i.cells * strips::CELL - 2 * strips::PAD;
@@ -313,6 +329,7 @@ int main(int argc, char **argv) {
     pushing();
     opening_and_closing();
     quitting();
+    unlocking();
     drawing(argc > 1 ? argv[1] : nullptr);
     printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);
     return failed ? 1 : 0;

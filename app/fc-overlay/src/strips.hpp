@@ -24,9 +24,9 @@ inline const char *id_name(int b) {
 }
 
 struct State {
-    bool muted = false, deafened = false, in_call = false, window_open = false, pinned = false, blocked = false;
+    bool muted = false, deafened = false, in_call = false, window_open = false, pinned = false, blocked = false, locked = false;
     bool operator==(const State &o) const {
-        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open && pinned == o.pinned && blocked == o.blocked;
+        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open && pinned == o.pinned && blocked == o.blocked && locked == o.locked;
     }
 };
 
@@ -208,7 +208,7 @@ inline const char *label(int b, const State &s) {
         case DEAFEN: return "Full mute";  // Discord's Deafen: microphone and sound off
         case LEAVE: return "Leave";
         case RESTART: return "Restart";
-        case POP: return s.window_open ? "Put back" : "Pop out";
+        case POP: return s.locked ? "Unlock" : s.window_open ? "Put back" : "Pop out";  // Unlock and Pop out: Open::show()
         case ASK: return "Are you sure you want to close Frame Cord?";
         case YES: return "Yes";
         case NO: return "No";
