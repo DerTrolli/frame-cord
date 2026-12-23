@@ -207,26 +207,32 @@ struct DoublePress {
     }
 };
 
-// What is open. A double press opens the window, or closes it unless it is pinned. The wrist buttons are for calls
-// only; closing puts them away as well, opening or joining a call brings them back. The window is open at the start.
+// What is open and what can be touched. A double press hides an unpinned window and shows it again. A pinned window
+// is locked by it instead: it stays in place without buttons and corners and cannot be moved, and with Block input it
+// takes no clicks either, so a game never loses the controllers to it. The next double press unlocks it.
+// The wrist buttons depend on the call alone.
 struct Open {
-    bool window = true, pinned = false, in_call = false, wrist_away = false;
-    bool wrist() const { return in_call && !wrist_away; }
-    void call(bool on) {
-        if (on && !in_call) wrist_away = false;
-        in_call = on;
-    }
+    bool window = true, pinned = false, block = false, locked = false, in_call = false;
+    bool wrist() const { return in_call; }  // and wrist_seen()
+    bool controls() const { return window && !locked; }  // Pin, Block input, X, corners, moving
+    bool clicks() const { return window && !(locked && block); }  // the laser may come on for the picture
     void double_press() {
-        if (!window) window = true, wrist_away = false;
-        else if (!pinned) window = false, wrist_away = true;
-        else wrist_away = !wrist_away;
+        if (!window) show();
+        else if (pinned) locked = !locked;
+        else window = false;
     }
-    void put_back() { window = pinned = false; }  // Put back in the menu tab: also for a pinned window
-    void show() { window = true, wrist_away = false; }  // Pop out in the menu tab
-    void pin() { pinned = !pinned; }
+    void pin() {
+        if (controls() && (pinned = !pinned) == false) block = false;
+    }
+    void block_input() {
+        if (controls() && pinned) block = !block;
+    }
+    void show() { window = true, locked = false; }                     // also Pop out in the menu tab: always unlocks
+    void put_back() { window = pinned = block = locked = false; }      // Put back in the menu tab
 };
 
-// The X closes all of Frame Cord, so it asks first. No, or no answer for a while, takes the question away.
+// The X closes all of Frame Cord, so it asks first. No, no answer for a while, or a double press takes the
+// question away.
 struct Quit {
     static constexpr double WAIT = 10, SETTLE = 0.5;  // a double click on the X must not land on Yes
     bool asking = false;

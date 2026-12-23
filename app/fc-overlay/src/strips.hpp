@@ -1,6 +1,6 @@
 // NOT WIRED IN YET: replaces bar.hpp when the floating window is built (docs/OVERLAY-WINDOW.md, step 1).
 //
-// The button strips Frame Cord draws itself: the call bar under the dashboard tab, Pin and X at the bottom right
+// The button strips Frame Cord draws itself: the call bar under the dashboard tab, Pin, Block input and X at the bottom right
 // of the floating window, and the wrist buttons. All are rows of 128x96 cells drawn by software into a BGRA buffer, so they keep
 // working when Electron hangs. No OpenVR in here: shapes come from signed distance functions, the labels from
 // labels.hpp. hit() turns a laser position into a button. Colours follow the Trolli Tools style sheet
@@ -17,16 +17,16 @@ namespace strips {
 
 constexpr int H = 96, CELL = 128, PAD = 8;  // PAD: between the cell edge and the button
 
-enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, PIN, CLOSE, ASK, YES, NO };
+enum Button { NONE = -1, MUTE, DEAFEN, LEAVE, RESTART, POP, PIN, BLOCK, CLOSE, ASK, YES, NO };
 inline const char *id_name(int b) {
-    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "pin", "close", "ask", "yes", "no"};
+    static const char *n[] = {"mute", "deafen", "leave", "restart", "pop", "pin", "block", "close", "ask", "yes", "no"};
     return b >= 0 && b <= NO ? n[b] : "";
 }
 
 struct State {
-    bool muted = false, deafened = false, in_call = false, window_open = false, pinned = false;
+    bool muted = false, deafened = false, in_call = false, window_open = false, pinned = false, blocked = false;
     bool operator==(const State &o) const {
-        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open && pinned == o.pinned;
+        return muted == o.muted && deafened == o.deafened && in_call == o.in_call && window_open == o.window_open && pinned == o.pinned && blocked == o.blocked;
     }
 };
 
@@ -40,8 +40,8 @@ inline Layout tab_layout(bool with_window) {
     if (with_window) l.push_back({POP, 1});
     return l;
 }
-inline Layout window_layout() { return {{PIN, 1}, {CLOSE, 1}}; }  // moving and resizing need no buttons
-// Takes the place of Pin and X after a press on X. ASK is only text.
+inline Layout window_layout() { return {{PIN, 1}, {BLOCK, 2}, {CLOSE, 1}}; }  // moving and resizing need no buttons
+// Takes the place of these after a press on X. ASK is only text.
 inline Layout confirm_layout() { return {{ASK, 5}, {YES, 1}, {NO, 1}}; }
 inline Layout wrist_layout() { return {{MUTE, 1}, {DEAFEN, 1}}; }
 inline int width(const Layout &l) {
@@ -188,6 +188,11 @@ inline void icon(Canvas &cv, int b, float cx, float cy, const State &s, uint32_t
             } else cv.line(cx - 6, cy, cx + 6, cy, 3.5f, fg);
             break;
         }
+        case BLOCK:  // a pointer, crossed out
+            cv.triangle(cx - 9, cy - 15, cx - 9, cy + 9, cx + 9, cy + 3, fg);
+            cv.line(cx - 1, cy + 3, cx + 5, cy + 14, 5, fg);
+            slash(cv, cx, cy, bg, fg);
+            break;
         case PIN:  // a drawing pin: head, body, plate, needle
             cv.round_rect(cx - 9, cy - 17, 18, 5, 2, fg);
             cv.round_rect(cx - 6, cy - 14, 12, 15, 2, fg);
@@ -208,6 +213,7 @@ inline const char *label(int b, const State &s) {
         case YES: return "Yes";
         case NO: return "No";
         case PIN: return s.pinned ? "Pinned" : "Pin";
+        case BLOCK: return "Block input";
         case CLOSE: return "";  // the cross says it
     }
     return "";
@@ -220,7 +226,8 @@ inline void render(Canvas &cv, const Layout &l, const State &s, int hover, int p
     for (const Item &i : l) {
         const int b = i.id;
         const float w = (float)(i.cells * CELL), x = x0 + PAD, y = PAD, bw = w - 2 * PAD, bh = H - 2 * PAD;
-        const bool warn = (b == MUTE && s.muted) || (b == DEAFEN && s.deafened) || (b == LEAVE && s.in_call) || (b == PIN && s.pinned), dim = b == LEAVE && !s.in_call;
+        const bool warn = (b == MUTE && s.muted) || (b == DEAFEN && s.deafened) || (b == LEAVE && s.in_call) || (b == PIN && s.pinned) || (b == BLOCK && s.blocked && s.pinned),
+                   dim = (b == LEAVE && !s.in_call) || (b == BLOCK && !s.pinned);  // only a pinned window can be blocked
         const uint32_t bg = dim || pressed == b ? PANEL : hover == b ? LINE : CARD, fg = dim ? DIM : warn ? ACCENT : TEXT;
         if (b == ASK) {
             cv.text(label(b, s), x0 + w / 2, (H - labels::H) / 2, TEXT);

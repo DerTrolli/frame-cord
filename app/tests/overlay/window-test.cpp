@@ -196,36 +196,51 @@ static void opening_and_closing() {
     CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7}, 4) == 1);                      // three are not two double presses
     CHECK(presses({1, 1.1, 1.3, 1.4, 1.6, 1.7, 1.9, 2.0}, 4) == 2);
     Open o;
-    CHECK(o.window && !o.wrist());  // open when Frame Cord starts
+    CHECK(o.window && o.controls() && o.clicks() && !o.wrist());  // open when Frame Cord starts
     o.double_press();
-    CHECK(!o.window);
+    CHECK(!o.window && !o.controls() && !o.clicks());
     o.double_press();
-    CHECK(o.window && !o.wrist());  // no call: no wrist buttons
-    o.double_press();
-    CHECK(!o.window);
-    o.call(true);
-    CHECK(o.wrist() && !o.window);
-    o.double_press();
-    CHECK(o.window && o.wrist());  // in a call the first double press opens the window, it does not close the wrist
-    o.double_press();
-    CHECK(!o.window && !o.wrist());
-    o.double_press();
-    CHECK(o.window && o.wrist());
+    CHECK(o.window && o.controls() && o.clicks());
+    o.block_input();
+    CHECK(!o.block);  // needs a pin
     o.pin();
+    CHECK(o.pinned && o.controls() && o.clicks());  // pinned alone changes nothing
     o.double_press();
-    CHECK(o.window && !o.wrist());  // pinned: it stays, the rest goes
+    CHECK(o.window && !o.controls() && o.clicks());  // locked: stays, no buttons, Discord still works
+    o.pin(), o.block_input();
+    CHECK(o.pinned && !o.block);  // the buttons are gone, nothing can press them
     o.double_press();
-    CHECK(o.window && o.wrist());
-    o.put_back();
-    CHECK(!o.window && !o.pinned && o.wrist());  // Put back works on a pinned one too
+    CHECK(o.controls() && o.pinned);
+    o.block_input();
+    CHECK(o.block && o.clicks());  // takes effect only when locked
+    o.double_press();
+    CHECK(o.window && !o.controls() && !o.clicks());  // out of the game's way
+    o.double_press();
+    CHECK(o.controls() && o.clicks() && o.block);  // the choice is kept for the next lock
+    o.double_press();
     o.show();
+    CHECK(o.controls());  // Pop out in the menu unlocks, if the double press cannot
+    o.pin();
+    CHECK(!o.pinned && !o.block);
     o.double_press();
-    CHECK(!o.window && !o.wrist());
-    o.call(true);
-    CHECK(!o.wrist());  // still the same call
-    o.call(false);
-    o.call(true);
-    CHECK(o.wrist());
+    CHECK(!o.window);
+    // whatever is pressed: hidden is never locked, only pinned is locked, the wrist follows the call alone
+    unsigned r = 1;
+    for (int i = 0; i < 5000; i++) {
+        r = r * 1103515245u + 12345u;
+        const unsigned k = (r >> 16) % 7;
+        const Open was = o;
+        if (k == 0 || k == 1) o.double_press();
+        else if (k == 2) o.pin();
+        else if (k == 3) o.block_input();
+        else if (k == 4) o.show();
+        else if (k == 5) o.put_back();
+        else o.in_call = !o.in_call;
+        if ((o.locked && !(o.window && o.pinned)) || (o.block && !o.pinned) || o.wrist() != o.in_call || (was.pinned && k < 2 && !o.window)) {
+            CHECK(!"an impossible state");
+            break;
+        }
+    }
 }
 
 static void quitting() {
@@ -244,14 +259,14 @@ static void quitting() {
 
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
-        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 256}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 896}};
+        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 512}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 896}};
     for (auto &a : all) {
         CHECK(strips::width(a.l) == a.w);
         for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == (i.id == strips::ASK ? strips::NONE : i.id));
         CHECK(strips::hit(a.l, 3, 48) == strips::NONE && strips::hit(a.l, 64, 3) == strips::NONE && strips::hit(a.l, (float)a.w + 5, 48) == strips::NONE);
         for (int k = 0; k < 2; k++) {
             strips::State s;
-            s.muted = s.in_call = s.window_open = s.pinned = k;
+            s.muted = s.in_call = s.window_open = s.pinned = s.blocked = k;
             for (const strips::Item &i : a.l) {  // every label exists and fits its button
                 bool found = i.id == strips::CLOSE;  // has no label
                 for (const labels::Label &b : labels::ALL) found |= !strcmp(b.text, strips::label(i.id, s)) && b.w <= i.cells * strips::CELL - 2 * strips::PAD;
