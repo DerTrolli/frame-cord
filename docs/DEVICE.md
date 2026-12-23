@@ -1,0 +1,74 @@
+# The headset: safety, testing, measurements, lessons
+
+The host name, address and login for the owner's headset are deliberately not in this public repository. The owner has them in a private note; ask for it.
+
+## Safety rules (owner's, not optional)
+
+1. **One user of the headset at a time.** Another project (hand tracking) installs and tests on the same Frame. Check before you install, restart SteamVR or start a test.
+2. **Offline first.** Builds, automated tests and the installer tests pass before anything goes to the device.
+3. **Smoke test over SSH before the owner does anything.** Headless, time-boxed, checks that SteamVR's compositor still runs afterwards.
+4. **Never push and activate on a live headset.** Announce each test, limit it (about 30 s where it can be), and make it switch itself off. Stop a test with `FRAME_CORD_STOP_AFTER=<seconds>` in the launcher's environment. Do not wrap the launcher in `timeout`: it signals the whole process group and produces crash dumps (`timeout -s TERM` on a plain ffmpeg or probe run is fine).
+5. **Say "start test" before the owner tests anything**, then give one precise instruction and wait for "ready". No timers to race.
+6. **Warn before interrupting a game**, and do not run heavy jobs while the headset is worn (head tracking has died under load).
+7. **Never `SetOverlayRaw`.** On SteamVR 2.19.5 repeated calls failed with error 23 after about 9 s and `vrcompositor` died with SIGBUS after the client left.
+8. The headset suspends a few minutes after it is taken off, which interrupts installs. Ask the owner to press the power button once and leave it on the desk, then install right away.
+
+## Access
+
+The owner authorized installs, updates, script runs, restarts and log pulls over SSH. Ask only for in-headset steps. A cloud session cannot reach the headset; a session on the owner's PC can.
+
+## Looking at a device
+
+```bash
+~/.local/share/frame-cord/install.sh --version   # only on frame.25 or later; not on main
+readlink ~/.local/share/frame-cord/app/current    # installed version, any release
+tail -n 60 ~/.local/share/frame-cord/app.log      # app log, the last 5 runs are app.log.1..5
+tail -n 40 ~/.local/share/frame-cord/launcher.log
+coredumpctl list --since today                    # crashes
+pgrep -x vrcompositor                             # same PID before and after a test
+```
+
+`tools/perf-check.sh` (read-only) records CPU, GPU clock and temperature while you play, stream at 720p and 480p, and stop. See [TESTING.md](TESTING.md).
+
+An SSH shell has no display. Frame Cord started without `DISPLAY` and `WAYLAND_DISPLAY` still came up in a smoke test (Dec 20), but it did not draw on any screen you can see. Start what the owner should see from Konsole in VR.
+
+## Device facts
+
+- SteamOS 3 (Arch based), ARM64, Snapdragon 8 Gen 3, Adreno 750 (Turnip), 16 GB RAM. SteamVR runtime 2.19.5 and kernel 7.2 as seen Dec 13 to 14; updates will change them.
+- The in-headset desktop (KDE) is a session nested inside gamescope. Frame Cord runs in the gamescope session, so it cannot capture that desktop's windows through gamescope.
+- Gamescope's PipeWire video node carries only the flat 2D output, never the VR view. The VR view is on the SteamVR virtual camera (`steamvr-v4l2cam`, usually `/dev/video99`, 1920x1080 RGB).
+- PipeWire with pulse; default sink and source are loopback devices over the built-in speakers and mic. `echo_cancel_source` and `ns_source` exist.
+- Each app's audio goes through its own `spatialize_filter_chain`. venmic can link the raw app node, which gives clean stereo.
+- Hardware codec: `qcom_iris` V4L2 M2M. ffmpeg has `h264_v4l2m2m`. HEVC encoding crashed ffmpeg in userspace; there is no AV1 hardware encoder.
+- Chromium cannot use that encoder on Linux, hence the ffmpeg path.
+- Chromium's GPU acceleration does come on, but late: the first `gpu` log line says software, the `gpu-late` line 15 s later shows compositing and raster enabled. `video_encode` stays software.
+- Desktop apps are pinned to 5 cores.
+- The launcher's environment needs `XDG_CURRENT_DESKTOP=gamescope` for the Frame behaviour; launcher v5 fills it in from SSH.
+
+## Measurements
+
+Each line is one run on one day unless it says otherwise. None of them measures the game's frame time.
+
+| What | Result | When, build |
+| --- | --- | --- |
+| Power, Frame Cord closed / idle / call + 720p30 hardware stream | 17.2 W / 17.6 W / 20.0 W | Dec 14 |
+| Go Live 720p30, Beat Saber, software encode | Frame Cord about 111 % of a core, about 20 fps reached, CPU to 88 °C within a minute | Dec 14, frame.3/4 |
+| Same with hardware encode | about 68 % (app 57 % + ffmpeg 11 %), hottest zone avg 91 °C against 94 | Dec 14, frame.6, a different song |
+| Renderer process while streaming | about 53 % of a core: the largest remaining cost, not yet profiled | Dec 14, frame.6 |
+| Encode pipeline alone, 720p30 2.5 Mbit, Vulkan scaler / CPU scaler | ffmpeg 7 % / 22 % of a core | Dec 20, no game |
+| Same while playing Beat Saber, two runs | no stutter noticed; GPU clock stayed at its 903 MHz maximum (one dip to 834); SoC 2 to 5 °C warmer with either scaler | Dec 20 |
+| SteamVR camera feed running unused | about 14 % of a core (why it is stopped when idle) | Dec 14 |
+| Memory | about 840 MB on the device with about 4 GB free; the lean flags saved nothing measurable (about 595 MB at login in CI with and without) | Dec 13 to 14 |
+| Overlay texture submit (`fc-overlay` smoke, 97 calls) | 0.29 ms average, 0.77 ms p95; upload 1.2 ms average | Dec 14, frame.18 |
+
+## Lessons
+
+- `SetOverlayRaw` crashes the compositor (above). `vr-probe` measured Vulkan submits at 0.09 ms with no errors.
+- `vrcompositor` has dumped core on many SteamVR restarts since Dec 13, also before the overlay work. It looks like a Valve bug triggered by other SteamVR devices, but that is not proven. Compare coredump times with your test before blaming Frame Cord.
+- A head-locked panel was wrong: the call bar followed the head whenever the panel pose was unknown. It now stays hidden instead (frame.21).
+- Electron's battery events do not work on Linux; power state comes from `/sys/class/power_supply`.
+- An older app instance makes a new one quit at once. The launcher stops the old one first.
+- The perf script's redaction once turned the word "frame" into "<host>". Read logs with that in mind.
+- The hardware encoder through ffmpeg sheared frames for a camera width of 1056, which is not a multiple of 128. 1280x720 works. The default 480p stream is 854x480, which is not aligned either and **has no recorded headset test**: see [STATUS](STATUS.md#known-bugs-and-risks).
+- `fc-input-probe` run headless (hands not connected) could not read finger curls (IVRInput error 13). It has to be run while the headset is worn and hands are tracked before a gesture design is chosen.
+- A CI release only happens if the whole `app` build passes. CI's `shellcheck` can be stricter than a local one; watch both the `app` and `ci` workflows.

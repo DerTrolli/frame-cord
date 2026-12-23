@@ -42,11 +42,15 @@ Frame Cord is not affiliated with Discord, Valve, or the Vencord/Vesktop project
 
 ## Docs
 
+Working on Frame Cord, as a person or an agent? Start with [CLAUDE.md](CLAUDE.md).
+
+- [Status](docs/STATUS.md): what works, what is untested, known bugs
+- [Roadmap](docs/ROADMAP.md)
+- [The headset](docs/DEVICE.md): safety rules, testing, measurements
 - [Architecture](docs/ARCHITECTURE.md): patch queue, build and release, launcher, Go Live and the hardware encoder
 - [Testing](docs/TESTING.md): every test suite, what CI runs, what only the Frame can check
 - [Contributing](CONTRIBUTING.md): how to change a patch, release, and bump Vesktop
 - [Decisions](docs/DECISIONS.md)
-- [Status](docs/STATUS.md)
 
 ## Settings (environment variables)
 

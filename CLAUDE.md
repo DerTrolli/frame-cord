@@ -1,0 +1,34 @@
+# Frame Cord: start here
+
+Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voice calls and Go Live of the game you are playing, with no PC. It is Vesktop (pinned) plus a patch queue, a SteamVR overlay helper in C++, and a bash installer and launcher. The repository is public.
+
+## Read in this order
+
+1. [docs/STATUS.md](docs/STATUS.md): where the project stands today, what is released, what is untested, open pull requests, known bugs.
+2. [docs/ROADMAP.md](docs/ROADMAP.md): what comes next, the owner's wishes, what was rejected and why.
+3. [docs/WORKING-RULES.md](docs/WORKING-RULES.md): the owner's standing rules. They apply to every change.
+4. [docs/DEVICE.md](docs/DEVICE.md): **read before anything touches a headset.** Safety rules, how to test, measurements and lessons.
+5. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
+
+## Five things that will hurt if you miss them
+
+1. **Merging to `main` can publish a release.** A change under `app/**` on `main` builds and tests, and if `app/VERSION` names a version with no release yet, CI publishes it. Every installed launcher picks it up on its next start. Only the owner decides to merge a version bump.
+2. **Never call `SetOverlayRaw` on the Frame.** It crashed SteamVR's compositor. Use Vulkan textures (`SetOverlayTexture`).
+3. **No headset test without the smoke check first.** Build and automated tests pass, then a headless smoke over SSH, then an announced, time-limited test that switches itself off. Only then does the owner get one in-headset step. See [docs/DEVICE.md](docs/DEVICE.md).
+4. **One chat at a time on the headset.** The hand-tracking project uses the same device. Before you install, restart or test, make sure no other session is using it; ask the owner if you cannot tell.
+5. **Never invent a status or a number.** Say "not verified" where you have not checked.
+
+## Commands
+
+```bash
+app/build.sh --check          # patches apply, upstream lint and types, our tests
+tests/install.test.sh         # installer against a fake GitHub
+shellcheck -S warning tools/*.sh tests/*.sh app/*.sh app/tests/*.sh app/vr-probe/*.sh app/fc-overlay/*.sh
+bash tools/check-sync.sh
+```
+
+What these need installed is in [docs/TESTING.md](docs/TESTING.md). If one of them cannot run where you are, say so and rely on CI for that part.
+
+## Keep these true
+
+Update STATUS, ROADMAP, DECISIONS and CHANGELOG-type notes in the same pull request as the change that makes them stale. A new session knows only what is in this repository.

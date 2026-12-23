@@ -77,6 +77,10 @@ The launcher runs the app (with `nice`, default 5, so the game wins CPU) and wat
 
 If the app stopped the SteamVR camera feed (see below), it leaves the file `~/.local/share/frame-cord/camera-stopped`. When the launcher exits and no instance is running, it starts the feed again. This covers crashes and kills.
 
+## Quitting
+
+On TERM, INT or HUP the app quits the normal way (patch 0030), so the camera restore and ffmpeg cleanup run, with a forced exit after 8 s. At start it logs a `start env:` line with the display variables, to diagnose start failures.
+
 ## Headset view Go Live
 
 On the Steam Frame, Chromium can only capture the flat gamescope desktop, never the VR game. SteamVR publishes the headset view as a V4L2 camera named "SteamVR" (`steamvr-v4l2cam`, usually `/dev/video99`). Frame Cord offers that camera as a screen share source.

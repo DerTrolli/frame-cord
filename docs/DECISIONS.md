@@ -1,17 +1,17 @@
 # Decisions
 
-One line each, with the reason. Every agent reads this before working.
+One line each, with the reason. Every agent reads this before working. Later rows win over earlier ones; ideas that were dropped are also listed in [ROADMAP.md](ROADMAP.md#rejected-or-replaced-with-the-reason).
 
 | Date | Decision | Why |
 | --- | --- | --- |
-| 2026-12-13 | Use Vesktop ARM64 unmodified as the Discord client; no fork | Active, GPL-3.0, ARM64 AppImage, Wayland screenshare with sound already works |
+| 2026-12-13 | (Replaced the same day, see "our own app" below) Use Vesktop ARM64 unmodified as the Discord client; no fork | Active, GPL-3.0, ARM64 AppImage, Wayland screenshare with sound already works |
 | 2026-12-13 | Study Necrosiak/Steamcord's gamescope portal shim; reuse only if its license allows | Closest prior art for Go Live from gamescope |
 | 2026-12-13 | Install Babble-style: one-line script, home folder only, no sudo | User's preferred install experience; survives SteamOS updates |
 | 2026-12-13 | Floating window: rely on Steam's detach first; separate VR window is a nice-to-have | User request |
 | 2026-12-13 | Phase 0 is a read-only probe run from this repo | Decide window and capture routes from real device data |
-| 2026-12-13 | Agent work follows the user's token rule book (max 2 agents, cheapest tier with a check) | User request |
+| 2026-12-13 | Agent work follows the user's token rule book (see [WORKING-RULES](WORKING-RULES.md#models-and-effort)) | User request |
 | 2026-12-13 | Shell scripts must pass `shellcheck -S warning` in CI | Cheap gate before review |
-| 2026-12-13 | Repo stays private until the v1 beta; Phase 0 probe runs as a downloaded file or with a read-only token | User request |
+| 2026-12-13 | (Replaced: the repo is public) Repo stays private until the v1 beta; Phase 0 probe runs as a downloaded file or with a read-only token | User request |
 | 2026-12-13 | Pin a tested Vesktop version; a scheduled CI job checks new Vesktop releases, runs the test gates and opens a PR to bump the pin | Upstream moves fast; updates must not break the app |
 | 2026-12-13 | App checks for a new Frame Cord release on start and offers a one-click update, with rollback to the last good version | User request: auto-update |
 | 2026-12-13 | v1 beta ships with full README, CONTRIBUTING, ARCHITECTURE and TESTING docs so forks can build and test easily | User request |
@@ -22,7 +22,7 @@ One line each, with the reason. Every agent reads this before working.
 | 2026-12-14 | Overlays never use `SetOverlayRaw`; vr-probe submits Vulkan textures (`SetOverlayTexture`, images created once), OpenVR v2.18.4, shutdown: hide, wait, clear, destroy, wait, VR_Shutdown | On the Frame (SteamVR 2.19.5) repeated SetOverlayRaw failed with error 23 after ~9 s and vrcompositor died with SIGBUS after the client left (same crash seen with another overlay) |
 | 2026-12-14 | SteamVR overlay phase 1: separate C++ helper `fc-overlay` (app/fc-overlay) owns OpenVR (VRApplication_Overlay) and one dashboard overlay "Frame Cord" (1280x800, 1.4 m, thumbnail); Electron renders Discord offscreen and hands frames over in shared memory (/dev/shm/frame-cord-overlay-<uid>, two slots, dirty rectangle) with JSON lines on a Unix socket; opt-in with FRAME_CORD_OVERLAY=1, only in gamescope and only if the helper is installed | OpenVR must not run inside Electron (a SteamVR restart or an OpenVR crash must not take Discord down; the helper is restarted with backoff). Shared memory + socket keeps the 4 MB frames out of the pipe; the helper uploads only the dirty rectangle into a VkImage created once (0.09 ms per SetOverlayTexture on the Frame) |
 | 2026-12-14 | Overlay: the main window becomes offscreen (`webPreferences.offscreen`, 30 fps, forced device scale factor 1) and paints only while the dashboard tab is shown (`stopPainting` otherwise); no splash window, no flat window in VR mode | Lite on battery: nothing is rendered or copied while the overlay is hidden. The opt-in flag keeps the flat window for everyone else until the overlay has been tried on the Frame. Keyboard input is not part of phase 1 |
-Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
+License: GPL-3.0-or-later, decided Dec 14 (`LICENSE`).
 
 ## 2026-12-13: Build our own app from Vesktop source (patch queue)
 - User asked for our own build instead of wrapping the Vesktop release. Frame Cord = Vesktop at the tag in app/UPSTREAM + app/patches/*.patch, built by app/build.sh and released by CI (app-v<app/VERSION>) only after all tests pass.
@@ -30,3 +30,15 @@ Open: project license (GPL-3.0 proposed, to match Vesktop and WayVR).
 - Go Live uses the SteamVR headset camera (whole view; the single-eye crops were removed in frame.3 because they zoomed in too far) as picker sources inside the app; game audio uses Vesktop's own venmic app-audio picker. The DevTools bridge (tools/golive.py) is kept only as a fallback for plain Vesktop.
 - Own data folder (~/.config/frame-cord) and no Vesktop updater; tools/install.sh's launcher checks our releases on start and keeps the previous version for --rollback.
 | 2026-12-14 | SteamVR overlay phase 2: keyboard via `ShowKeyboardForOverlay` (not modal), call bar as a second overlay drawn by the helper, Restart through the launcher, with the helper as a fallback when Electron does not answer within 5 s | The panel must stay usable while typing. The pinned OpenVR 2.18.4 has no `SetOverlayTransformOverlayRelative`, so the bar's pose is derived from `GetTransformForOverlayCoordinates` samples. `app.relaunch()` + `exit(0)` would not be restarted by the launcher (status 0 = user quit); running the launcher replaces the instance and needs no launcher change. A hung main process must not make Restart useless, hence the helper-side timeout |
+
+## Later decisions
+
+| Date | Decision | Why |
+| --- | --- | --- |
+| 2026-12-14 | Hardware Go Live: system ffmpeg `h264_v4l2m2m`, its frames swapped into Discord's encoded-transform worker by SSRC; software fallback on any failure | Chromium has no V4L2 encoder on Linux |
+| 2026-12-14 | `steamvr-v4l2cam` is stopped while unused and restored on demand and on quit; never touched if another app uses it | Saves about 14 % of a core; the owner approved |
+| 2026-12-14 | Never head-locked; hands-free mute is a fist at the face (both fists: full mute), with an optional controller menu later | Owner's wish |
+| 2026-12-14 | Releases come from `app/VERSION` on `main`, not from tags | Cloud sessions cannot push tags |
+| 2026-12-20 | Vulkan scaler stays the default, CPU scaler the fallback | A/B on the device: three times less CPU, no noticed stutter |
+| 2026-12-23 | Frame Cord moves to its own local Claude Code chat; hand tracking stays in the old project; only one of them uses the headset at a time | One repo, mostly device work; the owner agreed |
+

@@ -39,6 +39,13 @@ CI publishes a release from `main` when `app/VERSION` names a version that has n
 - If you do not bump it, `main` builds and tests but publishes nothing.
 - The launcher on every Frame picks up the new release on its next start.
 
+Before you push a version bump, `app/build.sh --check` must pass locally or on the pull request, and after the merge watch both the `app` and `ci` workflows: the release appears only if `app` passes.
+
+## Rolling back
+
+- On one headset: `~/.local/share/frame-cord/install.sh --rollback` swaps to the previous version and stops the background update from installing the one you left. `install.sh` (no argument) updates again. Only two versions are kept.
+- For everyone: there is no "unpublish" step in CI. Revert the change on `main`, raise `app/VERSION` and let CI publish the fixed release; installed launchers never downgrade. The owner can delete a bad release on GitHub, which stops new installs of it but does not remove it from headsets that have it.
+
 ## Vesktop bumps
 
 `.github/workflows/vesktop-bump.yml` runs every Monday at 06:00 UTC (and on demand). If there is a newer Vesktop release, it runs `tools/bump-vesktop.sh`, which updates:
