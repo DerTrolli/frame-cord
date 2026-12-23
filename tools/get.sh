@@ -41,7 +41,10 @@ else
 fi
 
 mkdir -p "$tmp/src"
-if tar -tvzf "$tmp/src.tar.gz" | grep -q '^[lh]'; then die "Download holds links; refusing to unpack it."; fi
+# Listed first, so a tar failure stops here; grep reads to the end, since -q would break the pipe
+# under pipefail and let an archive with links through.
+listing="$(tar -tvzf "$tmp/src.tar.gz")" || die "Could not read the downloaded archive."
+if printf '%s\n' "$listing" | grep '^[lh]' >/dev/null; then die "Download holds links; refusing to unpack it."; fi
 tar --no-same-owner -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1
 [ -f "$tmp/src/tools/probe.sh" ] || die "Download looks incomplete (tools/probe.sh missing)."
 

@@ -1137,7 +1137,7 @@ case_style_and_banner() {
   expect "next steps block" has "$OUT" "Next steps"
   expect "next steps: open from menu" has "$OUT" "Open Frame Cord from the app menu (or run: frame-cord)"
   expect "next steps: QR login" has "$OUT" "Log in with the QR code. Use the Discord app on your phone."
-  expect "next steps: headset view" has "$OUT" 'pick "Headset view (both eyes)"'
+  expect "next steps: headset view" has "$OUT" 'pick "Headset view".'
   expect "next steps: check hint" has "$OUT" "Problems? Run: ~/.local/share/frame-cord/install.sh --check"
   NO_COLOR=1 installed
   expect "NO_COLOR: no ANSI codes" not_has_ansi "$OUT"
@@ -1480,6 +1480,38 @@ case_report_redaction_scripts() {
   done
 }
 
+# get.sh refuses an archive with links, also when the listing is long (grep must read it all).
+case_get_refuses_links() {
+  mkdir -p "$T/st/top/tools" "$T/shim" "$T/st/top/many"
+  ( cd "$T/st/top/many" && seq -f 'a-file-with-a-rather-long-name-to-fill-the-pipe-buffer-%g' 1 3000 | xargs touch )
+  printf '#!/bin/sh\necho probe >>"$HOME/probe-ran"\n' >"$T/st/top/tools/probe.sh"; chmod +x "$T/st/top/tools/probe.sh"
+  ln -s /etc/hostname "$T/st/top/link"
+  tar -czf "$T/links.tar.gz" -C "$T/st" top/link top/tools top/many
+  rm -f "$T/st/top/link"
+  tar -czf "$T/plain.tar.gz" -C "$T/st" top
+  head -c 200 "$T/plain.tar.gz" >"$T/cut.tar.gz"
+  # curl hands out $FAKE_ARCHIVE; nothing talks to systemd.
+  cat >"$T/shim/curl" <<'SHIM'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "$FAKE_ARCHIVE" "$2"; exit; }; shift; done
+exit 1
+SHIM
+  printf '#!/bin/sh\nexit 0\n' >"$T/shim/systemctl"; cp "$T/shim/systemctl" "$T/shim/systemd-run"
+  chmod +x "$T/shim/"*
+  export PATH="$T/shim:$PATH"
+  unset FRAME_CORD_TOKEN FRAME_CORD_REF
+  FAKE_ARCHIVE="$T/links.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "links: refused" test "$RC" -ne 0
+  expect "links: says why" has "$OUT" "Download holds links"
+  expect "links: nothing installed" absent "$HOME/.local/share/frame-cord-probe"
+  FAKE_ARCHIVE="$T/cut.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "unreadable archive: refused" test "$RC" -ne 0
+  expect "unreadable archive: says why" has "$OUT" "Could not read the downloaded archive"
+  FAKE_ARCHIVE="$T/plain.tar.gz" bash "$HERE/../tools/get.sh" >"$OUT" 2>&1; RC=$?
+  expect "plain archive: accepted" eq "$RC" 0
+  expect "plain archive: probe ran" exists "$HOME/probe-ran"
+}
+
 # ---- the overlay helper and the crash restart -------------------------------------------
 
 # A stand-in fc-overlay in the installed version that every app start leaves running for
@@ -1621,7 +1653,7 @@ CASES=(
   camera_marker_kept_on_failure camera_restore_at_start from_validation launcher_self_refresh
   atomic_writes desktop_quoting stop_in_restart_gap launch_lock old_instance_ignores_term remove_full
   style_and_banner preflight yes_flag check_report check_redaction check_read_only version_flag
-  check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts
+  check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts get_refuses_links
   crash_restart_with_helper crash_restart_other_processes crash_restart_newer_launch
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
 )

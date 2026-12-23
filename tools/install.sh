@@ -887,7 +887,7 @@ next_steps() {
   printf '\n'; tt_head "Next steps"
   printf '  1. Open Frame Cord from the app menu (or run: frame-cord).\n'
   printf '  2. Log in with the QR code. Use the Discord app on your phone.\n'
-  printf '  3. To stream your game, click Go Live and pick "Headset view (both eyes)".\n'
+  printf '  3. To stream your game, click Go Live and pick "Headset view".\n'
   printf '%sProblems? Run: ~/.local/share/frame-cord/install.sh --check%s\n' "$DIM" "$RST"
 }
 
