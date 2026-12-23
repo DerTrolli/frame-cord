@@ -1,0 +1,170 @@
+// Tests for the floating window's rules (app/fc-overlay/src/window.hpp) and its button strips (strips.hpp).
+// No SteamVR, no Vulkan. Built and run by app/tests/overlay.sh (part "window").
+//   window-test [DIR]    DIR: also write every strip as a PAM picture there (previews)
+#include "../../fc-overlay/src/strips.hpp"
+#include "../../fc-overlay/src/window.hpp"
+
+#include <unistd.h>
+
+using namespace fw;
+
+static int failed = 0, passed = 0;
+#define CHECK(c) ((c) ? (void)passed++ : (void)(failed++, printf("FAIL  window: line %d: %s\n", __LINE__, #c)))
+static bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) < eps; }
+static bool near(V3 a, V3 b, float eps = 1e-3f) { return len(a - b) < eps; }
+// A laser at p that points at `to`
+static Pose aim_at(V3 p, V3 to) { return facing(p, p + (p - to)); }
+
+static void geometry() {
+    const Pose win = facing({0, 1.5f, -1.2f}, {0, 1.6f, 0});
+    CHECK(near(dot(win.x, win.y), 0) && near(dot(win.y, win.z), 0) && near(cross(win.x, win.y), win.z));
+    CHECK(near(win.x.y, 0) && win.y.y > 0.9f);  // level and upright
+    const Pose rt = from_vr(to_vr(win));
+    CHECK(near(rt.p, win.p) && near(rt.x, win.x) && near(rt.z, win.z));
+    const V3 target = win.p + win.x * 0.3f - win.y * 0.2f;
+    Hit h = hit_panel(aim_at({0.2f, 1.1f, -0.2f}, target), win, 1.0f, 0.625f, 0);
+    CHECK(h.on && near(h.x, 0.3f) && near(h.y, -0.2f) && near(h.dist, len(target - V3{0.2f, 1.1f, -0.2f})));
+    CHECK(!hit_panel(aim_at({0.2f, 1.1f, -0.2f}, win.p + win.x * 0.55f), win, 1, 0.625f, 0).on);
+    CHECK(hit_panel(aim_at({0.2f, 1.1f, -0.2f}, win.p + win.x * 0.55f), win, 1, 0.625f, 0.08f).on);
+    CHECK(!hit_panel(aim_at({0, 1.5f, -3}, win.p), win, 1, 0.625f, 0).on);   // from behind
+    CHECK(!hit_panel(aim_at({0, 1.5f, -0.2f}, {0, 1.5f, 5}), win, 1, 0.625f, 0).on);  // pointing away
+    const Pose bar = below(win, 0.625f, 0.02f, 0.075f);
+    CHECK(near(dot(bar.p - win.p, win.y), -(0.3125f + 0.02f + 0.0375f)) && near(bar.z, win.z));
+    CHECK(near(facing({0, 3, 0}, {0, 1, 0}).x.y, 0));  // straight above: still a valid, level pose
+}
+
+static void aiming() {
+    const double dt = 1 / 30.0;
+    auto at = [](float x) { Hit h; h.on = std::fabs(x) < 0.5f; h.x = x; return h; };
+    Aim a;
+    double t = 0;
+    for (; t < 0.12; t += dt) CHECK(!a.update(at(0), false, t));  // a glance is not enough
+    for (; t < 0.3; t += dt) a.update(at(0), false, t);
+    CHECK(a.on);
+    double left = t;
+    for (; t < left + 0.25; t += dt) a.update(at(3), false, t);
+    CHECK(a.on);  // lingers
+    for (; t < left + 0.4; t += dt) a.update(at(3), false, t);
+    CHECK(!a.on);
+    // sabre swings: 4 m/s to and fro across the window for 10 s never take the laser from the game
+    Aim s;
+    bool ever = false;
+    for (double u = 0; u < 10; u += dt) ever |= s.update(at(1.2f * std::sin((float)u * 3.3f)), false, u);
+    CHECK(!ever);
+    // a held button keeps it, even off the panel; letting go off the panel ends it
+    Aim b;
+    for (t = 0; t < 0.3; t += dt) b.update(at(0), false, t);
+    for (; t < 3; t += dt) CHECK(b.update(at(3), true, t));
+    for (; t < 3.5; t += dt) b.update(at(3), false, t);
+    CHECK(!b.on);
+}
+
+static void moving() {
+    const V3 eye{0, 1.6f, 0};
+    Pose win = facing({0, 1.5f, -1.2f}, eye);
+    const V3 hand{0.2f, 1.1f, -0.2f}, grip = win.p - win.y * 0.38f;
+    Pose laser = aim_at(hand, grip);
+    Hit h = hit_panel(laser, win, 1, 1, 0);
+    Grab g;
+    g.start(2, laser, win, h, grip, 0);
+    CHECK(near(g.carry(laser, win, eye, 0.1).p, win.p) && !g.moving);  // a click does not move it
+    double t = 0.1;
+    for (; t < 1; t += 0.011) win = g.carry(laser, win, eye, t);
+    CHECK(near(win.p, {0, 1.5f, -1.2f}, 0.01f));  // held still: it stays
+    laser = aim_at(hand, {-1.2f, 1.2f, -0.3f});
+    for (; t < 2; t += 0.011) win = g.carry(laser, win, eye, t);
+    CHECK(near(win.x.y, 0) && angle(win.z, eye - win.p) < 0.5f);  // level, turned to the head
+    CHECK(near(win.p + rotate(win, g.off * -1), laser.p - laser.z * g.dist, 0.02f));  // the grabbed point is on the laser
+    const float d = g.dist;
+    g.scroll(2);
+    CHECK(g.dist > d * 1.15f && g.dist < d * 1.2f);
+    g.scroll(100);
+    CHECK(near(g.dist, 4));
+    g.scroll(-100);
+    CHECK(near(g.dist, 0.3f));
+}
+
+static void seeing() {
+    Pose head;
+    head.p = {0, 1.6f, 0};
+    const Pose front = facing({0, 1.5f, -1.2f}, head.p), side = facing({1.2f, 1.5f, 0}, head.p), back = facing({0, 1.5f, 1.2f}, head.p);
+    CHECK(in_view(head, front, 1, false) && !in_view(head, back, 1, true));
+    CHECK(!in_view(head, side, 1, false) || in_view(head, side, 1, true));
+    // wrist in front of the chest, buttons up to the eyes; and with the arm hanging
+    const Pose chip = facing({-0.1f, 1.3f, -0.35f}, head.p);
+    CHECK(!wrist_seen(head, chip, false));  // looking ahead: it stays away
+    CHECK(wrist_seen(aim_at(head.p, {-0.1f, 1.35f, -0.4f}), chip, false));
+    CHECK(!wrist_seen(aim_at(head.p, chip.p), facing(chip.p, chip.p + V3{0, -1, 0.1f}), true));  // the wrist is turned away
+    Latch l{0.2, 0.15};
+    CHECK(!l.update(true, 0) && !l.update(true, 0.1) && l.update(true, 0.21) && l.update(false, 0.3) && !l.update(false, 0.5));
+    CHECK(near(wrist_offset().z, {0, 1, 0}) && near(cross(wrist_offset().x, wrist_offset().y), wrist_offset().z));
+}
+
+static void opening() {
+    Settings s;
+    Pose head;
+    head.p = {1, 1.7f, 2};
+    Pose p = open_pose(head, nullptr, s);
+    CHECK(near(p.p, {1, 1.6f, 0.8f}));
+    CHECK(near(open_pose(head, &p, s).p, p.p));  // still in front: exactly where it was
+    Pose turned = aim_at(head.p, head.p + V3{5, 0, 0});
+    CHECK(near(open_pose(turned, &p, s).p, {2.2f, 1.6f, 2}, 0.01f));  // behind or beside: comes to the front
+    CHECK(near(open_pose(aim_at(head.p, head.p + V3{0.0001f, -1, 0}), nullptr, s).p.y, 1.6f));  // looking down: still a sane height
+    char path[] = "/tmp/fc-window-XXXXXX";
+    int fd = mkstemp(path);
+    close(fd);
+    s.width = 1.5f, s.dist = 0.9f, s.up = 0.2f;
+    CHECK(s.save(path));
+    Settings r;
+    r.load(path);
+    CHECK(near(r.width, 1.5f) && near(r.dist, 0.9f) && near(r.up, 0.2f));
+    FILE *f = fopen(path, "w");
+    fputs("width = nan\ndistance = 900\nheight = junk\nother = 1\n", f);
+    fclose(f);
+    r.load(path);
+    CHECK(near(r.width, 1) && near(r.dist, 4) && near(r.up, 0));
+    r.load("/nonexistent/x");
+    CHECK(!r.save("/nonexistent/x"));
+    unlink(path);
+}
+
+static void drawing(const char *dir) {
+    struct { const char *name; strips::Layout l; int w; } all[] = {
+        {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 1024}, {"wrist", strips::wrist_layout(), 256}};
+    for (auto &a : all) {
+        CHECK(strips::width(a.l) == a.w);
+        for (const strips::Item &i : a.l) CHECK(strips::hit(a.l, strips::center_x(a.l, i.id), 48) == i.id);
+        CHECK(strips::hit(a.l, 3, 48) == strips::NONE && strips::hit(a.l, 64, 3) == strips::NONE && strips::hit(a.l, (float)a.w + 5, 48) == strips::NONE);
+        for (int k = 0; k < 2; k++) {
+            strips::State s;
+            s.muted = s.in_call = s.window_open = k;
+            for (const strips::Item &i : a.l) {  // every label exists and fits its button
+                bool found = false;
+                for (const labels::Label &b : labels::ALL) found |= !strcmp(b.text, strips::label(i.id, s)) && b.w <= i.cells * strips::CELL - 2 * strips::PAD;
+                CHECK(found);
+            }
+            strips::Canvas c(a.w, strips::H);
+            strips::render(c, a.l, s, strips::NONE, strips::NONE);
+            CHECK(c.px[3] == 0 && c.px[((size_t)48 * a.w + 4) * 4 + 3] == 255);  // round corners are see-through
+            if (!dir) continue;
+            FILE *f = fopen((std::string(dir) + "/" + a.name + (k ? "-on" : "") + ".pam").c_str(), "wb");
+            fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", a.w, strips::H);
+            for (size_t i = 0; i < c.px.size(); i += 4) {
+                const uint8_t rgba[4] = {c.px[i + 2], c.px[i + 1], c.px[i], c.px[i + 3]};
+                fwrite(rgba, 1, 4, f);
+            }
+            fclose(f);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    geometry();
+    aiming();
+    moving();
+    seeing();
+    opening();
+    drawing(argc > 1 ? argv[1] : nullptr);
+    printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);
+    return failed ? 1 : 0;
+}

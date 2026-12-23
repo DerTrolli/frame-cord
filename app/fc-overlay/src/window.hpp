@@ -1,0 +1,220 @@
+// NOT WIRED IN YET: fc-overlay.cpp uses this when the floating window is built (docs/OVERLAY-WINDOW.md, step 1).
+//
+// The floating window's geometry and rules, without OpenVR calls so that they can be tested on their own:
+// where a hand's laser meets a panel, when a panel may take the laser from the game, carrying and placing the
+// window, when the wrist buttons show, and when nobody can see the window.
+//
+// How to use panels inside a running game is known from other Steam Frame projects: SteamVR's laser is switched on
+// for one overlay only while a hand points at it, and stays on a moment after it leaves (Frametop, MIT,
+// docs/design.md "Visibility and VR games"; Frame Dock, MIT, uses the same rule). The code here is our own.
+#pragma once
+#include <openvr.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace fw {
+
+struct V3 {
+    float x = 0, y = 0, z = 0;
+};
+inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+inline float len(V3 a) { return std::sqrt(dot(a, a)); }
+inline V3 norm(V3 a) {
+    float l = len(a);
+    return l > 1e-6f ? a * (1 / l) : V3{0, 0, 1};
+}
+constexpr float DEG = 57.29578f;
+// Angle between two directions in degrees
+inline float angle(V3 a, V3 b) { return std::acos(std::clamp(dot(norm(a), norm(b)), -1.0f, 1.0f)) * DEG; }
+
+// A pose: axes and position. Panels face +z, lasers and heads look along -z.
+struct Pose {
+    V3 x{1, 0, 0}, y{0, 1, 0}, z{0, 0, 1}, p;
+};
+inline V3 rotate(const Pose &a, V3 v) { return a.x * v.x + a.y * v.y + a.z * v.z; }
+inline V3 local(const Pose &a, V3 v) { return {dot(a.x, v), dot(a.y, v), dot(a.z, v)}; }  // inverse rotation
+inline Pose operator*(const Pose &a, const Pose &b) { return {rotate(a, b.x), rotate(a, b.y), rotate(a, b.z), rotate(a, b.p) + a.p}; }
+inline Pose from_vr(const vr::HmdMatrix34_t &m) {
+    return {{m.m[0][0], m.m[1][0], m.m[2][0]}, {m.m[0][1], m.m[1][1], m.m[2][1]}, {m.m[0][2], m.m[1][2], m.m[2][2]}, {m.m[0][3], m.m[1][3], m.m[2][3]}};
+}
+inline vr::HmdMatrix34_t to_vr(const Pose &a) {
+    return {{{a.x.x, a.y.x, a.z.x, a.p.x}, {a.x.y, a.y.y, a.z.y, a.p.y}, {a.x.z, a.y.z, a.z.z, a.p.z}}};
+}
+
+struct Hit {
+    bool on = false;
+    float x = 0, y = 0;  // metres from the panel's centre, right and up
+    float dist = 0;      // metres along the laser
+};
+// Where the laser meets the front of a w x h panel, with a margin around it.
+inline Hit hit_panel(const Pose &laser, const Pose &panel, float w, float h, float margin) {
+    Hit r;
+    V3 dir = laser.z * -1;
+    float dn = dot(dir, panel.z);
+    if (dn > -0.05f) return r;  // from behind or along the surface
+    r.dist = dot(panel.p - laser.p, panel.z) / dn;
+    if (r.dist < 0 || r.dist > 8) return r;
+    V3 q = laser.p + dir * r.dist - panel.p;
+    r.x = dot(q, panel.x);
+    r.y = dot(q, panel.y);
+    r.on = std::fabs(r.x) <= w / 2 + margin && std::fabs(r.y) <= h / 2 + margin;
+    return r;
+}
+
+// A pose at p whose front looks at `eye`, level (no roll).
+inline Pose facing(V3 p, V3 eye) {
+    V3 z = eye - p;
+    if (std::hypot(z.x, z.z) < 0.05f) z = {z.x, 0, 0.05f};  // straight above or below: no yaw to take
+    z = norm(z);
+    V3 x = norm(cross({0, 1, 0}, z));
+    return {x, cross(z, x), z, p};
+}
+// The panel that hangs under another one, in the same plane (a hair nearer)
+inline Pose below(const Pose &panel, float h, float gap, float under_h) {
+    Pose r = panel;
+    r.p = panel.p - panel.y * (h / 2 + gap + under_h / 2) + panel.z * 0.004f;
+    return r;
+}
+
+// Whether a panel may take the laser (and with it the controllers) from the game. Turning it on needs a laser that
+// rests on the panel: one that sweeps across it, as in a rhythm game, does not count. A held button keeps it.
+struct Aim {
+    static constexpr double DWELL = 0.15, LINGER = 0.3;
+    static constexpr float MAX_SPEED = 1.0f, ARRIVE = 0.0f, LEAVE = 0.08f;  // m/s across the panel; margins in metres
+    bool on = false;
+    double since = -1, last = -1, last_t = -1;
+    float lx = 0, ly = 0;
+    float margin() const { return on ? LEAVE : ARRIVE; }
+    bool update(const Hit &h, bool held, double t) {
+        if (!on) {
+            bool calm = h.on;
+            if (h.on && since >= 0 && t > last_t) calm = std::hypot(h.x - lx, h.y - ly) <= MAX_SPEED * (float)(t - last_t);
+            if (!calm) since = -1;
+            if (h.on && since < 0) since = t;
+            on = h.on && calm && t - since >= DWELL;
+        }
+        if (h.on || held) last = t;
+        if (on && t - last > LINGER) on = false, since = -1;
+        lx = h.x, ly = h.y, last_t = t;
+        return on;
+    }
+};
+
+// Carries the window with the hand that pressed the Move handle: the grabbed point stays on the laser, the window
+// stays level and turns its front to the head.
+struct Grab {
+    bool on = false;
+    bool moving = false;  // a short press must not nudge the window
+    int hand = -1;
+    float dist = 1;
+    V3 off;  // from the grabbed point to the window's centre, in the window's axes
+    double t0 = 0, last_t = 0, last_valid = 0;
+    void start(int h, const Pose &laser, const Pose &win, const Hit &hit, V3 fallback_point, double t) {
+        on = true, moving = false, hand = h, t0 = last_t = last_valid = t;
+        dist = std::clamp(hit.on ? hit.dist : len(fallback_point - laser.p), 0.2f, 4.0f);
+        off = local(win, win.p - (hit.on ? laser.p - laser.z * hit.dist : fallback_point));
+    }
+    void scroll(float dy) { dist = std::clamp(dist * std::exp(dy * 0.08f), 0.3f, 4.0f); }
+    // The next pose of the window
+    Pose carry(const Pose &laser, const Pose &win, V3 eye, double t) {
+        if (t - t0 < 0.15) {
+            last_t = t;
+            return win;
+        }
+        moving = true;
+        V3 point = laser.p - laser.z * dist;
+        Pose to = win;
+        for (int i = 0; i < 3; i++) to = facing(point + rotate(to, off), eye);
+        float k = 1 - std::exp(-(float)(t - last_t) / 0.05f);  // takes the shake out of tracked hands
+        last_t = t;
+        return facing(win.p + (to.p - win.p) * k, eye);
+    }
+};
+
+// On while `want` holds for `rise` seconds, off when it has not held for `fall` seconds.
+struct Latch {
+    double rise, fall;
+    bool on = false;
+    double since = -1;
+    bool update(bool want, double t) {
+        if (want == on) since = -1;
+        else if (since < 0) since = t;
+        if (since >= 0 && t - since >= (on ? fall : rise)) on = !on, since = -1;
+        return on;
+    }
+};
+
+// Can the wearer see any of the window? `was` widens the limit so that it does not flicker at the edge.
+// The Frame shows up to 110 degrees; 62 from the centre leaves room for the eyes' own movement and latency.
+inline bool in_view(const Pose &head, const Pose &win, float w, bool was) {
+    V3 to = win.p - head.p;
+    float half = std::atan2(w / 2, std::max(len(to), 0.1f)) * DEG;
+    return angle(head.z * -1, to) - half < (was ? 72.0f : 62.0f);
+}
+// The wrist buttons show when the wrist is turned to the face and looked at.
+inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) {
+    V3 to = chip.p - head.p;
+    return len(to) < 0.8f && angle(chip.z, to * -1) < (was ? 60.0f : 45.0f) && angle(head.z * -1, to) < (was ? 50.0f : 35.0f);
+}
+// On top of the wrist, readable from the elbow side: 5 cm above the controller's pose, 8 cm toward the arm (the
+// place Frame Dock found for the Frame's controllers, MIT).
+inline Pose wrist_offset() { return {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}, {0, 0.05f, 0.08f}}; }
+
+// What is remembered between runs: size, and where in front of the wearer the window opens.
+struct Settings {
+    static constexpr float MIN_W = 0.5f, MAX_W = 2.6f;
+    float width = 1.0f, dist = 1.2f, up = -0.1f;
+    void clamp() {
+        auto fix = [](float &v, float lo, float hi, float def) { v = std::isfinite(v) ? std::clamp(v, lo, hi) : def; };
+        fix(width, MIN_W, MAX_W, 1.0f);
+        fix(dist, 0.4f, 4.0f, 1.2f);
+        fix(up, -1.5f, 1.5f, -0.1f);
+    }
+    void load(const std::string &path) {
+        FILE *f = path.empty() ? nullptr : fopen(path.c_str(), "r");
+        if (!f) return;
+        char k[32], v[64];
+        while (fscanf(f, " %31[a-z_] = %63s", k, v) == 2) {
+            float n = strtof(v, nullptr);
+            if (!strcmp(k, "width")) width = n;
+            else if (!strcmp(k, "distance")) dist = n;
+            else if (!strcmp(k, "height")) up = n;
+        }
+        fclose(f);
+        clamp();
+    }
+    bool save(const std::string &path) const {
+        if (path.empty()) return true;
+        std::string tmp = path + ".tmp";
+        FILE *f = fopen(tmp.c_str(), "w");
+        if (!f) return false;
+        bool ok = fprintf(f, "width = %.3f\ndistance = %.3f\nheight = %.3f\n", width, dist, up) > 0;
+        ok = fclose(f) == 0 && ok;
+        return ok && rename(tmp.c_str(), path.c_str()) == 0;
+    }
+};
+
+// Where the window opens: where it was, if that is still in front of the wearer and in reach; else straight ahead.
+inline Pose open_pose(const Pose &head, const Pose *was, const Settings &s) {
+    V3 fwd = {-head.z.x, 0, -head.z.z};
+    if (len(fwd) < 0.1f) fwd = {head.y.x, 0, head.y.z};  // looking straight up or down: the top of the head points ahead (down)
+    if (len(fwd) < 0.1f) fwd = {0, 0, -1};
+    fwd = norm(fwd);
+    if (was) {
+        V3 to = was->p - head.p, flat = {to.x, 0, to.z};
+        if (len(flat) > 0.3f && len(to) < 3.0f && angle(fwd, flat) < 60 && dot(was->z, to) < 0) return *was;
+    }
+    V3 p = head.p + fwd * s.dist + V3{0, s.up, 0};
+    return facing(p, head.p);
+}
+
+}  // namespace fw
