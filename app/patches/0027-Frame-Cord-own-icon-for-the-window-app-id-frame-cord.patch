@@ -28,18 +28,18 @@ index 2a1e375..5001ad1 100644
  let libVesktop: typeof import("libvesktop") | null = null;
  
 diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
-index a3bd6fe..500840f 100644
+index 742af81..8d2019c 100644
 --- a/src/main/mainWindow.ts
 +++ b/src/main/mainWindow.ts
-@@ -20,6 +20,7 @@ import {
+@@ -22,6 +22,7 @@ import {
      session
  } from "electron";
  import { IpcCommands, IpcEvents } from "shared/IpcEvents";
 +import { STATIC_DIR } from "shared/paths";
  import { debounce } from "shared/utils/debounce";
  import { isTruthy } from "shared/utils/guards";
- import { once } from "shared/utils/once";
-@@ -366,6 +367,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+ import { isDiscordUrl } from "shared/utils/isDiscordUrl";
+@@ -364,6 +365,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
      const backgroundColor = splashTheming ? splashBackground : nativeTheme.shouldUseDarkColors ? "#313338" : "#ffffff";
  
      const options: BrowserWindowConstructorOptions = {

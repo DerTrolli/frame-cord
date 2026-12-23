@@ -12,14 +12,14 @@ Subject: [PATCH 02/29] Frame Cord branding, own updater, gamescope capture fix
  create mode 100644 src/main/frame.ts
 
 diff --git a/package.json b/package.json
-index f0b7fb7..d21d732 100644
+index abf3ba5..afb27dc 100644
 --- a/package.json
 +++ b/package.json
 @@ -1,8 +1,8 @@
  {
      "name": "vesktop",
--    "version": "1.7.2",
-+    "version": "1.7.2-frame.1",
+-    "version": "1.7.3",
++    "version": "1.7.3-frame.1",
      "private": true,
 -    "description": "Vesktop is a custom Discord desktop app",
 +    "description": "Frame Cord: Discord for the Steam Frame, based on Vesktop",
@@ -160,18 +160,18 @@ index ebb386b..72fe530 100644
  // Make the Vencord files use our DATA_DIR
  process.env.VENCORD_USER_DATA_DIR = DATA_DIR;
 diff --git a/src/main/screenShare.ts b/src/main/screenShare.ts
-index 4a53a05..9c71228 100644
+index d2c3a01..0f3537b 100644
 --- a/src/main/screenShare.ts
 +++ b/src/main/screenShare.ts
-@@ -11,6 +11,7 @@ import type { StreamPick } from "renderer/components/ScreenSharePicker";
- import { IpcCommands, IpcEvents } from "shared/IpcEvents";
+@@ -12,6 +12,7 @@ import { IpcCommands, IpcEvents } from "shared/IpcEvents";
+ import { isDiscordUrl } from "shared/utils/isDiscordUrl";
  
  import { IS_WAYLAND } from "./constants";
 +import { IS_GAMESCOPE } from "./frame";
  import { sendRendererCommand } from "./ipcCommands";
  import { handle } from "./utils/ipcWrappers";
- import { isDiscordUrl } from "./utils/isDiscordUrl";
-@@ -43,7 +44,8 @@ export function registerScreenShareHandler() {
+ 
+@@ -45,7 +46,8 @@ export function registerScreenShareHandler() {
          const width = IS_WAYLAND ? 1920 : 176;
          const sources = await desktopCapturer
              .getSources({

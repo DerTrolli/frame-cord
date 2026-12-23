@@ -27,8 +27,8 @@
 set -u
 export LC_ALL=C
 
-VESKTOP_VERSION="1.7.2"
-VESKTOP_SHA256="a6927995840369edb940b31a0a1ec1c5e3fff8628692627547a9b6bf0122b8eb"
+VESKTOP_VERSION="1.7.3"
+VESKTOP_SHA256="6dc256a0fcb9473bf4fadcd35a6f534bff9c0ce595f2e339f865de9e29a11f61"
 VESKTOP_URL="https://github.com/Vencord/Vesktop/releases/download/v${VESKTOP_VERSION}/vesktop-${VESKTOP_VERSION}-arm64.tar.gz"
 
 BASE="$HOME/.local/share/frame-cord"
