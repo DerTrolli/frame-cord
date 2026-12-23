@@ -34,9 +34,9 @@ Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY
 - Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
 - Order: (0) do not let the helper start SteamVR, (1) a small probe on the Frame (can an overlay read the D-pad and grab button during a game?), then the floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, a clean quit and an entry in SteamVR's app list, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
-- Controls the owner decided (Dec 23): the window is open when Frame Cord starts; a double press down on the left D-pad hides and shows it; pin, corner resizing, grab button plus stick to move; X closes all of Frame Cord after asking (ending a call); Mute and Full mute on the raised left wrist, only during a call. Details and the tracked-hand equivalents are in section 2 of the document.
+- Controls the owner decided (Dec 23): the window is open when Frame Cord starts; a double press down on the left D-pad hides and shows it; pin, corner resizing, grab button plus stick to move; the X is always there and only closes the program, after "Are you sure you want to close Frame Cord?" (ending a call); Mute and Full mute on the raised left wrist, only during a call. Details and the tracked-hand equivalents are in section 2 of the document.
 - Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in.
-- **Still open:** see section 6 of the document (what No does to the X, whether the double press hides the wrist buttons in a call, clashes of D-pad down with games, starting size).
+- **Still open** (section 6 of the document, which also lists what is verified, what is assumed and what the first headset test must answer): whether the double press also hides the wrist buttons during a call (the owner has been asked), and the starting size.
 
 ## Unproven assumptions to check
 
