@@ -385,10 +385,16 @@ mkdir -p "$BASE"
 # runs via the symlink target, so match the resolved paths as well.
 rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 PAT="$(rx "$BASE/app/current/")"
-for l in current previous; do
-  r="$(readlink -f "$BASE/app/$l" 2>/dev/null)"
-  [ -n "$r" ] && PAT="$PAT|$(rx "$r/")"
-done
+add_versions() {
+  local l r
+  for l in current previous; do
+    r="$(readlink -f "$BASE/app/$l" 2>/dev/null)"
+    [ -n "$r" ] || continue
+    r="$(rx "$r/")"
+    case "|$PAT|" in *"|$r|"*) ;; *) PAT="$PAT|$r" ;; esac
+  done
+}
+add_versions
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
 
 # Camera on demand: the app may stop SteamVR's camera feed (steamvr-v4l2cam) while nobody
@@ -568,6 +574,7 @@ esac
 tries=0
 while :; do
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
+  add_versions   # an update may have come in since the launcher started
   note "starting $(basename "$(readlink "$BASE/app/current")")"
   # Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
   # Keep the last 5 runs (app.log.1 = previous) so short test runs don't push out the one that matters.
@@ -920,12 +927,13 @@ s/\\b(bearer)([[:space:]]+)[^[:space:]\"',;]+/\\1\\2<hidden>/gI
 s/(authorization[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)((bearer|basic|bot|token)[[:space:]]+)?[^[:space:]\"',;]+/\\1\\2<hidden>/gI
 s/(FRAME_CORD_TOKEN): set\$/\\1\\x01set/
 s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*\")[^\"]+\"/\\1<hidden>\"/gI
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*')[^']+'/\\1<hidden>'/gI
 s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*'?)[^[:space:]\"'<][^[:space:]\"']*/\\1<hidden>/gI
 s/\\x01set/: set/
 s!([a-z][a-z0-9+.-]*://)[^/?#[:space:]\"']+@!\\1<hidden>@!gI
 s!((https?|wss?)://[^[:space:]\"'?#]*)\\?[^[:space:]\"']*!\\1?<query>!gI
 s!(discord\\.gg(/invite)?|discord(app)?\\.com/invite|discord://[^[:space:]\"']*invite)/[A-Za-z0-9_-]+!\\1/<invite>!gI
-s/@([A-Za-z0-9_-]*\\.(service|socket|scope|slice|mount|timer))\\b/\\x01\\1/g
+s/@([A-Za-z0-9_-]*\\.(service|socket|scope|slice|mount|timer))([^A-Za-z0-9.-]|\\.?\$)/\\x01\\1\\3/g
 s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/<email>/g
 s/\\x01/@/g"
   [ -z "$HOME" ] || script="$script
@@ -958,12 +966,15 @@ s/(^|[^[:alnum:]:])(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1
 # console lines (first line only), our main process' "[main <time> <level>]" lines and
 # Chromium's own "[pid:date:LEVEL:" lines. Same rule as vlog_public in try-vesktop.sh.
 app_log_public() { # app_log_public FILE
-  tr -d '\000' <"$1" | awk '
-    # inside a page message that has not ended yet: nothing of it may pass
-    inpage { if ($0 ~ /", source: .*\([0-9]+\)$/) inpage = 0; next }
+  tr -d '\000' <"$1" | LC_ALL=C awk '
+    # The end of a console message names its source: a web address is the page, whatever the text says.
+    function ends() { return $0 ~ /", source: .*\([0-9]+\)$/ }
+    function emit() { if (ours != "" && $0 !~ /", source: https?:/) print ours; ours = "" }
+    # inside a message that has not ended yet: nothing of it may pass
+    inmsg { if (ends()) { inmsg = 0; emit() } next }
     /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
-      if ($0 !~ /", source: .*\([0-9]+\)$/) inpage = 1
-      if ($0 ~ /^[^]]*\] "\[FrameCord\]/) print
+      ours = $0 ~ /^[^]]*\] "\[FrameCord\]/ ? $0 : ""
+      if (ends()) emit(); else inmsg = 1
       next
     }
     /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'

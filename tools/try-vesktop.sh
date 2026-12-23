@@ -116,7 +116,7 @@ redact() {
   case "$h" in frame|steamdeck|steamos|localhost) h="" ;; esac
   sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g' "$REPORT"
   # email addresses (not systemd units such as user@1000.service), Discord invites, Bearer values
-  sed -i -E 's/@([A-Za-z0-9_-]*\.(service|socket|scope|slice|mount|timer))\b/\x01\1/g; s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/<email>/g; s/\x01/@/g' "$REPORT"
+  sed -i -E 's/@([A-Za-z0-9_-]*\.(service|socket|scope|slice|mount|timer))([^A-Za-z0-9.-]|\.?$)/\x01\1\3/g; s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/<email>/g; s/\x01/@/g' "$REPORT"
   sed -i -E 's#(discord\.gg(/invite)?|discord(app)?\.com/invite|discord://[^[:space:]"]*invite)/[A-Za-z0-9_-]+#\1/<invite>#gI; s/\b(bearer)([[:space:]]+)[^[:space:]",;]+/\1\2<hidden>/gI' "$REPORT"
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
@@ -775,11 +775,14 @@ PYV4L2
 # over lines without any prefix, so everything else is dropped.
 vlog_public() {
   { tr -d '\000' <"$LOG" | LC_ALL=C awk '
-    # inside a page message that has not ended yet: nothing of it may pass
-    inpage { if ($0 ~ /", source: .*\([0-9]+\)$/) inpage = 0; next }
+    # The end of a console message names its source: a web address is the page, whatever the text says.
+    function ends() { return $0 ~ /", source: .*\([0-9]+\)$/ }
+    function emit() { if (ours != "" && $0 !~ /", source: https?:/) print ours; ours = "" }
+    # inside a message that has not ended yet: nothing of it may pass
+    inmsg { if (ends()) { inmsg = 0; emit() } next }
     /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
-      if ($0 !~ /", source: .*\([0-9]+\)$/) inpage = 1
-      if ($0 ~ /^[^]]*\] "\[FrameCord\]/) print
+      ours = $0 ~ /^[^]]*\] "\[FrameCord\]/ ? $0 : ""
+      if (ends()) emit(); else inmsg = 1
       next
     }
     /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'

@@ -969,7 +969,7 @@ case_replaced_keeps_crash_log() {
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
 LAUNCHER_VERSION_EXPECTED=6
-LAUNCHER_SHA_EXPECTED=d9156ab8f25f6ee01509d6e5076169484c861a81d932497629416515dad22fdf
+LAUNCHER_SHA_EXPECTED=b1e5af58ee23ab84aa4806637b0559ae04766dda9b4e6d818a4365befe2c6c52
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1366,9 +1366,12 @@ PAGE3 second line of it
 [main 2026-12-23T00:00:00.000Z log] PAGE5 looks like ours, is part of the message
 PAGE6 last line", source: https://example.com/a.js (2)
 [1234:1235:1223/120000.300000:WARNING:CONSOLE(7)] "PAGE7 older console format", source: https://example.com/a.js (7)
-[1234:1223/120000.400000:INFO:CONSOLE:5] "[FrameCord] stream-stats {"fps":30}", source: https://example.com/a.js (5)
+[1234:1223/120000.400000:INFO:CONSOLE:5] "[FrameCord] stream-stats {"fps":30}", source: VesktopRenderer (5)
 [1234:1223/120000.500000:ERROR:CONSOLE(5)] "[FrameCord] overlay call bar: setup failed Error: boom
-    at PAGE8 (https://example.com/x.js:1:1)", source: https://example.com/a.js (5)
+    at PAGE8 (https://example.com/x.js:1:1)", source: VesktopRenderer (5)
+[1234:1223/120000.550000:INFO:CONSOLE:1] "[FrameCord] PAGE12 a page message that starts like ours", source: https://example.com/a.js (1)
+[1234:1223/120000.560000:INFO:CONSOLE:1] "[FrameCord] PAGE13 the same over
+two lines", source: https://example.com/a.js (1)
 [1234:1223/120000.600000:INFO:CONSOLE:1] "PAGE9 someone quoting [FrameCord] stream-stats", source: https://example.com/a.js (1)
 [1234:1235:1223/120000.700000:ERROR:gpu_init.cc(523)] CHROMIUM-OWN-LINE
 [1234:1223/120000.800000:WARNING:viz_main_impl.cc(85)] CHROMIUM-SECOND-LINE
@@ -1424,11 +1427,13 @@ case_vesktop_log_filter() {
 private_lines() {
   cat <<'LOG'
 mail someone.else+tag@example.co.uk and admin@mail.example.org wrote
+mail zzjane@acme.service-now.com and zzjoe@mail.service.example.com
 sink bluez_output.AA_BB_CC_DD_EE_FF.1 and /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF
 header Bearer zz9
 authorization: zz8secret
 {"Authorization":"Bot zz7secret"}
 password=zz6secret and client_secret: zz5secret and api-key="zz4 secret words" end
+password='zzA quoted words' end
 access_token=zz3secret
 fetch https://zzuser:zzpass@example.com/path/file?sig=zzsig&x=1 done
 page http://example.com/search?q=zzquery#frag
@@ -1443,7 +1448,7 @@ case_check_redaction_more() {
     cat <<'LOG'
 FRAME_CORD_TOKEN: set
 keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on
-unit user@1000.service started
+unit user@1000.service started, stopped user@1001.service.
 2026-12-18-10-11-12 backup
 LOG
   } >"$BASE/launcher.log"
@@ -1451,7 +1456,7 @@ LOG
   expect "check exits 0" eq "$RC" 0
   local f s
   for f in "$OUT" "$BASE/check.txt"; do
-    for s in someone.else admin@mail AA_BB_CC 'Bearer zz9' zz8secret zz7secret zz6secret zz5secret 'zz4 secret' 'secret words' zz3secret \
+    for s in someone.else admin@mail zzjane zzjoe zzA 'quoted words' AA_BB_CC 'Bearer zz9' zz8secret zz7secret zz6secret zz5secret 'zz4 secret' 'secret words' zz3secret \
       zzuser zzpass zzsig zzquery zzCodeA zzCodeB zzCodeC zzCodeD zzCodeE; do
       expect "$s removed ($(basename "$f"))" not_has "$f" "$s"
     done
@@ -1462,7 +1467,7 @@ LOG
     expect "invite host kept" has "$f" "discord.gg/<invite>"
     expect "token setting stays readable" has "$f" "FRAME_CORD_TOKEN: set"
     expect "harmless key and pass words kept" has "$f" "keyframe interval 30, keyframe: 2, overlay keyboard: done, passthrough: on"
-    expect "systemd unit is not an email" has "$f" "user@1000.service"
+    expect "systemd unit is not an email" has "$f" "unit user@1000.service started, stopped user@1001.service."
     expect "dated name is not a MAC" has "$f" "2026-12-18-10-11-12 backup"
   done
 }
@@ -1473,7 +1478,7 @@ case_report_redaction_scripts() {
   for script in try-vesktop.sh probe.sh; do
     { private_lines; echo "unit user@1000.service started"; } >"$T/report"
     ( eval "$(sed -n '/^redact() {/,/^}/p' "$HERE/../tools/$script")"; export REPORT="$T/report"; redact )
-    for s in someone.else admin@mail 'Bearer zz9' zzCodeA zzCodeB zzCodeC zzCodeD AA_BB_CC; do
+    for s in someone.else admin@mail zzjane zzjoe 'Bearer zz9' zzCodeA zzCodeB zzCodeC zzCodeD AA_BB_CC; do
       expect "$s removed ($script)" not_has "$T/report" "$s"
     done
     expect "systemd unit kept ($script)" has "$T/report" "user@1000.service"
@@ -1577,6 +1582,19 @@ case_crash_restart_with_helper() {
   took=$(( $(date +%s) - s0 ))
   expect "deaf helper: app restarted anyway" eq "$(runs)" 2
   expect "deaf helper: bounded wait (took ${took}s)" test "$took" -ge 4 -a "$took" -le 10
+  kill_helpers; rm -f "$HOME/record/helper.pids" "$HOME/record/helper.log" "$HOME/record/overlap"
+  # An update comes in while the app runs, and the new version crashes as well: its helper counts too.
+  cp -a "$APPS/1.0.0" "$APPS/1.1.0"
+  lingering_helper 15
+  cp "$APPS/1.0.0/fc-overlay" "$APPS/1.1.0/fc-overlay"
+  # each helper runs from the resolved folder, as the app starts it
+  sed -i "s#bash \"$APPS/current/fc-overlay\"#bash \"\$(readlink -f \"$APPS/current\")/fc-overlay\"#" "$HOME/record/on-start"
+  echo "[ \"\$(wc -l <\"$HOME/record/helper.pids\")\" != 1 ] || ln -sfn 1.1.0 \"$APPS/current\"" >>"$HOME/record/on-start"
+  : >"$HOME/record/count"; printf 'TRAP\nTRAP\n' >"$HOME/record/crash"; : >"$BASE/launcher.log"
+  "$LAUNCHER" >/dev/null 2>&1
+  expect "updated meanwhile: restarted twice" eq "$(runs)" 3
+  expect "updated meanwhile: on the new version" has "$BASE/launcher.log" "starting 1.1.0"
+  expect "updated meanwhile: waited for the new version's helper" absent "$HOME/record/overlap"
   kill_helpers
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
