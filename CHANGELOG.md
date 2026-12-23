@@ -2,7 +2,10 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
-## 1.7.2-frame.25 (not released yet)
+## 1.7.3-frame.25 (Dec 24)
+- Vesktop 1.7.3 with Electron 45.8.2: upstream's security fixes for who may call into the app and which permissions a page gets.
+- Go Live: 720p at 30 fps is the default (patch 0035), also for people who still have the old 480p default stored (0038, once; choose 480p again and it stays). Correct picture at 480p (0036) and right colours (0037; pure red arrived as 201,0,0). A stream logs what it costs, one line every 10 s.
+- SteamVR tab: the helper never starts SteamVR and survives its restarts; no torn frames or lost lines; the keyboard and call bar no longer show up late or while hidden.
 - Welcome screen: Frame Cord's own first screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
 - Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
 - SteamVR tab: letters typed quickly no longer overtake Enter or Backspace (patch 0033).
