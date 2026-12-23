@@ -2,7 +2,7 @@
 
 **Discord for your Steam Frame.** Voice chat with the headset mic and speakers, and Go Live with the game you are playing, right on the Frame. No PC, no desktop juggling.
 
-Part of **Trolli Tools**, a set of small, tested add-ons for the Steam Frame ([hub](https://github.com/DerTrolli/frame-hand-tests)).
+Part of **Trolli Tools**, a set of small add-ons for the Steam Frame ([hub](https://github.com/DerTrolli/frame-hand-tests)).
 
 > [!WARNING]
 > **Early beta.** Frame Cord has been tested on one Steam Frame so far. It is a third-party Discord client: using client mods breaks Discord's Terms of Service. Vencord's own README says no bans for client mods are known, but if losing your account would be a disaster, do not use any client mod (see [Discord and your account](#discord-and-your-account)).
@@ -15,7 +15,7 @@ On the Frame, open the desktop, start **Konsole** (the terminal) and paste:
 curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/install.sh | bash
 ```
 
-It takes about a minute. Everything goes into your home folder; it needs no `sudo` and survives SteamOS updates.
+Everything goes into your home folder and needs no `sudo`, so a SteamOS update should not remove it.
 
 **What it changes**
 - Adds Frame Cord to the app menu and starts it when the Frame starts (use `--no-autostart` to skip that).
@@ -31,17 +31,19 @@ It takes about a minute. Everything goes into your home folder; it needs no `sud
 
 ## Go Live with your game
 
-In a voice channel, press **Go Live** (screen share) and pick **Headset view (both eyes)**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, so your game keeps its frame rate. Choose 480p or 720p; 480p is lighter on the Frame and the battery.
+In a voice channel, press **Go Live** (screen share) and pick **Headset view**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, which costs far less CPU than encoding in software. Choose **720p at 30 fps**: that is the setting we tested on a headset.
 
 ## What works today
 
 | Feature | State |
 | --- | --- |
-| Voice chat, mic, speakers, camera | Works (tested on a Frame) |
-| Go Live of the headset view, hardware encoded | Works (tested on a Frame: full Beat Saber song at 720p30) |
+| Voice chat, mic, speakers, camera | Tested on a Frame |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Colours are probably slightly off. 480p and 60 fps are not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
-| Updates and rollback | Works |
-| Sharing only the game's sound | Not working yet: the game's audio may not appear in the audio picker |
+| Updates | Tested on a Frame |
+| Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |
+| Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
+| Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
 | Discord as a SteamVR dashboard tab | Experimental, off by default (`FRAME_CORD_OVERLAY=1`) |
 
 ## Troubleshooting
@@ -50,7 +52,7 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view (bo
   ```bash
   ~/.local/share/frame-cord/install.sh --check
   ```
-  It only reads, and it removes personal data (your user name, home folder, addresses and tokens) before printing. Please look it over before posting anyway.
+  It changes nothing and removes common personal data (your user name, home folder, addresses, e-mail, tokens, invite links). It cannot recognise every name, so read it before you post it: the repository is public.
 - **It got worse after an update:** `~/.local/share/frame-cord/install.sh --rollback` goes back one version.
 - **Remove it completely:** `~/.local/share/frame-cord/install.sh --remove`. Your Discord login stays in `~/.config/frame-cord` until you delete that folder.
 - **Logs:** `~/.local/share/frame-cord/app.log` (the app) and `launcher.log` (installs and updates).
@@ -62,9 +64,9 @@ Frame Cord is [Vesktop](https://github.com/Vencord/Vesktop) with a small set of 
 
 ## How it is built
 
-Frame Cord is not a loose fork: it is Vesktop at a pinned, checksummed version plus a patch queue (`app/patches/`). Every release is built by CI and published only after these pass: Vesktop's own lint and type checks, our browser, unit and end-to-end tests (including hardware Go Live in Electron), installer tests against a fake GitHub, and a launch test of the real ARM64 build. Changes are tried on a real Steam Frame before they are merged. A weekly job checks for new Vesktop versions and opens a pull request only if all of that still passes.
+Frame Cord is not a loose fork: it is Vesktop at a pinned, checksummed version plus a patch queue (`app/patches/`). Every release is built by CI and published only after these pass: Vesktop's own lint and type checks, our browser, unit and end-to-end tests (including hardware Go Live in Electron), installer tests against a fake GitHub, and a launch test of the real ARM64 build. There is no Steam Frame in CI. What was tried on a real one, and what was not, is listed in [Status](docs/STATUS.md). A weekly job checks for new Vesktop versions and opens a pull request only if all of that still passes.
 
-Frame Cord is developed with help from AI coding assistants (Claude, by Anthropic). Each change is reviewed, tested as above and checked on the device.
+Frame Cord is developed with help from AI coding assistants (Claude, by Anthropic). Each change is reviewed and tested as above.
 
 ## Building and testing (for contributors)
 

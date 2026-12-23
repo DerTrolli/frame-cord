@@ -2,16 +2,24 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
-## 1.7.2-frame.25 (Dec 18, unreleased until merged)
-- Ready to share with friends: Frame Cord's own welcome screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
-- Installer: the shared Trolli Tools terminal style ("Done:", "Note:", "Problem:", never red), a banner, a free-space and system preflight, and "Next steps" after install. New `--check` prints a health report with personal data removed, for bug reports; `--version` and `--yes` for the Trolli Tools menu.
-- The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there.
+## 1.7.2-frame.25 (not released yet)
+- Welcome screen: Frame Cord's own first screen in the Trolli Tools style replaces Vesktop's setup form (no Discord branch, tray, import or autostart options that do not fit the Frame; Rich Presence off by default to save battery). Strings a friend sees during first start say Frame Cord (patch 0032).
+- Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
+- The release tarball carries `LICENSE.frame-cord.txt` and `THIRD-PARTY-NOTICES.md`; the build checks that Electron's and Chromium's licence files are there. The release job is the only CI step that can write.
+
+Installer and launcher. `tools/install.sh` comes from `main` at every app start, so this part does not wait for a release:
+- The shared Trolli Tools terminal style ("Done:", "Note:", "Problem:", never red), a banner, a free-space and system preflight, and "Next steps" after install.
+- `--check` prints a health report for bug reports. It leaves the Discord page's own log lines out and removes common personal data. `--version` and `--yes` are for the Trolli Tools menu.
+- Launcher v6: with the SteamVR overlay on, a crashed app is started again and the camera feed restored (the overlay helper that was still closing counted as another running Frame Cord). The Restart button no longer lowers the app's priority a step each time.
+- Downloads are https-only and `~/.local/share/frame-cord` is private to your user.
+
+Tools and docs:
+- `get.sh` installs the probe into `~/.local/share/frame-cord-probe` and no longer wipes an installed Frame Cord; the probe hides the user name everywhere; `try-vesktop.sh` keeps the Discord page's console lines out of its report.
 - README rewritten for people trying Frame Cord for the first time; bug report template.
 
-## 1.7.2-frame.24 (Dec 17, unreleased until merged)
-- Lite (on battery) caps a new Go Live at 480p30 (Lite lever 3). The saved quality is kept and comes back when plugged in; a running stream is never changed.
-- Overlay: a helper that cannot start (missing or not executable) now gives up with a clear log line instead of leaving the overlay silently dead; other spawn errors retry (patch 0031).
-- Tools (Dec 18 review): `get.sh` installs the probe into `~/.local/share/frame-cord-probe` and no longer wipes an installed Frame Cord; the probe hides the user name everywhere; `try-vesktop.sh` keeps the Discord page's console lines out of the report; installer downloads are https-only and `~/.local/share/frame-cord` is private to your user; the release job is the only CI step that can write.
+## 1.7.2-frame.24 (Dec 20)
+- Frame Cord quits the normal way on TERM, INT and HUP, so the camera feed and ffmpeg are cleaned up, with a forced exit after 8 s (patch 0030).
+- The start environment is logged, to find out why a start once failed with "Missing X server or $DISPLAY".
 
 ## 1.7.2-frame.23 to .15 (Dec 14)
 - .23: overlay call bar stays quiet while Vencord starts; every action logs which path worked.

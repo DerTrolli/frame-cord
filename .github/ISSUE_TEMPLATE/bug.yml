@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting. This repository is public: never paste tokens, passwords, recordings or your Frame's serial number.
-        Run `~/.local/share/frame-cord/install.sh --check` in Konsole first. It removes personal data, but please look it over.
+        Run `~/.local/share/frame-cord/install.sh --check` in Konsole first. It removes common personal data but cannot recognise every name, so read it before you paste it.
   - type: textarea
     id: what
     attributes:

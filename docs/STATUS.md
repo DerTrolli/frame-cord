@@ -50,6 +50,7 @@ Whether all patches apply together has not been tried.
 | Autostart with the headset | **Not verified** | The installer writes a `~/.config/autostart` entry. |
 | Lite profile on battery | Unplugged behaviour not verified | Battery detection reads sysfs. |
 | Rollback (`install.sh --rollback`) | Not verified on the device | Covered by installer tests. |
+| Welcome screen, installer with `--check`, `--version`, `--yes` | **Not seen on the headset** | Built and tested offline. [What to check](TESTING.md#what-only-the-device-can-check). |
 | SteamVR window (`FRAME_CORD_OVERLAY=1`) | **Never used by hand** | Start tests over SSH on frame.18 to frame.20 left the compositor running (0.29 ms per frame on frame.18). Pointer, scroll, keyboard, call bar and Restart are untested. |
 | Fist-to-face mute, controller menu | Not built | `fc-input-probe` ships to decide the design. |
 | Quit fix of frame.24 | Not tried on the device | |
