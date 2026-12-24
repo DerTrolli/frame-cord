@@ -1,4 +1,5 @@
-// Unit tests for src/main/frameOverlayCore.ts (pure logic of the SteamVR overlay, Electron side).
+// Unit tests for src/main/frameOverlayCore.ts, frameOverlayGuard.ts and frameWindow.ts (logic of the SteamVR overlay,
+// Electron side).
 // Usage: node core.mjs <patched vesktop source dir>
 import path from "node:path";
 import fs from "node:fs";
@@ -9,10 +10,45 @@ import { loader } from "../lib.mjs";
 const src = path.resolve(process.argv[2] ?? ".");
 const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fc-ov-core-")), "core.cjs");
 await loader(src)("esbuild").build({
-    stdin: { contents: `export * from "./src/main/frameOverlayCore";`, resolveDir: src, loader: "ts" },
+    stdin: { contents: `export * from "./src/main/frameOverlayCore"; export * from "./src/main/frameOverlayGuard";`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "node", format: "cjs", outfile: out, logLevel: "silent"
 });
 const c = createRequire(import.meta.url)(out);
+
+// frameWindow.ts decides at its load: it gets stand-ins (read from globalThis.FW) and is loaded afresh per start
+const windowOut = path.join(path.dirname(out), "window.cjs");
+const stubs = {
+    electron: "export const app = { on: (e, f) => (FW.on[e] = f), getLocale: () => 'de-DE', quit: () => FW.quits++, exit: () => FW.exits++ };",
+    "./constants": "export const DATA_DIR = FW.dir;",
+    "./frame": "export const IS_GAMESCOPE = FW.gamescope;",
+    "./frameOverlay": "export class FrameOverlay { constructor(wc, o) { FW.options = o; } start() { return Promise.resolve(); } stopNow() { FW.stopped++; } } export const runLauncher = l => FW.launched.push(l);",
+    "./settings": "export const Settings = { store: FW.settings }; export const State = { store: FW.state };",
+    "./utils/ipcWrappers": "export const handle = (e, f) => (FW.ipc[e] = f); export const handleSync = handle;"
+};
+await loader(src)("esbuild").build({
+    stdin: { contents: `export * from "./src/main/frameWindow"; export { IpcEvents } from "./src/shared/IpcEvents";`, resolveDir: src, loader: "ts" },
+    bundle: true, platform: "node", format: "cjs", outfile: windowOut, logLevel: "silent",
+    plugins: [{ name: "stubs", setup(b) {
+        b.onResolve({ filter: /^(electron|\.\/(constants|frame|frameOverlay|settings|utils\/ipcWrappers))$/ }, a => ({ path: a.path, namespace: "stub" }));
+        b.onLoad({ filter: /.*/, namespace: "stub" }, a => ({ contents: stubs[a.path] }));
+        b.onResolve({ filter: /^shared\// }, a => ({ path: path.join(src, "src", a.path + ".ts") }));
+    } }]
+});
+const req = createRequire(import.meta.url);
+function startApp(dir, settings, env = {}) {
+    const helper = path.join(dir, "fc-overlay");
+    fs.writeFileSync(helper, "", { mode: 0o755 });
+    const FW = (globalThis.FW = { dir, gamescope: true, settings, state: {}, on: {}, ipc: {}, launched: [], quits: 0, exits: 0, stopped: 0 });
+    for (const k of Object.keys(process.env)) if (k.startsWith("FRAME_CORD_")) delete process.env[k];
+    Object.assign(process.env, { FRAME_CORD_OVERLAY_BIN: helper, ...env });
+    delete req.cache[windowOut];
+    const m = req(windowOut);
+    const log = console.log;
+    console.log = () => {};
+    try { m.registerFrameWindow(); m.startFrameWindow({}); } finally { console.log = log; }
+    const ask = () => FW.ipc[m.IpcEvents.FRAME_WINDOW_GET]();
+    return { FW, m, ask, marker: () => c.readGuard(path.join(dir, "overlay-run.json")), call: (ev, v) => FW.ipc[m.IpcEvents[ev]]({}, v) };
+}
 
 const cases = [];
 const test = (name, fn) => cases.push([name, fn]);
@@ -33,10 +69,14 @@ test("helper path: next to the binary, FRAME_CORD_OVERLAY_BIN overrides; socket 
     eq(c.overlayPaths({}, 7).socket, "/tmp/frame-cord-overlay-7.sock", "fallback dir");
 });
 
-test("window options: offscreen 1280x800, hidden, no position, content size", () => {
-    const o = c.applyOverlayWindowOptions({ width: 900, height: 700, x: 5, y: 6, show: true, webPreferences: { sandbox: true, preload: "p.js" } });
-    eq([o.width, o.height, o.show, o.frame, "x" in o, "y" in o, o.useContentSize], [1280, 800, false, false, false, false, true], "window");
-    eq(o.webPreferences, { sandbox: true, preload: "p.js", offscreen: true }, "webPreferences keep the rest and add offscreen");
+test("window options: the flat window stays visible at 1280x800; offscreen only when asked for", () => {
+    const given = () => ({ width: 900, height: 700, x: 5, y: 6, show: true, webPreferences: { sandbox: true, preload: "p.js" } });
+    const flat = c.applyOverlayWindowOptions(given(), false);
+    eq([flat.width, flat.height, flat.show, flat.frame, "x" in flat, "y" in flat, flat.useContentSize], [1280, 800, true, false, false, false, true], "flat window");
+    eq(flat.webPreferences, { sandbox: true, preload: "p.js" }, "not offscreen");
+    const off = c.applyOverlayWindowOptions(given(), true);
+    eq([off.width, off.height, off.show, off.useContentSize], [1280, 800, false, true], "offscreen window");
+    eq(off.webPreferences, { sandbox: true, preload: "p.js", offscreen: true }, "webPreferences keep the rest and add offscreen");
 });
 
 test("shared memory header layout (what the C++ helper reads)", () => {
@@ -161,6 +201,196 @@ test("call bar and restart messages: state line, actions, launcher path, helper 
     const p = new c.LineParser(m => got.push(m));
     p.push('{"t":"key","h":"08"}\n{"t":"kbd_done"}\n{"t":"kbd_closed"}\n{"t":"bar_click","id":"mute"}\n');
     eq(got.map(m => m.t), ["key", "kbd_done", "kbd_closed", "bar_click"], "phase 2 messages");
+});
+
+// ---- the floating window ---------------------------------------------------------------------------
+
+test("switch: off by default; the setting turns it on, a bad last run keeps it off, the environment wins", () => {
+    const on = (env, setting, blocked, gamescope = true, helper = true) => c.overlayEnabled(gamescope, env, helper, setting, blocked);
+    eq(on({}, false, false), false, "off by default");
+    eq(on({}, true, false), true, "the setting");
+    eq(on({}, true, true), false, "blocked after a bad run");
+    eq(on({ FRAME_CORD_OVERLAY: "1" }, false, true), true, "FRAME_CORD_OVERLAY=1 beats both");
+    eq(on({ FRAME_CORD_OVERLAY: "0" }, true, false), false, "FRAME_CORD_OVERLAY=0 beats the setting");
+    eq(on({ FRAME_CORD_OVERLAY: "" }, true, false), true, "an empty variable is not set");
+    eq(on({}, true, false, false), false, "not outside gamescope");
+    eq(on({ FRAME_CORD_OVERLAY: "1" }, true, false, true, false), false, "not without the helper");
+});
+
+test("helper options: wrist and hidden start, the environment wins over the setting", () => {
+    eq(c.helperWindowArgs({}, undefined), [], "nothing chosen: the helper's defaults");
+    eq(c.helperWindowArgs({}, "right"), ["--wrist", "right"], "setting");
+    eq(c.helperWindowArgs({}, "off"), ["--no-wrist"], "setting off");
+    eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WRIST: "left" }, "off"), ["--wrist", "left"], "environment wins");
+    eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WRIST: "off" }, "right"), ["--no-wrist"], "environment off");
+    eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WRIST: "both" }, "right"), ["--wrist", "right"], "nonsense is ignored");
+    eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WINDOW: "0", FRAME_CORD_OVERLAY_BAR_GAP: "0.05" }), ["--window-hidden", "--bar-gap", "0.05"], "hidden start and bar gap");
+    eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WINDOW: "1", FRAME_CORD_OVERLAY_BAR_GAP: "-1" }), [], "1 and a bad gap: nothing");
+});
+
+test("a page of another size is scaled as a whole with bars, and the laser maps back onto it", () => {
+    eq(c.fitInto(1280, 800, 1280, 800), null, "same size");
+    eq(c.fitInto(1279, 799, 1280, 800), null, "a pixel off is copied as it is");
+    eq(c.fitInto(0, 800, 1280, 800), null, "empty");
+    const wide = c.fitInto(1920, 1080, 1280, 800);
+    eq([wide.x, wide.y, wide.w, wide.h], [0, 40, 1280, 720], "1080p: bars above and below");
+    eq(c.fromOverlay(wide, 640, 400), { x: 960, y: 540 }, "middle stays middle");
+    eq(c.fromOverlay(wide, 0, 0), { x: 0, y: 0 }, "in the bar: the nearest point of the page");
+    eq(c.fromOverlay(wide, 1279, 799), { x: 1918.5, y: 1079 }, "clamped inside the page");
+    const tall = c.fitInto(400, 800, 1280, 800);
+    eq([tall.x, tall.y, tall.w, tall.h, tall.scale], [440, 0, 400, 800, 1], "bars left and right");
+});
+
+test("new lines: surface, the window's state (kept as it is), quit_app; the answers", () => {
+    const got = [];
+    const p = new c.LineParser((m, line) => got.push([m.t, line]));
+    const win = '{"t":"win","open":0,"pin":1,"lock":1,"block":0,"w":1.250,"pose":"1.0000,0.0000"}';
+    p.push('{"t":"surface","s":"win"}\n' + win + '\n{"t":"quit_app"}\n');
+    eq(got.map(g => g[0]), ["surface", "win", "quit_app"], "types");
+    eq(got[1][1], win, "the line itself is handed on unchanged");
+    eq(c.WIN_FRESH_LINE, '{"t":"win","fresh":1}\n', "fresh");
+    eq(c.QUIT_ACK_LINE, '{"t":"quit_ack"}\n', "ack");
+});
+
+const box = { editing: true, multi: true, max: 2000, desc: "Message" };
+const line1 = { editing: true, multi: false, max: 256, desc: "Search" };
+
+test("which keyboard: SteamVR's in the menu tab, the page's in the window", () => {
+    const k = new c.KeyboardRouter();
+    assert(k.report(line1)?.includes('"show":1') && !k.panel, "tab (the default): SteamVR's");
+    eq(k.report({ editing: false }), '{"t":"kbd","show":0}\n', "and it hides");
+    eq(k.setSurface("win"), null, "nothing open: nothing to say");
+    eq(k.report(line1), null, "window: no SteamVR keyboard");
+    assert(k.panel && k.isOpen(), "the page's keyboard, at once for a single line field");
+    eq(k.report({ editing: false }), null, "leaving the field");
+    assert(!k.panel && !k.isOpen(), "closes it");
+});
+
+test("which keyboard: the message box, which Discord focuses by itself, only opens it when pressed", () => {
+    const k = new c.KeyboardRouter();
+    k.setSurface("win");
+    k.report(box);
+    assert(!k.panel, "focus alone: not opened");
+    k.report({ ...box, press: true });
+    assert(k.panel, "pressed: opened");
+    k.report(box);
+    assert(k.panel, "a later report without a press keeps it");
+    k.panel = false;  // its Hide key
+    k.report(box);
+    assert(!k.panel, "stays hidden");
+    k.report({ ...box, press: true });
+    assert(k.panel, "until the box is pressed again");
+});
+
+test("which keyboard: going from tab to window and back", () => {
+    const k = new c.KeyboardRouter();
+    k.report(box);
+    eq(k.setSurface("win"), '{"t":"kbd","show":0}\n', "SteamVR's keyboard is closed when the window is pressed");
+    eq(k.setSurface("win"), null, "same surface again");
+    k.report({ ...box, press: true });
+    assert(k.panel, "page keyboard");
+    eq(k.setSurface("tab"), null, "a change alone says nothing");
+    assert(k.panel, "and leaves the page's keyboard open");
+    assert(k.report({ ...box, press: true })?.includes('"show":1'), "pressed in the tab: SteamVR's");
+    assert(!k.panel, "page keyboard closed");
+    k.closed();
+    assert(k.report(box)?.includes('"show":1'), "closed by the user: the next report shows it again, as before");
+    k.setSurface("win"); k.report({ ...box, press: true });
+    k.reset();
+    eq([k.getSurface(), k.panel], ["tab", false], "a new helper starts with the tab");
+});
+
+test("keyboard language: the chosen one, else German for a German system", () => {
+    eq([c.keyboardLayout(undefined, "de-DE"), c.keyboardLayout(undefined, "de"), c.keyboardLayout(undefined, "en-US"), c.keyboardLayout(undefined, "fr"), c.keyboardLayout(undefined, "den")], ["de", "de", "en", "en", "en"], "system");
+    eq([c.keyboardLayout("en", "de-DE"), c.keyboardLayout("de", "en-US"), c.keyboardLayout("fr", "de")], ["en", "de", "de"], "chosen");
+});
+
+test("protection: a run that did not end by a normal quit keeps the window off", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-guard-"));
+    const f = path.join(dir, "sub", "overlay-run.json");
+    eq(c.readGuard(f), null, "no marker: fine");
+    c.armGuard(f);
+    eq(c.readGuard(f), "unclean", "still armed at the next start");
+    c.disarmGuard(f);
+    eq([c.readGuard(f), fs.existsSync(f)], [null, false], "a normal quit removes it");
+    for (const why of ["helper", "compositor"]) {
+        c.armGuard(f); c.tripGuard(f, why);
+        eq(c.readGuard(f), why, "tripped: " + why);
+        c.disarmGuard(f);
+        eq(c.readGuard(f), why, "a normal quit does not remove the reason");
+        c.clearGuard(f);
+        eq(c.readGuard(f), null, "switched on again");
+    }
+    for (const junk of ["", "{", '{"state":"off","reason":"other"}', "null"]) {
+        fs.writeFileSync(f, junk);
+        eq(c.readGuard(f), "unclean", "unreadable marker " + JSON.stringify(junk));
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("protection: the compositor counts as gone only while its server lives on, and twice in a row", () => {
+    const proc = fs.mkdtempSync(path.join(os.tmpdir(), "fc-proc-"));
+    const put = (pid, comm, state = "S") => { fs.mkdirSync(path.join(proc, String(pid)), { recursive: true }); fs.writeFileSync(path.join(proc, String(pid), "stat"), `${pid} (${comm}) ${state} 1 1\n`); };
+    const kill = pid => fs.rmSync(path.join(proc, String(pid)), { recursive: true, force: true });
+    const w = new c.CompositorWatch(proc);
+    w.look();
+    eq([w.gone(), w.gone()], [false, false], "no SteamVR: nothing to miss");
+    put(10, "vrserver"); put(11, "vrcompositor"); put(12, "bash");
+    w.look();
+    eq([w.gone(), w.gone()], [false, false], "both there");
+    kill(11);
+    w.look();  // a new helper looks again: what was known stays
+    eq([w.gone(), w.gone()], [false, true], "gone for two looks");
+    put(11, "vrcompositor"); w.look();
+    kill(11); kill(10);
+    eq([w.gone(), w.gone(), w.gone()], [false, false, false], "SteamVR ended as a whole");
+    put(10, "vrserver"); put(11, "vrcompositor"); w.look();
+    put(11, "vrcompositor", "Z");
+    eq([w.gone(), w.gone()], [false, true], "crashed but not collected yet");
+    put(11, "other"); w.look(); 
+    eq(w.gone(), true, "its number now belongs to something else");
+    fs.rmSync(proc, { recursive: true, force: true });
+});
+
+test("in the app: off until switched on; armed while it runs, disarmed by a normal quit", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-fw-"));
+    let a = startApp(dir, {});
+    eq([a.m.OVERLAY, !!a.FW.options, a.marker(), a.ask().running, a.ask().available], [false, false, null, false, true], "as it comes");
+    a = startApp(dir, { frameWindow: true, frameWrist: "right" });
+    eq([a.m.OVERLAY, a.m.OVERLAY_OFFSCREEN, a.marker()], [true, false, "unclean"], "switched on: the marker is there before anything runs");
+    assert(a.FW.options.helperArgs.join(" ").includes("--wrist right"), "wrist setting reaches the helper");
+    a.FW.on["will-quit"]();
+    eq([a.marker(), a.FW.stopped], [null, 1], "normal quit");
+    eq(startApp(dir, {}, { FRAME_CORD_OVERLAY: "1" }).m.OVERLAY, true, "the variable switches it on");
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("in the app: after a run that did not end well the window stays off until it is switched on again", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-fw-"));
+    startApp(dir, { frameWindow: true });  // no will-quit: killed
+    let a = startApp(dir, { frameWindow: true });
+    eq([a.m.OVERLAY, !!a.FW.options, a.ask().trouble], [false, false, "unclean"], "off, and the page is told why");
+    a.call("FRAME_WINDOW_RESET");
+    eq([a.ask().trouble, a.marker()], [null, null], "switched on again");
+    a.call("FRAME_WINDOW_RESTART");
+    eq(a.FW.launched.length, 1, "restart runs the launcher");
+    a = startApp(dir, { frameWindow: true });
+    a.FW.options.onTrouble("helper");
+    a.FW.on["will-quit"]();
+    eq([a.marker(), a.ask().trouble], ["helper", "helper"], "a crashing helper is remembered across a normal quit");
+    a = startApp(dir, { frameWindow: true }, { FRAME_CORD_OVERLAY: "1" });
+    eq([a.m.OVERLAY, a.marker()], [true, "unclean"], "the variable wins (the start test over SSH), and the run is guarded again");
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("in the app: the keyboard language is kept in the state, junk is not", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-fw-"));
+    const a = startApp(dir, {});
+    eq(a.ask().layout, "de", "from the system");
+    a.call("FRAME_WINDOW_SET_LAYOUT", "en");
+    a.call("FRAME_WINDOW_SET_LAYOUT", "xx");
+    eq([a.ask().layout, a.FW.state.frameKeyboardLayout], ["en", "en"], "chosen");
+    fs.rmSync(dir, { recursive: true, force: true });
 });
 
 let failed = 0;

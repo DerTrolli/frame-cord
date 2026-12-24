@@ -1,5 +1,5 @@
 // (xvfb screen 1920x1080 by default: a screen of exactly 1280x800 makes Chromium paint 1279x799; E2E_SCREEN=1280x800x24 tries that.)
-// End to end: the real frameOverlay.ts in Electron (offscreen window, xvfb) + the real fc-overlay
+// End to end: the real frameOverlay.ts in Electron (offscreen window, then the normal flat window; xvfb) + the real fc-overlay
 // helper + the mock libopenvr (scripted by an events file). Usage: node e2e.mjs <patched vesktop dir> <helper bin dir>
 import path from "node:path";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ if (!fs.existsSync(path.join(binDir, "fc-overlay"))) { console.log("FAIL overlay
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "fc-ov-e2e-"));
 const esbuild = loader(src)("esbuild");
 await esbuild.build({
-    stdin: { contents: `export * from "./src/main/frameOverlay"; export * from "./src/main/frameOverlayCore"; export { IpcEvents } from "./src/shared/IpcEvents";`, resolveDir: src, loader: "ts" },
+    stdin: { contents: `export * from "./src/main/frameOverlay"; export * from "./src/main/frameOverlayCore"; export * from "./src/main/frameOverlayGuard"; export { IpcEvents } from "./src/shared/IpcEvents";`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "node", format: "cjs", outfile: path.join(work, "overlay.cjs"), external: ["electron"], logLevel: "silent"
 });
 // the real preload part (frameOverlayNative) exposed as VesktopNative.frameOverlay, and the real renderer scripts, injected into the test page
@@ -28,19 +28,21 @@ await esbuild.build({
     bundle: true, platform: "node", format: "cjs", outfile: path.join(work, "preload.cjs"), external: ["electron", "electron/renderer"], logLevel: "silent"
 });
 await esbuild.build({
-    stdin: { contents: `import "./src/renderer/frame/overlayKeyboard"; import "./src/renderer/frame/overlayCallBar";`, resolveDir: src, loader: "ts" },
+    stdin: { contents: `import "./src/renderer/frame/overlayKeyboard"; import "./src/renderer/frame/overlayScreenKeyboard"; import "./src/renderer/frame/overlayCallBar";`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "browser", format: "iife", outfile: path.join(work, "renderer.js"), logLevel: "silent"
 });
 const fakeLauncher = path.join(work, "fake-launcher.sh");
 const marker = path.join(work, "launcher-ran");
 fs.writeFileSync(fakeLauncher, `#!/bin/sh\necho "run $$ $PPID" >> "${marker}"\n`, { mode: 0o755 });
 fs.writeFileSync(path.join(work, "events"), "");
+fs.mkdirSync(path.join(work, "flat"));
 const cfg = {
     bundle: path.join(work, "overlay.cjs"), page: path.join(here, "page.html"), helper: path.join(binDir, "fc-overlay"),
     preload: path.join(work, "preload.cjs"), renderer: path.join(work, "renderer.js"), fakeLauncher, marker, ppm: path.join(work, "bar.ppm"),
     socket: path.join(work, "overlay.sock"), shm: path.join(work, "overlay-shm"), mockLog: path.join(work, "mock.log"),
     // the helper writes settings and action files: into this directory, never into the real home
-    home: { HOME: work, XDG_CONFIG_HOME: "", XDG_RUNTIME_DIR: work, FC_VRSERVER_PORT: "1" }, events: path.join(work, "events")
+    home: { HOME: work, XDG_CONFIG_HOME: "", XDG_RUNTIME_DIR: work, FC_VRSERVER_PORT: "1" }, events: path.join(work, "events"),
+    flat: path.join(work, "flat"), flatTest: path.join(here, "flat.cjs")
 };
 const env = { ...process.env, OVERLAY_E2E: JSON.stringify(cfg), ELECTRON_DISABLE_SECURITY_WARNINGS: "1" };
 delete env.NODE_OPTIONS; delete env.ELECTRON_RUN_AS_NODE;

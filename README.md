@@ -44,6 +44,16 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view**. 
 
 With Nitro, the picker also offers **1080p (test)** at 30 fps. It has not been tried on a headset yet. If it gives no picture, Frame Cord streams at 720p and says so. If a stream has to run without the hardware encoder, Frame Cord says that too, because games may stutter.
 
+## The SteamVR window (beta, not yet tried on a headset)
+
+Discord in its own window in the room, also while a game runs. It is off until you switch it on: in Discord's settings, Frame Cord's section **SteamVR window (beta)**, then **Restart now**.
+
+- Press down on the left D-pad twice to hide or show it. Hold grab to move it. Pull a corner to resize it.
+- It has its own keyboard (English or German), and Mute and Full mute appear on your wrist during a call.
+- Before you use it in the headset, run the start test in Konsole or over SSH, with SteamVR running: `~/.local/share/frame-cord/install.sh --window-check`
+
+The details and the test steps are in [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md).
+
 ## What works today
 
 | Feature | State |
@@ -57,7 +67,7 @@ With Nitro, the picker also offers **1080p (test)** at 30 fps. It has not been t
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
 | Frame Cord's own launch screen and settings page | Covered by automated tests, not seen on a Frame yet |
 | Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
-| Discord as a SteamVR dashboard tab | Experimental, off by default (`FRAME_CORD_OVERLAY=1`) |
+| SteamVR window and tab in the SteamVR menu (beta) | Off by default. Tested against a stand-in for SteamVR, not yet tried on a headset |
 
 ## Troubleshooting
 
@@ -130,7 +140,8 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
 | `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
-| `FRAME_CORD_OVERLAY` | off | `1` shows Discord in SteamVR: a tab in its menu with keyboard and call bar, and a floating window that stays when the menu closes (opt-in, gamescope only, not yet tried in a headset, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
+| `FRAME_CORD_OVERLAY` | the setting | `1` or `0` switches the SteamVR window and menu tab on or off, whatever the setting says (gamescope only, beta, not yet tried on a headset, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
+| `FRAME_CORD_OVERLAY_WRIST`, `_WINDOW`, `_OFFSCREEN` | setting, on, off | Wrist buttons `left`, `right` or `off`; `_WINDOW=0` starts the window hidden; `_OFFSCREEN=1` paints off screen, without the flat window |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |
 | `FRAME_CORD_OVERLAY_BAR_GAP` | 0.14 | Metres between the dashboard tab and the call bar |
 | `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |
@@ -141,7 +152,6 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
 | `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
 | `FRAME_CORD_PROFILE` | auto | `full` or `lite` overrides the power profile |
-| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab (experimental) |
 | `FRAME_CORD_OVERLAY_BIN`, `_SCROLL`, `_BAR_GAP` | built in | Overlay helper path, scroll pixels per step (100), call bar gap in metres (0.14) |
 | `FRAME_CORD_STOP_AFTER` | none | For tests: quit after this many seconds |
 | `FRAME_CORD_LOG` | on | `0` stops the app from setting up `app.log` itself |

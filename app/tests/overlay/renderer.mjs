@@ -15,6 +15,7 @@ const bundle = async name => {
     return createRequire(import.meta.url)(out);
 };
 const kb = await bundle("overlayKeyboard");
+const sk = await bundle("overlayScreenKeyboard");
 const cb = await bundle("overlayCallBar");
 
 const cases = [];
@@ -26,6 +27,25 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // fake elements: what editableInfo reads
 const el = (tag, o = {}) => ({ nodeType: 1, tagName: tag, readOnly: false, disabled: false, maxLength: -1, type: undefined, isContentEditable: false, placeholder: "",
     getAttribute(n) { return o.attrs?.[n] ?? null; }, contains(x) { return x === this; }, ...o });
+
+const typed = rows => rows.map(r => r.map(k => k.text ?? "<" + (k.act ?? "") + ">").join(""));
+
+test("page keyboard: German and English letters, digits, Shift, symbols; the same control keys in both", () => {
+    const de = typed(sk.keyboardRows("de", "letters", false)), en = typed(sk.keyboardRows("en", "letters", false));
+    eq(de.slice(0, 4), ["1234567890ß", "qwertzuiopü", "asdfghjklöä", "<shift>yxcvbnm,.-\b"], "German");
+    eq(en.slice(0, 4), ["1234567890", "qwertyuiop", "asdfghjkl'", "<shift>zxcvbnm,.?\b"], "English");
+    eq(en[4], de[4], "the same bottom row");
+    eq(de[4], "<page><lang>\t\x1b[D \x1b[C@\n<hide>", "?123, language, Tab, arrows, space, @, Enter, hide");
+    eq(typed(sk.keyboardRows("de", "letters", true)).slice(0, 2), ['!"§$%&/()=?', "QWERTZUIOPÜ"], "German with Shift");
+    eq(typed(sk.keyboardRows("en", "letters", true))[0], "!@#$%^&*()", "English with Shift");
+    const sym = typed(sk.keyboardRows("en", "symbols", false));
+    for (const ch of "@#$%&*()[]{}<>/\\!?:;\"'_~^|=+-") assert(sym.join("").includes(ch), "symbol " + ch);
+    for (const lang of ["en", "de"]) for (const [page, shift] of [["letters", false], ["letters", true], ["symbols", false]]) {
+        const keys = sk.keyboardRows(lang, page, shift).flat();
+        assert(keys.every(k => k.label && (k.text === undefined) !== (k.act === undefined)), "every key has a label and either types or does something");
+        assert(keys.every(k => k.text === undefined || k.text.length <= 8), "short enough to be accepted by the main process");
+    }
+});
 
 test("editableInfo: inputs, textareas and contenteditable count; checkboxes, read-only, disabled and plain elements do not", () => {
     eq(kb.editableInfo(el("INPUT", { type: "text", placeholder: "Search" })), { multi: false, max: 256, desc: "Search" }, "text input");
@@ -49,6 +69,36 @@ function fakeDoc() {
     return d;
 }
 const fire = (d, type, target) => { const e = new Event(type); Object.defineProperty(e, "target", { value: target }); d.dispatchEvent(e); };
+
+test("keyboard tracking: a press is reported as one, also in a window that gets no focus events", async () => {
+    const d = fakeDoc(), got = [];
+    const off = kb.installOverlayKeyboard(d, r => got.push(r), () => {});
+    const a = el("TEXTAREA"), btn = el("BUTTON");
+    // no focusin: the window does not have the desktop's focus. The press moved the focus all the same
+    d.activeElement = a; fire(d, "pointerup", a);
+    await sleep(30);
+    eq(got, [{ editing: true, multi: true, max: 2000, desc: "", press: true }], "pressed into the field");
+    await sleep(500);
+    eq(got.length, 1, "the later look finds nothing new");
+    // a press elsewhere that leaves the focus where it is says nothing
+    fire(d, "pointerup", btn);
+    await sleep(500);
+    eq(got.length, 1, "nothing");
+    // a press elsewhere that takes the focus away
+    d.activeElement = d.body; fire(d, "pointerup", btn);
+    await sleep(30);
+    eq(got[1], { editing: false }, "left the field");
+    // Discord moves the focus into the message box a moment after a click on a channel
+    fire(d, "pointerup", btn);
+    await sleep(100);
+    d.activeElement = a;
+    await sleep(450);
+    eq(got[2], { editing: true, multi: true, max: 2000, desc: "" }, "found by the later look, not as a press");
+    off();
+    d.activeElement = d.body; fire(d, "pointerup", btn);
+    await sleep(500);
+    eq(got.length, 3, "removed");
+});
 
 test("keyboard tracking: focus reports, field to field has no blur in between, blur reports after a grace time, tap reports again", async () => {
     const d = fakeDoc(), got = [], logs = [];

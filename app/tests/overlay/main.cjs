@@ -12,7 +12,7 @@ app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-gpu");
 
 const bail = (msg, code = 2) => { console.log("RESULTS:" + JSON.stringify({ fatal: msg })); app.exit(code); };
-setTimeout(() => bail("global timeout"), 150000).unref();
+setTimeout(() => bail("global timeout"), 240000).unref();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(fn, ms, what) {
     const t0 = Date.now();
@@ -342,6 +342,9 @@ app.whenReady().then(async () => {
         } finally { await own.stop(); }
         assert(since().lastIndexOf("LASER off framecord.window") > since().lastIndexOf("LASER on framecord.window"), "the laser is off afterwards");
     });
+
+    // the normal flat window: see flat.cjs
+    await require(cfg.flatTest)({ cfg, test, sleep, waitFor, assert, eq, read, logs, renderer: read(cfg.renderer) });
 
     console.log("RESULTS:" + JSON.stringify(results));
     app.exit(0);

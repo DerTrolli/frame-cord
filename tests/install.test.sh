@@ -1311,6 +1311,166 @@ fake_install() {
   : >"$HOME/.local/share/applications/frame-cord.desktop"
 }
 
+# --window-check: SteamVR, the call and crashes are stand-ins; the launcher is the real one.
+# vr_stubs puts them on PATH: $T/vr/vrserver and $T/vr/vrcompositor hold the "process ids".
+vr_stubs() {
+  export FC_VR="$T/vr" FC_SHIMS="$ROOT/shims" FRAME_CORD_WINDOW_CHECK_SECONDS=2
+  unset XDG_CONFIG_HOME
+  MARK="$HOME/.config/frame-cord/overlay-run.json"
+  mkdir -p "$FC_VR" "$T/vrbin" "$HOME/record" "$(dirname "$MARK")"
+  echo 100 >"$FC_VR/vrserver"; echo 200 >"$FC_VR/vrcompositor"
+  cat >"$T/vrbin/pgrep" <<'SH'
+#!/bin/sh
+for a; do case "$a" in vrserver|vrcompositor) cat "$FC_VR/$a" 2>/dev/null; [ -s "$FC_VR/$a" ]; exit ;; esac; done
+exec "$FC_SHIMS/pgrep" "$@"
+SH
+  printf '#!/bin/sh\ncat "$FC_VR/outputs" 2>/dev/null\nexit 0\n' >"$T/vrbin/pactl"
+  printf '#!/bin/sh\ncat "$FC_VR/core" 2>/dev/null\nexit 0\n' >"$T/vrbin/coredumpctl"
+  chmod +x "$T/vrbin/"*
+  export PATH="$T/vrbin:$PATH"
+  # What the app does at each start: write the lines of record/log to app.log, then stay until it is stopped
+  cat >"$HOME/record/on-start" <<'SH'
+#!/usr/bin/env bash
+echo "${FRAME_CORD_OVERLAY:-unset}" >>"$HOME/record/overlay"
+while IFS= read -r l; do echo "[main 2026-01-01T00:00:00Z log] $l"; done <"$HOME/record/log" >>"$HOME/.local/share/frame-cord/app.log"
+[ -x "$HOME/record/during" ] && "$HOME/record/during"
+while kill -0 "$PPID" 2>/dev/null; do sleep 0.2; done
+SH
+  chmod +x "$HOME/record/on-start"
+  applog
+}
+# applog LINE... : the overlay's lines of the next runs; none: a good start of this version
+applog() {
+  if [ $# = 0 ]; then
+    set -- "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes"
+  fi
+  printf '[FrameCord] overlay: %s\n' "$@" >"$HOME/record/log"
+}
+app_running() { pgrep -u "$(id -u)" -f "$APPS/" >/dev/null; }
+app_gone() { ! app_running; }
+check() { run_install --window-check; }
+
+case_window_check_refuses() {
+  publish 1.0.0
+  check_fails() { check; expect "$1: exit 1" eq "$RC" 1; expect "$1: says why" has "$OUT" "$2"; expect "$1: a Problem" has "$OUT" "Problem: "; expect "$1: app not started" eq "$(runs | tr -d ' ')" 0; }
+  vr_stubs
+  check_fails "not installed" "not installed"
+  installed; : >"$HOME/record/overlay"
+  : >"$FC_VR/vrserver"
+  check_fails "no SteamVR" "SteamVR is not running"
+  echo 100 >"$FC_VR/vrserver"; : >"$FC_VR/vrcompositor"
+  check_fails "no compositor" "compositor is not running"
+  echo 200 >"$FC_VR/vrcompositor"
+  printf 'Source Output #7\n\tProperties:\n\t\tapplication.process.binary = "frame-cord"\n' >"$FC_VR/outputs"
+  check_fails "in a call" "you seem to be in a call"
+  expect "no marker written" absent "$MARK"
+  # Somebody else's recording is not a call of ours
+  printf '\t\tapplication.process.binary = "obs"\n' >"$FC_VR/outputs"
+  check
+  expect "another program records: the test runs" eq "$RC" 0
+}
+
+case_window_check_passes() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  s0=$(date +%s)
+  check
+  expect "exit 0" eq "$RC" 0
+  expect "says passed" has "$OUT" "Passed."
+  expect "says the window was not seen" has "$OUT" "The window was not shown"
+  expect "ran about 2 s (took $(( $(date +%s) - s0 ))s)" test $(( $(date +%s) - s0 )) -le 12
+  expect "started with the overlay on" eq "$(cat "$HOME/record/overlay")" 1
+  expect "time box of the launcher" has "$BASE/launcher.log" "time box: stopping after 2 s"
+  expect "one start" eq "$(runs | tr -d ' ')" 1
+  expect "app stopped" wait_for 3 app_gone
+  expect "no marker left" absent "$MARK"
+  # a version without the floating window (frame.25): the same command, and it says what was tested
+  applog "helper ready (pid 5, 1280x800)"
+  check
+  expect "old version: exit 0" eq "$RC" 0
+  expect "old version: says so" has "$OUT" "the tab in the SteamVR menu"
+  # with the window seen, no note
+  applog "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes" "helper: window: shown at 0.00,1.50,-1.20, 1.00 m wide"
+  check
+  expect "shown: no note" not_has "$OUT" "was not shown"
+  # a marker from before stays as it was, though the run removes it as a normal quit does
+  printf '{"state":"off","reason":"helper"}\n' >"$MARK"
+  printf '#!/bin/sh\nrm -f "%s"\n' "$MARK" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  check
+  expect "marker: exit 0" eq "$RC" 0
+  expect "marker as before" eq "$(cat "$MARK" 2>/dev/null)" '{"state":"off","reason":"helper"}'
+}
+
+case_window_check_problems() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  fails() { # fails NAME TEXT
+    check
+    expect "$1: exit 1" eq "$RC" 1
+    expect "$1: Problem" has "$OUT" "Problem: "
+    expect "$1: $2" has "$OUT" "$2"
+    expect "$1: not passed" not_has "$OUT" "Passed"
+    expect "$1: app stopped" wait_for 3 app_gone
+  }
+  applog "helper ready (pid 5, 1280x800)" "helper reports error 6: uploads stopped"
+  fails "helper error" "errors from the overlay"
+  expect "shows the line" has "$OUT" "helper reports error 6"
+  expect "window left off" has "$MARK" '"state":"off"'
+  rm -f "$MARK"
+  applog "helper ready (pid 5, 1280x800)" "helper exited (code null, signal SIGSEGV)"
+  fails "helper crash" "errors from the overlay"
+  applog "helper ready (pid 5, 1280x800)" "helper exited (code 0, signal null)"
+  check
+  expect "a helper that left normally is fine" eq "$RC" 0
+  applog "helper: VR_Init failed: 108"
+  fails "never connected" "never connected"
+  applog
+  printf 'Thu 2026-01-01 12:00:00 UTC 42 1000 1000 SIGSEGV present /usr/lib/steamvr/bin/vrcompositor 9M\n' >"$FC_VR/core"
+  fails "core dump" "A program crashed during the test: vrcompositor"
+  rm -f "$FC_VR/core" "$MARK"
+  # the compositor gets another process id while the app runs: stopped at once
+  printf '#!/bin/sh\nsleep 1; echo 201 >"%s/vrcompositor"\n' "$FC_VR" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20
+  s0=$(date +%s)
+  fails "compositor restarted" "compositor stopped or started again"
+  expect "stopped early (took $(( $(date +%s) - s0 ))s)" test $(( $(date +%s) - s0 )) -le 10
+  expect "compositor: reason kept" has "$MARK" '"reason":"compositor"'
+}
+
+case_window_check_restores() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  # Frame Cord was running: closed for the test, started again after it
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  expect "running before" wait_for 5 app_running
+  wait_for 5 test -s "$HOME/record/overlay"
+  check
+  expect "exit 0" eq "$RC" 0
+  expect "says it restarts" has "$OUT" "Starting Frame Cord again"
+  two_after() { [ "$(wc -l <"$HOME/record/overlay")" -eq 3 ]; }
+  expect "started again (3 starts in all)" wait_for 5 two_after
+  expect "running after" wait_for 3 app_running
+  expect "the restart is a normal start" eq "$(tail -n 1 "$HOME/record/overlay")" unset
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  expect "the restarted launcher can be stopped again" wait_for 5 app_gone
+  # Stopped in the middle (TERM as from a closed session): app stopped, marker back, exit 130
+  printf '{"state":"off","reason":"helper"}\n' >"$MARK"
+  printf '#!/bin/sh\nrm -f "%s"\n' "$MARK" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=30 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 app_running
+  sleep 0.5
+  s0=$(date +%s)
+  kill -HUP "$wc"; wait "$wc"; rc=$?
+  expect "stopped: exit 130" eq "$rc" 130
+  expect "stopped quickly" test $(( $(date +%s) - s0 )) -le 8
+  expect "stopped: app gone" wait_for 3 app_gone
+  expect "stopped: marker as before" eq "$(cat "$MARK" 2>/dev/null)" '{"state":"off","reason":"helper"}'
+}
+
 case_check_report() {
   # Not installed: exit 1, still a report.
   run_install --check
@@ -2027,6 +2187,7 @@ CASES=(
   autostart_kept update_new_version update_nothing_new update_rolled_back update_waits_for_background
   update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
   update_keeps_running_version update_running_was_rolled_back
+  window_check_refuses window_check_passes window_check_problems window_check_restores
 )
 
 FAILED=0 RAN=0

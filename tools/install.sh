@@ -23,6 +23,10 @@
 #                              works offline; common personal data is removed, names can
 #                              remain). Also saved to ~/.local/share/frame-cord/check.txt.
 #                              Exit 1 on a problem.
+#   install.sh --window-check  start test of the SteamVR window (beta), for before you use it in
+#                              the headset: SteamVR must run and no call. Starts Frame Cord with the
+#                              window for 45 s, closes it and says "Passed" or "Problem: ...".
+#                              Never starts SteamVR. Exit 1 on a problem.
 #   install.sh --version       print "installed=<version|none>" and "available=<version|unknown>"
 #                              (a quick release check, offline-safe; for the Trolli Tools menu and the app)
 #   install.sh --yes           non-interactive (for the Trolli Tools menu): no banner,
@@ -1182,6 +1186,167 @@ do_check() {
   return "$problems"
 }
 
+# ---- --window-check: the start test of the SteamVR window -------------------------------------
+# One command for an SSH shell: start Frame Cord with the overlay for a limited time, then look
+# whether SteamVR's compositor is still the same and whether anything crashed or complained. It
+# works with any installed launcher (FRAME_CORD_STOP_AFTER) and puts back what it changes.
+WC_SECONDS="${FRAME_CORD_WINDOW_CHECK_SECONDS:-45}" # the override is for the tests
+WC_LAUNCHER="" WC_WAS_RUNNING=0 WC_STARTED=0 WC_KEEP=""
+WC_GUARD="${XDG_CONFIG_HOME:-$HOME/.config}/frame-cord/overlay-run.json"
+
+wc_pids() { pgrep -x "$1" 2>/dev/null | sort -n | tr '\n' ' '; }
+
+# Main processes of the installed app (not Chromium's helpers, not our own tools).
+wc_app_mains() {
+  local pat l r p c
+  rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+  pat="$(rx "$APPS/current/")"
+  for l in current previous; do
+    r="$(readlink -f "$APPS/$l" 2>/dev/null)"
+    [ -n "$r" ] && pat="$pat|$(rx "$r/")"
+  done
+  for p in $(pgrep -u "$(id -u)" -f "$pat" 2>/dev/null); do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in ''|*--type=*|*/fc-overlay\ *|*crashpad_handler*) ;; *) echo "$p" ;; esac
+  done
+}
+
+wc_stop() {
+  [ -n "$WC_LAUNCHER" ] || return 0
+  if kill -0 "$WC_LAUNCHER" 2>/dev/null; then
+    kill -TERM "$WC_LAUNCHER" 2>/dev/null
+    for _ in $(seq 1 30); do
+      kill -0 "$WC_LAUNCHER" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -0 "$WC_LAUNCHER" 2>/dev/null && stop_everything
+  fi
+  wait "$WC_LAUNCHER" 2>/dev/null
+  WC_LAUNCHER=""
+}
+
+# Runs on every way out, also Ctrl+C and a closed SSH session.
+wc_restore() {
+  trap '' HUP INT TERM
+  wc_stop
+  [ "$WC_STARTED" = 1 ] || return 0
+  WC_STARTED=0
+  # The window's protection marker: as it was before, or "off" when the test failed.
+  if [ -n "$WC_KEEP" ]; then printf '%s\n' "$WC_KEEP" >"$WC_GUARD" 2>/dev/null; else rm -f "$WC_GUARD"; fi
+  if [ "$WC_WAS_RUNNING" = 1 ]; then
+    say "Starting Frame Cord again, as it was running before."
+    # in a subshell that takes signals again, or the launcher could not be stopped later
+    ( trap - HUP INT TERM; FRAME_CORD_UPDATE=0 exec setsid "$BIN" ) </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+# Lines of this run that show what went wrong.
+WC_BAD='helper reports error|overlay: (start|setup) failed|overlay: cannot start|not restarting the helper|helper error:|helper exited \(code ([1-9]|null)|GPU upload failed|SetOverlayTexture failed|upload failed|VkResult|frame copy failed|delivers no frames|compositor is gone|loop does not answer'
+
+do_window_check() {
+  local before after t0 i lines app_log="$BASE/app.log" problems=() shown="" version
+  [ -x "$APPS/current/frame-cord" ] && [ -x "$BIN" ] || die "Problem: Frame Cord is not installed. Run the installer first."
+  have pgrep || die "Problem: pgrep is missing."
+  # Never start SteamVR: without it there is nothing to test.
+  [ -n "$(wc_pids vrserver)" ] || die "Problem: SteamVR is not running. Start it (turn the headset on), then run this again."
+  before="$(wc_pids vrcompositor)"
+  [ -n "$before" ] || die "Problem: SteamVR's compositor is not running. Restart SteamVR, then run this again."
+  if have pactl; then
+    if pactl list source-outputs 2>/dev/null | grep -q 'application.process.binary = "frame-cord"'; then
+      die "Problem: Frame Cord is using the microphone: you seem to be in a call. Leave it, then run this again."
+    fi
+  else
+    say "Cannot tell whether a call is running. Stop now (Ctrl+C) if one is."
+  fi
+
+  version="$(current_version || true)"
+  [ -z "$(wc_app_mains)" ] || WC_WAS_RUNNING=1
+  WC_KEEP=""
+  [ -f "$WC_GUARD" ] && WC_KEEP="$(cat "$WC_GUARD" 2>/dev/null)"
+  trap 'wc_restore; cleanup' EXIT
+  WC_STARTED=1
+
+  say "Starting Frame Cord $version with its SteamVR window for $WC_SECONDS seconds. Leave the headset off."
+  [ "$WC_WAS_RUNNING" = 0 ] || say "The running Frame Cord is closed for this and started again afterwards."
+  log "window check: start"
+  t0="$(date +%s)"
+  FRAME_CORD_OVERLAY=1 FRAME_CORD_UPDATE=0 FRAME_CORD_RESTARTS=0 FRAME_CORD_STOP_AFTER="$WC_SECONDS" \
+    "$BIN" </dev/null >/dev/null 2>&1 &
+  WC_LAUNCHER=$!
+  for ((i = 0; i < WC_SECONDS + 20; i++)); do
+    kill -0 "$WC_LAUNCHER" 2>/dev/null || break
+    after="$(wc_pids vrcompositor)"
+    if [ "$after" != "$before" ] && [ -n "$(wc_pids vrserver)" ]; then
+      problems+=("SteamVR's compositor stopped or started again while Frame Cord ran (was ${before% }, now ${after:-none}).")
+      WC_KEEP='{"state":"off","reason":"compositor"}'
+      break
+    fi
+    sleep 1
+  done
+  if [ "${#problems[@]}" = 0 ] && kill -0 "$WC_LAUNCHER" 2>/dev/null; then
+    problems+=("Frame Cord did not close by itself after $WC_SECONDS seconds.")
+  fi
+  wc_stop
+  sleep 1 # a compositor that dies late
+  after="$(wc_pids vrcompositor)"
+  if [ "${#problems[@]}" = 0 ] && [ "$after" != "$before" ]; then
+    problems+=("SteamVR's compositor is not the same after the test (was ${before% }, now ${after:-none}).")
+    WC_KEEP='{"state":"off","reason":"compositor"}'
+  fi
+
+  # What the run itself wrote
+  lines="$(awk '/window check: start$/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$LOG" 2>/dev/null)"
+  if ! grep -q 'launcher: starting ' <<<"$lines"; then
+    problems+=("The launcher did not start Frame Cord.")
+    app_log=/dev/null
+  fi
+  lines=""
+  if [ -f "$app_log" ]; then
+    lines="$(tr -d '\000' <"$app_log" | grep -F '[FrameCord] overlay')"
+  fi
+  if ! grep -q 'helper ready' <<<"$lines"; then
+    problems+=("The overlay's helper never connected: there was no window.")
+  fi
+  if grep -qE "$WC_BAD" <<<"$lines"; then
+    problems+=("Frame Cord's log has errors from the overlay.")
+  fi
+  if have coredumpctl; then
+    i="$(coredumpctl list --since "@$t0" --no-pager 2>/dev/null | grep -E 'vrcompositor|vrserver|fc-overlay|frame-cord')"
+    [ -z "$i" ] || problems+=("A program crashed during the test: $(grep -oE '/[^ ]*' <<<"$i" | sed 's!.*/!!' | sort -u | tr '\n' ' ')")
+  fi
+
+  if [ "${#problems[@]}" = 0 ]; then
+    grep -q 'window: shown at' <<<"$lines" && shown=1
+    ok "Passed. SteamVR's compositor kept running, the overlay started, no crash and no errors."
+    if ! grep -q 'floating window: yes' <<<"$lines"; then
+      say "This version had no floating window: what was tested is the tab in the SteamVR menu."
+    elif [ -z "$shown" ]; then
+      say "The window was not shown (that needs a worn headset), so only the start is tested."
+    fi
+    say "Next: try it in the headset, one thing at a time (docs/OVERLAY-WINDOW.md, section 7)."
+    log "window check: passed"
+    return 0
+  fi
+  for i in "${problems[@]}"; do
+    tt_info "Problem: $i"
+    log "window check: problem: $i"
+  done
+  # A test that failed leaves the window marked as off, with the app's own reason if it wrote one.
+  if grep -q '"off"' "$WC_GUARD" 2>/dev/null; then
+    WC_KEEP="$(cat "$WC_GUARD")"
+  elif [[ "$WC_KEEP" != *'"off"'* ]]; then
+    WC_KEEP='{"state":"off","reason":"unclean"}'
+  fi
+  mkdir -p "$(dirname "$WC_GUARD")" 2>/dev/null
+  i="$(grep -E "$WC_BAD" <<<"$lines" | head -n 6)"
+  [ -n "$i" ] || i="$(tail -n 6 <<<"$lines")"
+  [ -n "$i" ] || i="$(tail -n 6 "$LOG" 2>/dev/null)"
+  printf '%s\n' "$i" | redact | sed 's/^/  /'
+  say "Do not use the window in the headset. It is marked as off: Frame Cord starts without it until you switch it on"
+  say "again in its settings. Send these lines and ~/.local/share/frame-cord/app.log to whoever helps you."
+  return 1
+}
+
 # do_version: machine-readable versions for the Trolli Tools menu and the app. Never fails, and asks
 # GitHub with short time limits so a menu never waits long on a bad network: once, and a second time
 # for the release list when "latest" is another kind of release.
@@ -1213,6 +1378,7 @@ main() {
       --autostart) autostart=1 ;;
       --update) mode=update; UPDATE=1; QUIET=1; trap '' PIPE ;;
       --check) mode=check ;;
+      --window-check) mode=window-check ;;
       --version) mode=version ;;
       --yes|-y) yes=1 ;;
       --background-update) mode=background; QUIET=1 ;;
@@ -1227,6 +1393,7 @@ main() {
   # --check is read-only and works offline: report and stop before anything else.
   if [ "$mode" = check ]; then do_check; exit $?; fi
   if [ "$mode" = version ]; then do_version; exit 0; fi
+  if [ "$mode" = window-check ]; then do_window_check; exit $?; fi
   have tar && have sha256sum || die "tar and sha256sum are required."
   case "$mode" in install|from) [ "$yes" = 1 ] || interactive=1 ;; esac
   [ "$interactive" = 0 ] || banner
