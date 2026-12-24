@@ -27,6 +27,7 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  src/main/userAssets.ts                        |   2 +-
  src/main/utils/clearData.ts                   |   6 +-
  src/main/utils/steamOS.ts                     |   2 +
+ src/preload/VesktopNative.ts                  |   2 +-
  src/preload/splash.ts                         |   8 +-
  src/renderer/components/SettingsIcon.tsx      |  10 +-
  .../components/SimpleErrorBoundary.tsx        |  31 +--
@@ -50,7 +51,7 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  static/views/first-launch.html                |  14 +-
  static/views/frame.css                        |  32 +++
  static/views/splash.html                      | 205 +++++++++++++++---
- 36 files changed, 767 insertions(+), 200 deletions(-)
+ 37 files changed, 768 insertions(+), 201 deletions(-)
  create mode 100644 src/main/frameRevealCore.ts
  create mode 100644 src/renderer/frame/settingsPage.tsx
  create mode 100644 src/shared/vesktopVersion.ts
@@ -494,6 +495,19 @@ index 777340c..4fc2f39 100644
      const appId = getAppId();
      if (!appId) return;
      if (State.store.steamOSLayoutVersion === layoutVersion) return;
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 6fc8ea4..9a36952 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -42,7 +42,7 @@ const frameStreams = new StreamRouter(router => {
+ export const VesktopNative = {
+     app: {
+         relaunch: () => invoke<void>(IpcEvents.RELAUNCH),
+-        getVersion: () => sendSync<void>(IpcEvents.GET_VERSION),
++        getVersion: () => sendSync<string>(IpcEvents.GET_VERSION),
+         setBadgeCount: (count: number) => invoke<void>(IpcEvents.SET_BADGE_COUNT, count),
+         supportsWindowsTransparency: () => sendSync<boolean>(IpcEvents.SUPPORTS_WINDOWS_TRANSPARENCY),
+         getEnableHardwareAcceleration: () => sendSync<boolean>(IpcEvents.GET_ENABLE_HARDWARE_ACCELERATION),
 diff --git a/src/preload/splash.ts b/src/preload/splash.ts
 index daa43c7..dd987c4 100644
 --- a/src/preload/splash.ts

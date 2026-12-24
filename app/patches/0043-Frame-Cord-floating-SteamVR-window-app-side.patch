@@ -1233,7 +1233,7 @@ index 6d4d913..9d67154 100644
              askToApplySteamLayout(mainWin);
          }
 diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
-index 6fc8ea4..72b1eb8 100644
+index 9a36952..c281d7c 100644
 --- a/src/preload/VesktopNative.ts
 +++ b/src/preload/VesktopNative.ts
 @@ -114,6 +114,20 @@ export const VesktopNative = {
