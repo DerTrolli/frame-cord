@@ -49,7 +49,7 @@ A new Vesktop version is a one-line pin change. CI then shows at once whether th
 Everything lives in the home folder. No sudo.
 
 - Install: `install.sh` finds the latest release through the GitHub API, downloads the tarball and its `.sha256`, checks the checksum and unpacks it into `~/.local/share/frame-cord/app/<version>/`.
-- Two symlinks, `app/current` and `app/previous`, are switched atomically. Only those two versions are kept.
+- Two symlinks, `app/current` and `app/previous`, are switched atomically. Those two versions are kept, plus any version a process is still running from (read from `/proc/*/exe`), which the next install removes once it has ended. When a second install follows while the app runs, `previous` stays on the running version, not on the one in between that never started (unless the running one was rolled back from).
 - It writes the launcher `~/.local/bin/frame-cord`, a menu entry and an autostart entry. It moves Vesktop's own autostart entry aside (restored by `--remove`).
 - Frame Cord keeps its data in `~/.config/frame-cord`, not in Vesktop's folder.
 - It keeps a copy of itself in `~/.local/share/frame-cord/install.sh`, which the launcher uses.

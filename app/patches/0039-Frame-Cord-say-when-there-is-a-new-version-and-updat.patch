@@ -28,10 +28,10 @@ Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
  src/renderer/components/settings/Settings.tsx |   4 +-
  src/renderer/components/settings/settings.css |  47 ++-
  src/renderer/frame/update.tsx                 | 134 +++++++
- src/renderer/frame/updateStore.ts             | 232 ++++++++++++
+ src/renderer/frame/updateStore.ts             | 239 +++++++++++++
  src/renderer/index.ts                         |   1 +
  src/shared/IpcEvents.ts                       |   5 +
- 15 files changed, 1030 insertions(+), 68 deletions(-)
+ 15 files changed, 1037 insertions(+), 68 deletions(-)
  create mode 100644 src/main/frameRestart.ts
  create mode 100644 src/main/frameUpdate.ts
  create mode 100644 src/main/frameUpdateCore.ts
@@ -140,7 +140,7 @@ index 0000000..b50d0e8
 +}
 diff --git a/src/main/frameUpdate.ts b/src/main/frameUpdate.ts
 new file mode 100644
-index 0000000..99c6c27
+index 0000000..503e6bf
 --- /dev/null
 +++ b/src/main/frameUpdate.ts
 @@ -0,0 +1,175 @@
@@ -242,7 +242,7 @@ index 0000000..99c6c27
 +                new Promise((resolve, reject) => {
 +                    const i = installer();
 +                    if (!i?.update) {
-+                        line("error=This version cannot update itself, run the installer once in Konsole.");
++                        line("error=This version cannot update itself. Run the installer once in Konsole.");
 +                        return resolve(1);
 +                    }
 +                    // Its own session: an install that has started finishes or leaves no trace, also when we quit.
@@ -321,7 +321,7 @@ index 0000000..99c6c27
 +}
 diff --git a/src/main/frameUpdateCore.ts b/src/main/frameUpdateCore.ts
 new file mode 100644
-index 0000000..9ddc492
+index 0000000..b796751
 --- /dev/null
 +++ b/src/main/frameUpdateCore.ts
 @@ -0,0 +1,335 @@
@@ -647,7 +647,7 @@ index 0000000..9ddc492
 +            await this.io.restart();
 +        } catch (e) {
 +            this.io.log(`restart: ${String(e)}`);
-+            return failed("Frame Cord could not restart, start it again from the menu.");
++            return failed("Frame Cord could not restart. Start it again from the menu.");
 +        }
 +        this.io.after(this.times.restartWait, () => this.restarting && failed("Frame Cord did not restart."));
 +    }
@@ -1064,10 +1064,10 @@ index 0000000..28ea48b
 +onceReady.then(() => update.start()).catch(e => console.log("[FrameCord] update: setup failed", String(e)));
 diff --git a/src/renderer/frame/updateStore.ts b/src/renderer/frame/updateStore.ts
 new file mode 100644
-index 0000000..e9867ba
+index 0000000..f0f199f
 --- /dev/null
 +++ b/src/renderer/frame/updateStore.ts
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,239 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -1102,6 +1102,8 @@ index 0000000..e9867ba
 +    /** "After the call": show the notice once the call has ended. */
 +    waiting = false;
 +    private restartWhenReady = false;
++    /** a download was asked for and the main process has not answered yet */
++    private starting = false;
 +    /** "Update now" was answered during a call: the restart may end it */
 +    private mayLeaveCall = false;
 +    private timer: ReturnType<typeof setInterval> | undefined;
@@ -1169,11 +1171,14 @@ index 0000000..e9867ba
 +
 +    private async download(thenRestart: boolean) {
 +        if (thenRestart) this.stopWaiting();
++        this.starting = true;
 +        try {
 +            await this.native.update();
 +        } catch (e) {
 +            console.log("[FrameCord] update: could not start", String(e));
 +            return this.stopWaiting();
++        } finally {
++            this.starting = false;
 +        }
 +        // only now: what the main process says from here on is about this download
 +        this.restartWhenReady = thenRestart;
@@ -1225,12 +1230,14 @@ index 0000000..e9867ba
 +    }
 +
 +    private tick() {
-+        const phase = this.state?.phase;
-+        // still on its way
-+        if (phase === "available" || phase === "downloading") return;
++        const s = this.state;
++        // still on its way; "available" otherwise means a newer release, or a failure cleared by a check
++        if (this.starting || s?.phase === "downloading") return;
 +        if (this.ui.inCall() === true) return;
 +        this.stopWaiting();
-+        if (phase === "ready" || phase === "failed") this.ui.notice.show();
++        // the promised notice, also for a version that had one before; closing it lasts like any other
++        const due = s?.phase === "ready" || s?.phase === "failed" || (s?.phase === "available" && s.offer);
++        if (due && this.ui.notice.show() && s?.version) this.announced.add(s.version);
 +    }
 +
 +    private changed() {

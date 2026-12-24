@@ -159,7 +159,7 @@ const modes = {
         await test("a launcher that cannot run: a sentence, and the button still works", async () => {
             fs.renameSync(cfg.launcher, cfg.launcher + ".away");
             await click("settings", "Restart now");
-            await shows("settings", "Frame Cord could not restart, start it again from the menu.");
+            await shows("settings", "Frame Cord could not restart. Start it again from the menu.");
             fs.renameSync(cfg.launcher + ".away", cfg.launcher);
             await click("settings", "Restart now");
             await waitFor(() => lines("launches").length === 5, "the launcher");
@@ -220,7 +220,7 @@ const modes = {
             await click("settings", "Check for updates");
             await shows("settings", `Version ${V(27)} is available.`);
             await click("settings", "Update");
-            await shows("settings", "This version cannot update itself, run the installer once in Konsole.");
+            await shows("settings", "This version cannot update itself. Run the installer once in Konsole.");
             eq(lines("update-runs").length, 1, "installer runs");
         });
     },

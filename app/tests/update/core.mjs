@@ -257,7 +257,7 @@ test("restart: only when ready, once, and a failure can be tried again", async (
     w.disk.installed = "1.0.0-frame.10";
     w.restartError = "spawn ENOENT";
     await w.model.restart();
-    assert.deepEqual([phase(w), w.model.state().error], ["ready", "Frame Cord could not restart, start it again from the menu."]);
+    assert.deepEqual([phase(w), w.model.state().error], ["ready", "Frame Cord could not restart. Start it again from the menu."]);
     w.restartError = null;
     await w.model.restart();
     await w.model.restart();
@@ -292,13 +292,14 @@ test("timer: after 15 s, then every 4 hours; the installed version every minute"
 
 const S = (phase, extra = {}) => ({ supported: true, phase, running: "1.0.0", version: "1.1.0", percent: null, error: null, checking: false, checkFailed: false, offer: true, ...extra });
 
-function page({ call = false, initial } = {}) {
+function page({ call = false, initial, slowStart = false } = {}) {
     intervals.clear();
     const p = { call, up: false, shows: 0, asked: [], updates: 0, restarts: 0 };
     const native = {
         get: () => (initial ? Promise.resolve(initial) : new Promise(() => {})),
         check: async () => S("current"),
-        update: async () => void p.updates++,
+        // slowStart: the main process has not answered yet
+        update: () => (p.updates++, slowStart ? new Promise(() => {}) : Promise.resolve()),
         restart: async () => void p.restarts++,
         onChange: cb => (p.push = cb)
     };
@@ -450,6 +451,63 @@ test("a call that starts during the download: no restart, a notice after it", as
     assert.equal(p.restarts, 0);
 });
 
+/** In a call with 1.1.0 on offer, "After the call" answered and the download started. */
+async function afterTheCall(first = S("available")) {
+    const p = page({ call: true });
+    p.push(first);
+    p.store.press();
+    p.asked[0].later();
+    await settle();
+    p.push(S("downloading"));
+    return p;
+}
+function endCall(p) {
+    p.call = false;
+    poll();
+    assert.equal(p.store.waiting, false, "still waiting after the call");
+    assert.equal(intervals.size, 0, "the call poll still runs");
+}
+
+test("after the call: a newer release found meanwhile gets the notice", async () => {
+    const p = await afterTheCall();
+    p.push(S("ready"));
+    p.push(S("available", { version: "1.2.0" }));
+    assert.equal(p.up, false, "no notice during the call");
+    endCall(p);
+    assert.equal(p.up, true);
+});
+
+test("after the call: a failure that a check cleared meanwhile still ends the wait", async () => {
+    const p = await afterTheCall();
+    p.push(S("failed", { error: "The download did not finish." }));
+    p.push(S("available"));
+    endCall(p);
+    assert.equal(p.up, true);
+    assert.equal(p.restarts, 0);
+});
+
+test("after the call: the call ends before the download has started", async () => {
+    const p = page({ call: true, slowStart: true });
+    p.push(S("available"));
+    p.store.press();
+    p.asked[0].later();
+    p.call = false;
+    poll();
+    assert.equal(p.up, false, "no notice for a download that is on its way");
+    assert.equal(p.store.waiting, true);
+});
+
+test("after the call: closing that notice lasts too", async () => {
+    // rolled back, so it had no notice before this one
+    const p = await afterTheCall(S("available", { offer: false }));
+    p.push(S("ready"));
+    endCall(p);
+    assert.equal(p.shows, 1);
+    p.up = false; // closed with the X
+    p.push(S("ready", { checking: true }));
+    assert.equal(p.shows, 1);
+});
+
 test("no way to ask: nothing restarts; unknown call state: asks, and says it is not sure", async () => {
     const p = page({ call: true });
     p.ui.ask = () => false;
@@ -504,6 +562,16 @@ test("words: every state has a line, one label for the one button, no exclamatio
     assert.equal(c.statusText(S("downloading", { version: null })), "Downloading the update.");
     assert.equal(c.statusText(S("current", { checkFailed: true })), "Could not check for updates. Check your connection.");
     assert.deepEqual(["available", "ready", "failed", "current"].map(p => c.actionLabel(S(p))), ["Update", "Restart now", "Try again", null]);
+});
+
+// ---- wiring ---------------------------------------------------------------------------------------
+
+// the end-to-end test registers and mounts the parts itself: this is what keeps them in the app
+test("wired into the app: main registers it, the page loads it, the settings show the card", () => {
+    const read = file => fs.readFileSync(path.join(src, "src", file), "utf8");
+    assert.match(read("main/main.ts"), /registerFrameUpdate\(\{\s*isAllowed: isMainWindowSender,/);
+    assert.match(read("renderer/index.ts"), /^import "\.\/frame\/update";$/m);
+    assert.match(read("renderer/components/settings/Settings.tsx"), /^\s*<FrameUpdateCard \/>$/m);
 });
 
 let failed = 0;

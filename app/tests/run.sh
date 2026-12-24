@@ -30,7 +30,7 @@ for p in $parts; do
         update)
             node "$here/update/core.mjs" "$src"
             u=$?
-            node "$here/update/e2e.mjs" "$src" 2>&1 | grep -v -E 'dbus|ERROR:|agent-proxy|redirector.gvt1|Don.t test which|Use the Read tool|If a host that'
+            node "$here/update/e2e.mjs" "$src" 2>&1 | grep -v -E 'dbus|ERROR:'
             [ "${PIPESTATUS[0]}" -eq 0 ] && [ "$u" -eq 0 ]
             ;;
         *) echo "unknown part $p"; false ;;

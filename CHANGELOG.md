@@ -7,6 +7,8 @@ Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<
 
 Installer. This part reaches headsets as soon as it is on `main`, without waiting for a release:
 - `install.sh --update`: an update without questions, with machine-readable output, for the app's button.
+- A second install while Frame Cord runs no longer deletes the running version's folder, and `--rollback` still leads to the version that ran.
+- `--version` finds the newest version also when the repository's latest release is something else.
 - Running the installer again no longer turns start-at-login back on for somebody who had switched it off. `--autostart` turns it on.
 
 ## 1.7.3-frame.25 (Dec 24)

@@ -24,7 +24,7 @@
 #                              remain). Also saved to ~/.local/share/frame-cord/check.txt.
 #                              Exit 1 on a problem.
 #   install.sh --version       print "installed=<version|none>" and "available=<version|unknown>"
-#                              (one quick release check, offline-safe; for the Trolli Tools menu)
+#                              (a quick release check, offline-safe; for the Trolli Tools menu and the app)
 #   install.sh --yes           non-interactive (for the Trolli Tools menu): no banner,
 #                              no next-steps block, never reads stdin
 #
@@ -178,12 +178,30 @@ set_link() {
   ln -sfn "$ver" "$APPS/.$name.new" && mv -T -f "$APPS/.$name.new" "$APPS/$name"
 }
 
+# The version folders that a process of yours runs from (the app, its helpers, the overlay).
+running_versions() {
+  local root exe
+  root="$(readlink -f "$APPS")" || return 0
+  readlink /proc/[0-9]*/exe 2>/dev/null | while IFS= read -r exe; do
+    case "$exe" in "$root"/[!.]*/*) exe="${exe#"$root"/}"; printf '%s\n' "${exe%%/*}" ;; esac
+  done | sort -u
+}
+
 # Make version $1 the current one; the old current becomes "previous".
 activate() {
-  local new="$1" old
+  local new="$1" old keep running v
   old="$(current_version || true)"
+  running="$(running_versions)"
   if [ -n "$old" ] && [ "$old" != "$new" ]; then
-    set_link previous "$old" || return 1
+    # A second install while the app runs: the outgoing version never started, so rollback stays
+    # with the one that runs (unless that is one you rolled back from).
+    keep="$old"
+    if ! printf '%s\n' "$running" | grep -qxF -- "$old"; then
+      for v in $running; do
+        [ "$v" = "$new" ] || [ "$v" = "$(cat "$SKIP_FILE" 2>/dev/null)" ] || keep="$v"
+      done
+    fi
+    set_link previous "$keep" || return 1
   fi
   set_link current "$new" || return 1
   # Remove stale unpack dirs from interrupted installs (we hold the lock and
@@ -192,12 +210,14 @@ activate() {
   for d in "$APPS"/.unpack.*; do
     [ -d "$d" ] && rm -rf "$d"
   done
-  # Keep only current and previous (this also drops any leftover $ver.old).
+  # Keep only current, previous and what is running right now: the app restarts its helpers from its
+  # folder (this also drops any leftover $ver.old).
   keep_prev="$(basename "$(readlink "$APPS/previous" 2>/dev/null || echo .)")"
   for d in "$APPS"/*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     d="$(basename "$d")"
-    [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || rm -rf "${APPS:?}/$d"
+    [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || printf '%s\n' "$running" | grep -qxF -- "$d" \
+      || rm -rf "${APPS:?}/$d"
   done
   log "now on version $new (previous: ${old:-none})"
   return 0
@@ -208,24 +228,25 @@ activate() {
 # install_tarball TARBALL EXPECTED_SHA256_OR_EMPTY VERSION
 install_tarball() {
   local tarball="$1" want="$2" ver="$3" got tmp top
-  valid_version "$ver" || die "Unsafe version string: $ver"
+  valid_version "$ver" || die "Unsafe version string: $ver" "The downloaded version name is not valid."
   if [ -n "$want" ]; then
     got="$(sha256sum "$tarball" | cut -d' ' -f1)"
-    [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded."
+    [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded." \
+      "The download was damaged, so it was not installed."
     ok "Checksum OK."
   else
     warn "No checksum available, skipping verification."
   fi
   if tar -tzf "$tarball" 2>/dev/null | grep -qE '(^/|(^|/)\.\.(/|$))'; then
-    die "Tarball contains unsafe paths, refusing to unpack."
+    die "Tarball contains unsafe paths, refusing to unpack." "The downloaded update is not safe to unpack."
   fi
   mkdir -p "$APPS"
   tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS." "Frame Cord could not write to its folder."
   CLEAN_UNPACK="$tmp"
-  tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball."
+  tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball." "The downloaded update could not be unpacked."
   top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   if [ -z "$top" ] || [ ! -f "$top/frame-cord" ]; then
-    die "The tarball has no frame-cord executable in its top directory."
+    die "The tarball has no frame-cord executable in its top directory." "The downloaded update is not complete."
   fi
   chmod +x "$top/frame-cord"
   # Move any existing copy aside; it is deleted only after activation worked.
@@ -233,18 +254,18 @@ install_tarball() {
   rm -rf "${APPS:?}/$ver.old"
   if [ -e "$APPS/$ver" ] || [ -L "$APPS/$ver" ]; then
     aside="$APPS/$ver.old"
-    mv "$APPS/$ver" "$aside" || die "Could not move the existing version $ver aside."
+    mv "$APPS/$ver" "$aside" || die "Could not move the existing version $ver aside." "Frame Cord could not write to its folder."
   fi
   if ! mv "$top" "$APPS/$ver"; then
     [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
-    die "Could not move the new version into place."
+    die "Could not move the new version into place." "Frame Cord could not write to its folder."
   fi
   rm -rf "$tmp"
   CLEAN_UNPACK=""
   if ! activate "$ver"; then
     rm -rf "${APPS:?}/$ver"
     [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
-    die "Could not switch to version $ver; kept the old one."
+    die "Could not switch to version $ver; kept the old one." "Frame Cord could not switch to the new version."
   fi
   [ -z "$aside" ] || rm -rf "$aside"
   ok "Installed version $ver."
@@ -391,7 +412,7 @@ install_latest() {
       return 0
     fi
     die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN." \
-      "Could not reach the download server, check your connection."
+      "Could not reach the download server. Check your connection."
   fi
   cur="$(current_version || true)"
   if [ -n "$cur" ] && ! version_gt "$LATEST_VERSION" "$cur"; then
@@ -1161,16 +1182,16 @@ do_check() {
   return "$problems"
 }
 
-# do_version: machine-readable versions for the Trolli Tools menu. Never fails, and asks
-# GitHub once with a short time limit so a menu never waits long on a bad network.
+# do_version: machine-readable versions for the Trolli Tools menu and the app. Never fails, and asks
+# GitHub with short time limits so a menu never waits long on a bad network: once, and a second time
+# for the release list when "latest" is another kind of release.
 do_version() {
   local cur tmp avail=unknown
   cur="$(current_version || true)"
   if have curl && have python3 && tmp="$(mktemp -d)"; then
     CLEAN_DL="$tmp"
     load_token
-    if gh_get "$API/repos/$REPO/releases/latest" "$tmp/release.json" "application/vnd.github+json" 4 \
-      && parse_release "$tmp/release.json" 2>/dev/null; then
+    if find_latest "$tmp" 4 2>/dev/null; then
       avail="$LATEST_VERSION"
     fi
   fi

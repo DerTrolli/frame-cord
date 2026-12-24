@@ -1371,6 +1371,12 @@ case_version_flag() {
   expect "installed line" has "$OUT" "installed=1.0.0"
   expect "available line" has "$OUT" "available=1.1.0"
   expect "only two lines" eq "$(wc -l <"$OUT")" 2
+  # "latest" is another kind of release: look through the list, as an install does.
+  set_latest 9.9.9
+  echo "1.1.0 1.0.0" >"$MOCK/list"
+  installed --version
+  expect "latest of another kind: still found" has "$OUT" "available=1.1.0"
+  expect "latest of another kind: two lines" eq "$(wc -l <"$OUT")" 2
   FRAME_CORD_API="http://127.0.0.1:1" run_install --version
   expect "offline: exit 0" eq "$RC" 0
   expect "offline: unknown" has "$OUT" "available=unknown"
@@ -1873,10 +1879,22 @@ case_update_bad_checksum() {
   run_update
   expect "exit 1" eq "$RC" 1
   expect "machine lines only" machine_lines
-  expect "says why" eq "$(tail -n 1 "$OUT")" "error=Checksum mismatch for version 1.1.0, download discarded."
+  expect "says why" eq "$(tail -n 1 "$OUT")" "error=The download was damaged, so it was not installed."
   expect "not installed" eq "$(cur)" 1.0.0
   expect "never reports installed" not_has "$OUT" "state=installed"
   expect "nothing left behind" no_download_left
+  # Downloads that match their checksum but cannot be used: one plain sentence, no file names.
+  local f="$MOCK/files/frame-cord-1.1.0-arm64.tar.gz"
+  echo "not a tarball" >"$f"
+  (cd "$MOCK/files" && sha256sum "frame-cord-1.1.0-arm64.tar.gz" >"frame-cord-1.1.0-arm64.tar.gz.sha256")
+  run_update
+  expect "broken archive: one sentence" eq "$(tail -n 1 "$OUT")" "error=The downloaded update could not be unpacked."
+  tar -czf "$f" -C "$T" out
+  (cd "$MOCK/files" && sha256sum "frame-cord-1.1.0-arm64.tar.gz" >"frame-cord-1.1.0-arm64.tar.gz.sha256")
+  run_update
+  expect "no app inside: one sentence" eq "$(tail -n 1 "$OUT")" "error=The downloaded update is not complete."
+  expect "broken downloads: unchanged" eq "$(cur)" 1.0.0
+  expect "broken downloads: nothing left behind" no_download_left
   # Not enough space: said before anything is downloaded.
   publish 1.2.0
   FRAME_CORD_TEST_FREE_MB=10 run_update
@@ -1891,7 +1909,7 @@ case_update_offline() {
   publish 1.1.0
   FRAME_CORD_API="http://127.0.0.1:1" run_update
   expect "exit 1" eq "$RC" 1
-  expect "one sentence, no progress" eq "$(cat "$OUT")" "error=Could not reach the download server, check your connection."
+  expect "one sentence, no progress" eq "$(cat "$OUT")" "error=Could not reach the download server. Check your connection."
   expect "unchanged" eq "$(cur)" 1.0.0
   expect "nothing left behind" no_download_left
 }
@@ -1929,6 +1947,56 @@ case_update_keeps_autostart() {
   expect "off stays off" absent "$a"
 }
 
+# A program that runs from version folder $1, as the app's own binary does (/proc/PID/exe points there).
+run_from() {
+  cp "$(command -v sleep)" "$APPS/$1/sleep"
+  setsid "$APPS/$1/sleep" 300 </dev/null >/dev/null 2>&1 &
+  SPAWNED=$!
+  wait_for 5 eval '[ "$(readlink "/proc/$SPAWNED/exe")" = "$(readlink -f "$APPS")/'"$1"'/sleep" ]'
+}
+
+# Two installs while the app runs (the background one, then the button): the running version stays on
+# disk and is what --rollback leads to, not the one in between that never ran.
+case_update_keeps_running_version() {
+  publish 1.0.0
+  installed
+  run_from 1.0.0; local app="$SPAWNED"
+  publish 1.1.0
+  installed
+  publish 1.2.0
+  run_update
+  expect "updated" eq "$(cur)" 1.2.0
+  expect "the running version is still there" exists "$APPS/1.0.0/frame-cord"
+  expect "it is the previous one" eq "$(prev)" 1.0.0
+  expect "the one that never ran is gone" absent "$APPS/1.1.0"
+  run_install --rollback
+  expect "rollback goes to the version that ran" eq "$(cur)" 1.0.0
+  kill "$app" 2>/dev/null
+  # Nothing runs any more: the next install keeps two versions again.
+  wait_for 5 dead "$app"
+  publish 1.3.0
+  installed
+  expect "previous is the outgoing one" eq "$(prev)" 1.0.0
+  expect "only two left" eq "$(cd "$APPS" && ls -d [0-9]* | tr '\n' ' ')" "1.0.0 1.3.0 "
+}
+
+# Rolled back, not restarted: the running version is the one the user left. It stays on disk while it
+# runs, but rollback must not lead back to it.
+case_update_running_was_rolled_back() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed
+  run_from 1.1.0; local app="$SPAWNED"
+  run_install --rollback
+  publish 1.2.0
+  run_update
+  expect "updated" eq "$(cur)" 1.2.0
+  expect "previous is the one rolled back to" eq "$(prev)" 1.0.0
+  expect "the running one is still there" exists "$APPS/1.1.0/frame-cord"
+  kill "$app" 2>/dev/null
+}
+
 # The app quits half way: its end of the pipe closes, the install still finishes.
 case_update_app_quits() {
   publish 1.0.0
@@ -1958,6 +2026,7 @@ CASES=(
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
   autostart_kept update_new_version update_nothing_new update_rolled_back update_waits_for_background
   update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
+  update_keeps_running_version update_running_was_rolled_back
 )
 
 FAILED=0 RAN=0
