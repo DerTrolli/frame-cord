@@ -4,19 +4,19 @@ Checked Dec 24, 2026 against the code and the pull requests. The older dated log
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **The newest version is 0.26.0**: the floating SteamVR window with wrist buttons (off until switched on), an update button, Frame Cord's own launch screen and settings page, new Go Live choices. **The owner tried it on Dec 24** ([results](#0260-on-the-headset)): the window opens and can be used, and there were six faults. **0.27.0 is built and not released:** fixes for them, for what the log of that day showed, a loading screen for Go Live, and Steam's keyboard, or the installed one, in the floating window ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Tested with stand-ins only. **Still open: does a viewer see the hardware stream?** After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **0.26.0** brought the floating SteamVR window with wrist buttons (off until switched on), an update button, Frame Cord's own launch screen and settings page, new Go Live choices. **The owner tried it on Dec 24** ([results](#0260-on-the-headset)): the window opens and can be used, and there were six faults. **The newest version is 0.27.0, not yet tried on a headset** ([test round](DEVICE.md#test-round-for-0270)): fixes for them, for what the log of that day showed, a loading screen for Go Live, and Steam's keyboard, or the installed one, in the floating window ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Tested with stand-ins only. **Still open: does a viewer see the hardware stream?** After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
 
 ## Releases and what is installed
 
 | Item | State |
 | --- | --- |
-| Newest version | [`app-v0.26.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) (Dec 24), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
-| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 42 patches, 47 from 0.27.0. 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
+| Newest version | [`app-v0.27.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0) (Dec 24), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
+| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 47 patches (42 in 0.26.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
 | On the owner's headset | **0.26.0** (Dec 24, the owner's terminal). It had installed itself in the background. |
 
 ## Pull requests
 
-0.26.0 is one pull request as well. Before it, everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame-cord/pull/10), one merge that contains [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) (installer, launcher, welcome screen), [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules) and [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (Go Live quality and colours). The work of PR 1, 2 and 3 came in with PR 4. [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) is an old status table, replaced by this file. It can be closed.
+0.27.0 is [PR 14](https://github.com/DerTrolli/frame-cord/pull/14), 0.26.0 is one pull request as well. Before them, everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame-cord/pull/10), one merge that contains [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) (installer, launcher, welcome screen), [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules) and [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (Go Live quality and colours). The work of PR 1, 2 and 3 came in with PR 4. [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) is an old status table, replaced by this file. It can be closed.
 
 | What was tested on Dec 24, on x64 with stand-ins for the headset | Result |
 | --- | --- |

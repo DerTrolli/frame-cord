@@ -2,7 +2,7 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
-## 0.27.0 (not released yet)
+## 0.27.0 (Dec 24)
 Fixes from the first test of 0.26.0 in the headset, and Steam's keyboard. Tested with stand-ins for the headset only. **Nothing of it was tried on a Frame.**
 
 - **Go Live: you see your own stream again.** With the hardware encoder your own view was black. It is now a small copy of the picture, about five times a second; viewers get the full one. (Patch 0045.)
