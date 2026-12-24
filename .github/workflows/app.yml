@@ -108,4 +108,4 @@ jobs:
             exit 0
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" app/out/*.tar.gz app/out/*.sha256 \
-            --target "$GITHUB_SHA" --title "Frame Cord app ${tag#app-v}" --generate-notes
+            --target "$GITHUB_SHA" --title "Frame Cord ${tag#app-v}" --latest --generate-notes

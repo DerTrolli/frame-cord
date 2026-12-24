@@ -29,6 +29,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 12 | Window on the headset, then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 3 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
 | 14 | Game-only audio, fist-to-face mute, controller menu, README screenshots, beta | 9 | Headset for each | |
+| 15 | **0.26.0**, one update with 10, 11, the update button, Frame Cord's own look and launch screen, 720p30 for everybody once, a 1080p30 choice, and the own version numbers | 3 | | In work since Dec 24. The window is off by default until its start check passed |
 
 Task 10 can start on everything except how the buttons are read, which session B decides.
 
@@ -38,7 +39,7 @@ The owner decided on Dec 24: everything in one update, tested on the headset aft
 
 - **Patch numbers:** `main` has 0001 to 0033 and 0035 to 0038. The window takes 0040.
 - **Easy to take back:** the 480p limit on battery (commit `3698f1b` took it out) and patch 0038.
-- If the picture or the colours are wrong on the headset: take 0036 or 0037 out and release frame.26. On one headset `install.sh --rollback` goes back to frame.24.
+- If the picture or the colours are wrong on the headset: take 0036 or 0037 out and release a fix. On one headset `install.sh --rollback` goes back to frame.24.
 
 ### What was fixed in PR 4
 

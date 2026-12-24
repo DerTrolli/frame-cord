@@ -39,7 +39,18 @@ Patch commit messages: a short subject (for example "Frame Cord: headset camera 
 
 ## Releasing
 
-CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>` and the version looks like `1.7.3-frame.25` (Vesktop version, then our counter).
+CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>`.
+
+**Version numbers** (the owner's choice, Dec 24): `first.second.third`, on our own count and independent of Vesktop's.
+
+| Number | Goes up for |
+| --- | --- |
+| First | 1.0.0 when everything on the roadmap is done, later a big overhaul or very many new features at once |
+| Second | Bigger changes and new features |
+| Third | Small fixes and optimizations |
+
+Up to Dec 24 versions were called like `1.7.3-frame.25` (Vesktop's version, then our counter). That one counts as 0.25.0 and the next one is 0.26.0. The installer knows this (`version_key` in `tools/install.sh`): without it 0.26.0 would look older than 1.7.3. Never publish an old-style name again.
+
 
 - **Do not start the `app` workflow by hand on a branch:** a manual run builds and publishes a release from that branch.
 - To release: change `app/VERSION` in your pull request (or a follow-up commit). When it reaches `main` and all checks pass, the release is built and published.
