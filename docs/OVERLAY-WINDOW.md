@@ -6,16 +6,16 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 
 ## 1. Where we stand
 
-**Is it still locked to the SteamVR menu? Up to frame.25, yes.** It is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open. The window is now built in the helper and in the app (beta, off until switched on) and works against a mock of SteamVR. **Nobody has seen it in a headset yet.**
+**Is it still locked to the SteamVR menu? Up to frame.25, yes.** It is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open. The window is now built in the helper and in the app (beta, off until switched on) and works against a mock of SteamVR. The owner used it once on Dec 24 with 0.26.0, with faults ([what they saw](STATUS.md#0260-on-the-headset)). What 0.27.0 changes was not tried on a headset.
 
 | Part | State |
 |---|---|
 | Discord as a tab in the SteamVR menu, with a call bar under it (Mute, Deafen, Leave, Restart) and SteamVR's keyboard | Built and tested against a mock. Opt-in: the setting "SteamVR window" (beta), or `FRAME_CORD_OVERLAY=1`. |
 | Tab started on a real Frame over SSH (phase 1, frame.18) | Done on 2026-12-14: 0.29 ms per submitted frame, the compositor survived. |
 | Looking at it and using it in the headset | **Not verified.** Neither phase has a recorded in-headset test. |
-| The floating window and the wrist buttons in the helper (step 1): laser, moving, resizing, double press, pin, lock, Block input, the X with its question, state after a restart | Built Dec 24, tested against a mock with scripted head, hands and buttons. **Not tried on a Frame.** |
+| The floating window and the wrist buttons in the helper (step 1): laser, moving, resizing, double press, pin, lock, Block input, the X with its question, state after a restart | Built Dec 24, tested against a mock with scripted head, hands and buttons. The owner used it once on Dec 24 with 0.26.0, with faults ([what they saw](STATUS.md#0260-on-the-headset)). |
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | In use, also for the call bar in the menu tab. |
-| The app side (step 2, patch 0043): the setting, a keyboard inside the window, leaving the call before closing, protection after a bad run, `install.sh --window-check` | Built Dec 24, tested against the mock with real Electron. **Not tried on a Frame.** |
+| The app side (step 2, patch 0043): the setting, a keyboard inside the window, leaving the call before closing, protection after a bad run, `install.sh --window-check` | Built Dec 24, tested against the mock with real Electron. Used on the Frame that day as part of 0.26.0; the protection after a bad run and the call's end before closing were **not verified** there. |
 | Steam's keyboard, or the installed one, in the window (step 6, patch 0044, for 0.27.0) | Built Dec 24, tested against the mock with real Electron. **Nothing of it was tried on a headset.** |
 
 ## 2. What it should look like
@@ -56,16 +56,16 @@ The rules, as tested in `window.hpp`:
 
 - **Block input:** can be switched on only while the window is pinned, and works only once it is locked. Our laser then never comes on for the window, so the game keeps the controllers.
 - **Tracked hands:** the same table. A fist never moves a locked window. A double ring pinch by accident unlocks it, so that risk matters most here.
-- **Way out:** Pop out in the SteamVR menu always shows and unlocks the window, in case the double press cannot be read. While the window is locked, that button says "Unlock".
+- **Way out:** "Show window" in Frame Cord's settings (in the flat window in Steam's menu) shows and unlocks the window, in case the double press cannot be read; "Put window back" closes it. Where the SteamVR menu has a Frame Cord tab (Frame Cord was not started from Steam), its Pop out button does the same. While the window is locked, that button says "Unlock".
 - **After a restart:** pin, lock and Block input are off, and the window opens in front, because its old place may no longer make sense. Size and distance are kept. If only the helper restarts while the app keeps running, it gets everything back, place included, so nothing jumps in front of a running game.
-- **Wrist buttons:** Mute and Full mute (Discord's Deafen) on the left wrist. They work during a Discord call whenever the wrist is raised, whatever state the window is in. The double press never hides them.
+- **Wrist buttons:** Mute and Full mute (Discord's Deafen) on the back of the left hand, facing outward, turned in quarter turns so that the text stands upright. With the other hand's laser on them, holding grab moves them; letting go keeps the place, at most 30 cm from the controller, for each side and separately for controllers and tracked hands, which SteamVR tracks at different points (`wrist_left`, `wrist_right`, `wrist_left_hand`, `wrist_right_hand` in `~/.config/frame-cord/overlay-window.conf`; without the line the usual place counts again). They work during a Discord call whenever the wrist is raised, whatever state the window is in. The double press never hides them.
 - **Raised wrist:** all of these must hold for 0.2 s. The numbers are starting values, tested with made-up poses and not yet on a person.
 
   | Condition | To appear | To stay |
   |---|---|---|
   | Height compared with the eyes | from 0.25 m below to 0.30 m above | from 0.32 m below to 0.30 m above |
   | Distance from the eyes | under 0.8 m | same |
-  | Wrist turned to the face, off by at most | 45 degrees | 60 degrees |
+  | Back of the hand turned to the face, off by at most | 60 degrees | 80 degrees |
   | Head turned to the wrist, off by at most | 25 degrees | 40 degrees |
 
   Height is checked first, so a wrist lower than that, for example in the lap, never shows them, even when turned to the face and looked at.
@@ -102,9 +102,9 @@ Findings marked **(theirs)** come from other projects' documents and have not be
 **Laser and buttons inside a game**
 
 1. **(theirs)** `VROverlayFlags_MakeOverlaysInteractiveIfVisible` turns on SteamVR's laser during a game, but it also takes the controllers away from the game. So it is set on one overlay, only while a hand points at it, with a short delay after it leaves. [Frametop, "Visibility and VR games"](https://github.com/Frametop/frametop/blob/main/docs/design.md#visibility-and-vr-games). [Frame Dock](https://github.com/guix8/framedock) uses the same approach.
-2. Our addition: the laser must rest on the window for 0.15 s, moving slower than 1 m/s, so that swings in a rhythm game do not take the controllers. It holds for 0.3 s after leaving, and a held button keeps it. The unit test covers simulated swings only.
+2. Our addition: the laser must rest on the window for 0.15 s, so that swings in a rhythm game do not take the controllers. Resting means slower than 1 m/s over 0.1 s, plus 0.02 rad of shaking times the distance; without that a window 2 m away or farther often got no laser (simulation, Dec 24). 70 ms beside the window do not start it anew. It holds for 0.3 s after leaving, 1 s after a move or a resize, and a held button keeps it. The unit test covers simulated swings only: one of 2 m/s or more never takes it.
 3. **(theirs)** The laser starts at the controller's `tip`, about 40 degrees below the controller's own axis. `GetComponentStateForDevicePath` fails while a game runs, `GetComponentState` works. (Frametop, same documents.)
-4. Our hand tracking driver moves `/pose/tip` while running, for gaze and touch. So read the laser from an IVRInput pose action on `/user/hand/*/pose/tip`, as WayVR does, and fall back to the render model's tip. An overlay reading that action during a game on the Frame is **not verified yet**. An earlier test of ours read the trigger as "not ready" that way. With tracked hands there is no fallback, because a hand has no render model with a tip.
+4. Our hand tracking driver moves `/pose/tip` while running, for gaze and touch. So read the laser from an IVRInput pose action on `/user/hand/*/pose/tip`, as WayVR does, and fall back to the render model's tip. An overlay reading that action during a game on the Frame is **not verified yet**. An earlier test of ours read the trigger as "not ready" that way. With tracked hands there is no fallback, because a hand has no render model with a tip. **From the log of Dec 24:** during use it works, but SteamVR silences the action 7 to 28 ms after our laser goes on and gives it back after it goes off. So a controller then aims with the offset learned while the action spoke; a tracked hand is not rigid, so SteamVR's mouse moves on the window count as well (0.27.0).
 5. **(theirs)** Set each overlay's mouse scale to its texture size, and do not rely on `SetOverlayIntersectionMask`: it works for SteamVR's laser, but not for `ComputeOverlayIntersection`, which `Aim` needs.
 6. Taking input through global action set priorities is an experimental SteamVR developer setting, so we avoid it.
 7. SteamVR 2.19 no longer interrupts laser dragging on grip presses or short tracking loss, and 2.18 improved focus for grab and resize handles. [2.19](https://gamingonlinux.com/2026/12/steamvr-2-19-is-out-now-with-better-streaming-quality), [2.18](https://www.gamingonlinux.com/2026/10/steamvr-2-18-brings-linux-fixes-steam-frame-improvements-new-aurora-environment/).
@@ -120,7 +120,7 @@ These findings are lettered so that the numbers around them stay the same.
 - **E. It can clash with a game.** A game that uses D-pad down reacts to both presses. Games without a Frame binding fall back to their Touch binding, where Valve puts Y on D-pad left, up and right. That leaves D-pad down for X, but Valve's page does not say so. The button must therefore be changeable, in SteamVR's binding page or in our settings. Games have not been checked one by one.
 - **F. It matches XSOverlay.** Its default on Index controllers is a double tap on the left A button, and pinned overlays stay visible when its layout mode closes. [VRChat wiki](https://wiki.vrchat.com/wiki/Community:XSOverlay).
 - **G. (theirs) The grab button may not reach us during a game.** Frame Dock tells its users to grab with the trigger because "some games keep the grip to themselves", and it stops a grab when SteamVR withholds the button. While the laser is on, SteamVR's actions go quiet for overlay apps, and a grab always happens with the laser on. **So the web socket comes first for grab**, the SteamVR action second (changed Dec 23). If neither works, the closest option is to hold the trigger on the window's edge. If the button is read past SteamVR's laser, a game may react to it as well, for example by picking something up.
-- **H. Tracked hands already send matching buttons.** Our hand driver turns a fist into grip, and its table for Frame controllers turns D-pad down into a left ring finger pinch ([fht_hand_remapping.json](https://github.com/DerTrolli/trolli-hand-tracking/blob/main/drivers/steamvr/fht/resources/input/fht_hand_remapping.json)). How often a double ring pinch happens by accident, and whether the laser stays steady while making a fist, is **not verified yet**. If it misfires, the fallback is Pop out in the menu.
+- **H. Tracked hands already send matching buttons.** Our hand driver turns a fist into grip, and its table for Frame controllers turns D-pad down into a left ring finger pinch ([fht_hand_remapping.json](https://github.com/DerTrolli/trolli-hand-tracking/blob/main/drivers/steamvr/fht/resources/input/fht_hand_remapping.json)). How often a double ring pinch happens by accident, and whether the laser stays steady while making a fist, is **not verified yet**. If it misfires, the fallback is Show window in Frame Cord's settings.
 
 - **I. (theirs) While the window is held, the game should get neither stick nor grab.** SteamVR's laser takes the controllers from the game while it is on (finding 1), and a held window keeps it on. The press that starts the grab also falls in that time, because the laser must already rest on the window. Whether both hands are taken, and whether nothing slips through at the start and end, is **not verified yet**. The stick already reaches our helper as scroll events in the menu tab, so it does not need finding B.
 - **J. Starting it from SteamVR's app list** needs an entry there. The installer makes a desktop menu entry today, not a SteamVR one. framecorder registers itself with a `.vrmanifest` file ([apps.rs](https://github.com/coah80/framecorder/blob/main/src/apps.rs)), and our Trolli Tools do the same. Whether the Frame then lists it under Launch Apps is **not verified yet**. The fallback is to add Frame Cord to Steam as a non-Steam app. **Update Dec 23:** SteamVR's "Launch a program" list is Steam's scan of `~/.local/share/applications`, and our installer already writes an entry there. So it may need no work at all. One look in the headset settles it.
@@ -251,12 +251,12 @@ Record these in DECISIONS.md.
 | Assumption | Verdict | If it is wrong |
 |---|---|---|
 | SteamVR's laser can be switched on for our window during a game and gives the controllers back afterwards | **Confirmed in the code** of Frametop and Frame Dock (finding 1). On our headset: session B | The window can only be used with the menu open. This would stop the plan. |
-| The D-pad can be read during a game | **Confirmed in the code** for the web socket (C). As a SteamVR action: sources disagree (B), session B | Another button, or only Pop out in the menu |
+| The D-pad can be read during a game | **Confirmed in the code** for the web socket (C). As a SteamVR action: sources disagree (B), session B | Another button, or only Show window in the settings |
 | The grab button can be read during a game | **Partly refuted** as a SteamVR action: it goes quiet while the laser is on (G). Web socket: as above | Hold the trigger on the window's edge |
 | The laser can be aimed from `pose/tip` during a game | **Only on the headset** (session B). Controllers have a second way, tracked hands have none | With tracked hands: Touch and Gaze only |
 | The game gets neither stick nor grab while the window is held | **Confirmed in the code** for what SteamVR hands to the game (I). Start and end of the grab: only on the headset | The game reacts while the window is moved |
 | The double press rarely disturbs games | **Only on the headset** (E) | Change the button |
-| A fist keeps the laser steady, and double ring pinches are rare by accident | **Only on the headset** (H) | Pinch the edge to move, Pop out in the menu to show |
+| A fist keeps the laser steady, and double ring pinches are rare by accident | **Only on the headset** (H) | Pinch the edge to move, Show window in the settings to show |
 | The raised wrist limits fit a person | **Only on the headset** | Change the numbers |
 | The Frame lists Frame Cord in its app list | **Probably already does** (J) | Add it to Steam as a non-Steam app |
 | Steam's keyboard can be used in the window during a game | **Only on the headset** (8, K) | Our own keyboard in the page, chosen in the settings |
@@ -322,15 +322,17 @@ It starts the installed Frame Cord with the window for 45 s and closes it again,
 
 1. Konsole or the settings: in Discord's settings, Frame Cord's section "SteamVR window (beta)", switch "SteamVR window" on, press Restart now. Join no call yet.
 2. Look around: a window with Discord stands in front of you. Point at it and press the trigger on a channel. Scroll with the stick.
-3. Press down on the left D-pad twice: the window goes. Twice again: it comes back. If nothing happens, open the SteamVR menu, Frame Cord tab, Pop out.
+3. Press down on the left D-pad twice: the window goes. Twice again: it comes back. If nothing happens, open the Steam menu, Frame Cord, settings, Show window (0.26.0: the Frame Cord tab in the SteamVR menu, Pop out).
 4. Hold grab on the window and move it. Push the stick forward and back while holding. Pull a corner.
 5. **On 0.26.0** the keyboard is Frame Cord's own, in the lower half of the window: type a word, press Delete and Enter, switch DE/EN, press Hide. **From 0.27.0:** without a game, press into the message box. Steam's keyboard (or the one you installed instead) should appear under the window. Say which keyboard you see, or whether Frame Cord's own appeared in the window after about 3 s. Point at it and type a word, press Delete and Enter. Does each letter arrive once? Close it, press the box again. Then, with a game running, do the same and say whether the game gets the controllers back when you point away. Frame Cord's own keyboard can be chosen under "Keyboard in the window": type, switch DE/EN, press Hide. The log says which way was used: `grep "keyboard" ~/.local/share/frame-cord/app.log | tail -20`.
-6. Open the SteamVR menu: the Frame Cord tab shows the same picture, with its call bar, and SteamVR's keyboard for text.
+6. Open the SteamVR menu. **Started from Steam there is one Frame Cord,** its own window. Started another way, a Frame Cord tab shows the same picture, with its call bar, SteamVR's keyboard for text and the app's icon in its right colours.
 7. Join a voice channel. Raise your wrist and look at it: Mute and Full mute. Press them with the other hand.
 8. Start a game. The window stays. The game keeps the controllers until you point at the window. Note what the game does on the double press, the grab and the stick.
 9. Pin, then Block input, then double press: locked. Swing through the window: nothing may happen to it or to your controllers. Double press unlocks.
 10. In a call, press X, then No: all stays. X, then Yes: the call ends for the others too, and Frame Cord does not start again.
 11. Start Frame Cord again. Play for a while with the window hidden, then shown. Note battery, frame drops and anything odd.
+
+If the laser stays away or the wrist buttons do not show, the log says why: `grep -E 'laser|grab button|held by|let go|wrist buttons' ~/.local/share/frame-cord/app.log | tail -40`. Try: point, rest, then press grab. If the laser is missing with one hand only, pull that hand's trigger once.
 
 If something is wrong: switch "SteamVR window" off and Restart now. The normal flat window works as before.
 
@@ -353,7 +355,7 @@ If something is wrong: switch "SteamVR window" off and Restart now. The normal f
 | `app/patches/0043` | The app side of the window: `src/main/frameOverlay*.ts`, `frameWindow.ts`, `src/renderer/frame/overlayScreenKeyboard.ts`, the settings section `FrameWindow.tsx` |
 | `app/tests/overlay/flat.cjs` | The app side end to end, with a normal flat window |
 
-Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and the wrist position from Frame Dock. The web socket protocol in `tools/game-probe.py` and the server check in `vrconnect.hpp` follow Frametop and Frame Dock; the code is our own.
+Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and up to 0.26.0 the wrist position from Frame Dock. The web socket protocol in `tools/game-probe.py` and the server check in `vrconnect.hpp` follow Frametop and Frame Dock; the code is our own.
 
 ## 9. How the helper does it
 
@@ -410,7 +412,7 @@ In `keyboard.hpp`. **Nothing of it was tried on a headset.**
 
 `VROverlayFlags_MakeOverlaysInteractiveIfVisible` is the one thing that takes them from the game. It is set in one place, `laser.hpp`, on the window or on the wrist buttons, never on both bars or the corner. It goes off:
 
-- 0.3 s after no hand points at the window, or at a visible keyboard that a field of it asked for, or 1 s after the hand of a held button left it (a release can get lost);
+- 0.3 s after no hand points at the window, or at a visible keyboard that a field of it asked for (about 1 s after a move, a resize or a jump of the aim), or 1 s after the hand of a held button left it (a release can get lost);
 - at once when the window hides or locks with Block input, in standby, and before anything else when the helper leaves for any reason it can still react to;
 - after 0.5 s when the helper's loop hangs: a second thread does it. If that call hangs too, the process ends itself after 3 s with exit code 8;
 - when the helper crashes or is killed: SteamVR removes the overlays of a program that is gone. **Not verified on the Frame.**
@@ -431,16 +433,25 @@ In the app log, once each unless it changes. Nothing in it names a device by its
 web socket: connected, the left controller answers
 buttons: the double press comes from the web socket        (or: from a SteamVR action)
 buttons: the grab button comes from ...
-aim: the right hand points with the pose action            (or: the render model, the last known offset)
+aim: the right hand points with the last known offset (the pose action is silent), the ray moved 0.2 degrees
 laser on: the right hand is at the window
+laser off after 4.1 s: the hand left the window, aimed with the last known offset
+window: held by the right hand (grab button, from the web socket)
+window: let go after 2.3 s: the grab button was let go, 1.4 m from the head
 window: open, pinned (window bar)
+wrist buttons: on the left hand, -6.0,1.0,11.0 cm from the controller (right, up, back), face turned -90 degrees about up, top turned 90 degrees, from the grip's usual place
+wrist buttons: hidden: the wrist is not turned to the face (84 degrees off)
 ```
 
-If `buttons:` never appears after several double presses, neither source works on the Frame. Pop out in the menu tab is the way to use the window then.
+The `aim:` lines come at most once in 10 s for each kind and hand. The aim that counted is in the `laser off` line.
+
+**Open:** a tracked hand aims with its last offset while the laser is on. If the hand points elsewhere without moving where SteamVR tracks it, our laser may stay on although SteamVR's own has left the window, and a game waits for its controllers. Nobody has seen this. The log would say "SteamVR's laser is not on it".
+
+If `buttons:` never appears after several double presses, neither source works on the Frame. Show window in Frame Cord's settings is the way to use the window then (or Pop out in the menu tab, where there is one).
 
 ### Starting values nobody has checked in a headset
 
-Bar 40 x 7.5 cm, 1.5 cm under the window. Corner mark 10 cm, can be taken up to 3.4 cm outside the picture. Wrist buttons 10 cm wide. Stick: SteamVR's scroll steps times 10 is the deflection. All of them are constants at the top of the private part of `Floating` in `floating.hpp`.
+Bar 40 x 7.5 cm, 1.5 cm under the window. Corner mark 10 cm, can be taken up to 3.4 cm outside the picture. Wrist buttons 10 cm wide, 6 cm out from the middle of the hand and 3 cm toward the arm. The middle of the hand is the render model's handgrip if it has one, else, on the Frame's controller, 8 cm behind and 1 cm above the point that SteamVR tracks: 0.26.0 had the buttons 5 cm above and 8 cm behind it, and the owner saw them on the front of the grip. For tracked hands it is the device's own point, a guess. Stick: SteamVR's scroll steps times 10 is the deflection. All of them are constants at the top of the private part of `Floating` in `floating.hpp`.
 
 ## 10. How the app does it
 

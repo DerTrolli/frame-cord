@@ -16,7 +16,7 @@ Every claim below was checked against the sources named, and what runs without a
 | The new 720p default reaches everybody | **Refuted.** The picker stores the default the first time, and a stored value wins. Needs a one-time switch |
 | 60 fps works | **Doubtful.** ffmpeg tells the encoder the frame rate only on its input side, so it is told 30. Whether bitrate and speed hold is for step 1 |
 | `-maxrate` and `-bufsize` limit the stream | **Refuted**: they do nothing for this encoder (from the code) |
-| Changing the quality of a running stream works | **Refuted** for the hardware path: ffmpeg keeps its settings, and going from 60 to 30 probably leaves it stuttering (from the code). ffmpeg must be restarted then |
+| Changing the quality of a running stream works | **Refuted** for the hardware path up to 0.26.0: ffmpeg keeps its settings. 0.27.0 restarts it behind the same stream (tested with stand-ins and between two pages in Electron, not on the headset) |
 | ffmpeg cannot make keyframes on request | **Refuted**: it can, over its input commands (tried with ffmpeg 6.1 and a software encoder). But the Linux 7.2 driver source has no such control for this encoder. Step 1 asks the device |
 | framecorder's path works "without copies" | One copy on the GPU remains. No copies through the CPU |
 | framecorder's 5 to 7 % applies to us | **Not comparable**: another source (the panels), HEVC and sound. Step 2 |
@@ -62,7 +62,7 @@ Path today: SteamVR draws the headset view on the GPU, its camera feed copies it
 | ffmpeg: read, scale on the GPU, encode at 720p30 | **Measured** 7 % of a core alone (Dec 20), 11 % in a song (Dec 14) | Slightly, not measured at other sizes |
 | Same with scaling on the CPU | **Measured** 22 to 23 % (Dec 20) | Yes |
 | Hardware encoder itself | **Measured** 3.1 mJ and 0.7 ms CPU per 1152x1024 frame at full speed (Dec 20, hand-recording work, frame-hand-tests PR 39). Not measured at stream speed | Yes, grows with the pixels |
-| Renderer | **Measured** 53 % on frame.6 (Dec 14), out of date | Not by design: the placeholder is always 128x72 |
+| Renderer | **Measured** 53 % on frame.6 (Dec 14), out of date | Not by design: the stand-in track was 128x72 until 0.26.0 and is 288x162 from 0.27.0, with the streamer's own small picture. Its cost on the Frame is **not measured**. On a PC the software encoder took 0.15 ms per picture at 128x72 and 0.37 ms at 320x180, and ffmpeg's second output was lost in the noise |
 | Audio process, GPU process | **Measured** 9 % and 3 % (Dec 14, frame.6) | No |
 | Wi-Fi | Not measured. Follows the bitrate | Only above the 2.5 Mbit/s minimum |
 
@@ -237,6 +237,15 @@ Then collect `~/fc-stream-cost-watch.txt` and the `usage`, `stream-stats` and `h
 ssh frame 'grep -E "\[FrameCord\] (usage|stream-stats|hw-encode|go-live)" ~/.local/share/frame-cord/app.log | tail -n 200'
 ```
 
+How to read the stream's lines (from 0.27.0):
+
+- `stream-stats` with `"placeholder":true` is the small stand-in track. Its OpenH264 and its size say nothing about the stream; `viewersGet` beside it does.
+- `stream-quality` is the size, rate and highest bitrate that Discord was told. It comes again after every mute; that restarts nothing. Up to 0.26.0 the line was "Applied stream quality", and its numbers were those of the stand-in.
+- `hw-encode sending`, every 10 s: `units`, `keys` and `bytes` came from the encoder, `rtpBytes` is what WebRTC sent in that time. Over a whole line the two should be close. Far less means that the picture does not go out.
+- `pli` and `fir` count requests for a new keyframe since the start. A few when somebody joins are normal. A count that keeps rising points to a receiver that cannot decode. `nack` and `lost` are about the network. They come from the other end of the connection, with Discord its server, and are left out when it reports none. Whether Discord passes on what a viewer asks for is **not verified**.
+- `hw-encode changed to ... N ms without a picture` is how long viewers saw a still picture.
+- `camera ready` says when the unit ran, the device was there and the feed's program had it open, within the fixed 3.5 s. Shorten the wait only when these times say what to wait for.
+
 This settles what the renderer costs now, and which of its threads (page, workers, WebRTC) the cost sits in. With patch 0035 every later stream logs the same per process, so no further sessions are needed for that.
 
 Optional, for game frame times and GPU load: run `frame-perf-overlay --dump-metrics --vr --count 840` next to it (release from its repository). Not tried by us.
@@ -252,7 +261,7 @@ Ranked by expected benefit against effort and risk.
 | 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done, the cap never shipped |
 | 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | In frame.25 |
 | 3b | Move a stored 480p30 to 720p once (patch 0038) | The new default reaches everybody | Small, low | In frame.25 |
-| 3c | Restart ffmpeg when the quality of a running stream changes | Today the choice does nothing until the next stream | Small, medium: touches the running stream | To do |
+| 3c | Restart ffmpeg when the quality of a running stream changes | Today the choice does nothing until the next stream | Small, medium: touches the running stream | Built for 0.27.0, headset check open |
 | 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | In frame.25 |
 | 5 | Own capture and encode helper from framecorder | Removes camera feed and copies; allows keyframes on request and live bitrate | Large: Rust helper, CI build, fallback. Medium risk: talks to SteamVR | After step 2 |
 | 6 | Offer 1080p, as far as the account allows | Sharper for viewers | Small once step 1 passes, more bitrate and encoder work | After step 1 |

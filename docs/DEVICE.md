@@ -94,6 +94,28 @@ FRAME_CORD_HWENC=0 ~/.local/bin/frame-cord
 
 **The update button** can only be seen fully with the version after this one. Until then: Check for updates in the card says that this is the newest version.
 
+## Test round for 0.27.0
+
+The owner does this after the release, one step at a time. It repeats what went wrong on Dec 24 ([results](STATUS.md#0260-on-the-headset)); nothing of it was seen on a headset before. Steps 5 and 6 need somebody else in the call who watches the stream.
+
+| # | Do this | Should happen | Why it is tested |
+| --- | --- | --- | --- |
+| 1 | Start 0.26.0 from Steam. Press Update in the notice or in Frame Cord Settings, then Restart now | It comes back by itself. The card says version 0.27.0 | The update button has never had an update to install |
+| 2 | Open the Steam menu | One Frame Cord, with the new icon | There were two |
+| 3 | Point at the window with a controller, hold grab and move it for a while. Put it down, then the same with your hands instead of controllers | The laser stays while you move and does not blink | The laser came and went |
+| 4 | In a call, look at the back of your left hand and turn it a little. Then point at the buttons with the right hand, hold grab and move them | Mute and Full mute are on the back of the hand, not at the thumb, upright. They stay where you put them, also after a restart | They sat at the thumb and vanished when the controller turned |
+| 5 | Press share, press it again at once, pick Headset view, Go Live | One dialog. "Starting Go Live" covers the window until the stream runs. Your own view shows the picture, small and slow. **The other person sees the game** | The own view was black. **What viewers get was never confirmed** |
+| 6 | While streaming, change to 480p, then 720p at 60, then 720p at 30 in Discord's stream menu. Mute and unmute once | A short freeze at each change, then the new quality for the viewer. Nothing at the mute | Changes did nothing |
+| 7 | Press the message box in the window | Steam's keyboard, or the installed one, opens; what you type arrives. If none comes, Frame Cord's own opens within a few seconds | New |
+
+Afterwards, before the app is started twice more:
+
+```bash
+grep -E 'aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
+```
+
+These lines hold no names, messages or addresses. How to read them: [stream](PERFORMANCE.md), [window](OVERLAY-WINDOW.md#what-the-log-says). If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.26.0.
+
 ## The next two sessions
 
 They give the numbers behind the test round above: the encoder's exact picture and colours, and what works during a game. Both need the owner's go-ahead and nobody else on the headset (rule 1). Nothing is installed: everything runs from `/tmp` and stops by itself. `frame` stands for the owner's SSH name of the headset. Run them from a session on the owner's PC.

@@ -18,7 +18,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | --- | --- | --- | --- | --- |
 | 1 | Prepare: helper never starts SteamVR and survives its restarts, in-game probe, corrected `stream-cost.py`, bump job, this plan | | | **Done**, in frame.25 |
 | 2 | Window rules (PR 8) | 1 | | **Done** |
-| 3 | **Test round for 0.26.0** ([steps](DEVICE.md#test-round-for-0260)), with what frame.25 left open | 15 | Headset, the owner | **Next** |
+| 3 | **Test round for 0.26.0** ([steps](DEVICE.md#test-round-for-0260)), with what frame.25 left open | 15 | Headset, the owner | **Begun Dec 24** ([results](STATUS.md#0260-on-the-headset)). Goes on with 0.27.0: [its own round](DEVICE.md#test-round-for-0270) |
 | 6 | Session A for the numbers, nobody wears it: encoder picture, colours, 60 fps, padded 1080p, keyframe control, framecorder trial | 1 | Headset, owner's go-ahead, a session on the owner's PC | Prepared |
 | 4 | Headset session B, worn once: buttons and laser during a game | 1 | Headset, owner wears it | Prepared. Only needed if the window's own log does not answer it |
 | 5 | Installer, launcher, welcome screen, helper start fix (PR 4) | 1 | | **Done**, in frame.25. Not seen on the headset |
@@ -28,6 +28,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | | | **Done**, in 0.26.0. Built for both ways of reading the buttons. Not tried on a headset |
 | 11 | Window, app side (patch 0043, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0043)), without Touch and Gaze select | 10 | | **Done**, in 0.26.0. Not tried on a headset |
 | 17 | **Steam's keyboard, or the one installed instead, in the window** ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Asked for by the owner on Dec 24. Also the first update that the update button can show | 15 | | **Built for 0.27.0, not released.** Tested against the mock only; to try on the headset |
+| 18 | **What the first test of 0.26.0 found:** black own view, slow and repeated Go Live dialog, unsteady laser, wrist buttons in the wrong place, quality changes that do nothing, second Frame Cord in the menu; and a loading screen for Go Live ([results](STATUS.md#0260-on-the-headset)) | 3 | The next log for what is only likely | **Built for 0.27.0, not released.** Open: does a viewer see the stream, and is the cursor in the floating window an arrow or only a highlight |
 | 16 | Touch and Gaze select know the window and leave a locked one alone ([step 3](OVERLAY-WINDOW.md#step-3-touch-and-gaze-select-in-frame-hand-tests)) | 12 | The hand-tracking project | To do |
 | 12 | Window on the headset (steps 9 and 10 of the test round), then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 6 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
