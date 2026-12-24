@@ -136,8 +136,16 @@ test("settings on the Frame: only what works there, in four groups", async () =>
         assert(!all.includes(gone), "not shown: " + gone);
     }
     assert(all.includes("Frame Cord 1.7.3-frame.26, by Trolli Tools."), "about");
-    assert(all.includes("Based on Vesktop, with Vencord. Free software, GPL-3.0-or-later."), "credits");
-    eq(await page.$$eval(".vcd-settings-category a", a => a.map(x => x.href)), ["https://github.com/DerTrolli/frame-cord", "https://github.com/DerTrolli/frame-cord/issues/new/choose"], "links");
+    assert(all.includes("Based on Vesktop, with Vencord. Free software with no warranty."), "credits");
+    // the About window cannot be opened in gamescope: its licence and source links are here
+    eq(await page.$$eval(".vcd-settings-category a", a => a.map(x => [x.textContent, x.href])), [
+        ["Frame Cord", "https://github.com/DerTrolli/frame-cord"],
+        ["Vesktop", "https://github.com/Vencord/Vesktop"],
+        ["Vencord", "https://github.com/Vendicated/Vencord"],
+        ["Licence: GPL-3.0-or-later", "https://www.gnu.org/licenses/gpl-3.0.txt"],
+        ["All licences", "https://github.com/DerTrolli/frame-cord/blob/main/THIRD-PARTY-NOTICES.md"],
+        ["Report a problem", "https://github.com/DerTrolli/frame-cord/issues/new/choose"]
+    ], "links");
     eq(await page.evaluate(() => window.t.Settings.store.tray), true, "hidden values are kept");
     await page.getByText("Smooth scrolling").click();
     eq(await page.evaluate(() => window.t.Settings.store.disableSmoothScroll), true, "switch stores the old key, inverted");
@@ -179,11 +187,23 @@ async function picker(page, { source = "framecord:headset", failed = false } = {
     await page.locator(`input[value="${source}"]`).dispatchEvent("change");
     await page.waitForSelector(".vcd-screen-picker-quality");
 }
+/** The choices per section of the picker; a section without buttons gives its text. */
 const radios = async page => {
-    const groups = await page.$$eval(".vcd-screen-picker-option-radios", all =>
-        all.map(g => [...g.children].map(c => (c.dataset.checked === "true" ? "[" + c.textContent + "]" : c.textContent))));
-    return { resolution: groups[0], fps: groups[1] };
+    const sections = await page.$$eval(".vcd-screen-picker-quality-section", all =>
+        all.map(s => {
+            const buttons = [...s.querySelectorAll(".vcd-screen-picker-option-radio")];
+            if (!buttons.length) return s.querySelector("p")?.textContent;
+            return buttons.map(c => (c.dataset.checked === "true" ? "[" + c.textContent + "]" : c.textContent));
+        }));
+    return { resolution: sections[0], fps: sections[1] };
 };
+/** Buttons that stick out of their section, into the next one's room. */
+const outOfSection = page => page.$$eval(".vcd-screen-picker-quality-section", all => all.flatMap(s => {
+    const right = s.getBoundingClientRect().right;
+    return [...s.querySelectorAll(".vcd-screen-picker-option-radio")]
+        .filter(c => c.getBoundingClientRect().right > right + 0.5 || c.scrollWidth > c.clientWidth + 1)
+        .map(c => c.textContent);
+}));
 const click = (page, label) => page.locator(".vcd-screen-picker-option-radio", { hasText: label }).click();
 
 test("picker: 1080p (test) for a Nitro account on the headset view, at 30 fps only", async () => {
@@ -192,10 +212,18 @@ test("picker: 1080p (test) for a Nitro account on the headset view, at 30 fps on
     eq(await radios(page), { resolution: ["480p", "[720p]", "1080p (test)"], fps: ["[30]", "60"] }, "offered");
     await click(page, "60");
     await click(page, "1080p (test)");
-    eq(await radios(page), { resolution: ["480p", "720p", "[1080p (test)]"], fps: ["[30]"] }, "30 fps only");
+    eq(await radios(page), { resolution: ["480p", "720p", "[1080p (test)]"], fps: "30 fps at 1080p" }, "30 fps only, said rather than a lone button");
     eq((await stored(page)).screenshareQuality, { resolution: "1080", frameRate: "30" }, "stored");
     assert((await page.evaluate(() => document.body.textContent)).includes("1080p is a test."), "said");
     await picture(page, "picker-1080p");
+    // one way of writing: sentence case, as the headings above
+    eq(await outOfSection(page), [], "no button reaches out of its section");
+    await click(page, "720p");
+    eq(await outOfSection(page), [], "also with 30 and 60 beside three resolutions");
+    await picture(page, "picker-720p-nitro");
+    await click(page, "1080p (test)");
+    const headings = await texts(page, "h1, h2, h3, h4, h5, button");
+    assert(headings.includes("Audio sources") && headings.includes("Refresh audio sources") && headings.includes("Open audio settings"), "audio labels: " + headings);
     await page.done();
 });
 
@@ -295,7 +323,7 @@ const MESSAGES = [
     ["loading", "Loading Discord…", undefined],
     ["unreachable", "Can't reach Discord. Check your Wi-Fi. Trying again…", "problem"],
     ["repairing", "Repairing. Frame Cord restarts by itself.", undefined],
-    ["failed", "Frame Cord could not start.", "stopped"]
+    ["failed", "Frame Cord could not start. Choose Repair, or quit and try again.", "stopped"]
 ];
 
 test("launch screen: every message fits, at the headset's size and at the desktop's", async () => {

@@ -1,12 +1,21 @@
 // Main process of the launch test: starts the built app, then reports what is on screen as JSON
 // lines. Told what to do through FC_SCENARIO. See ../launch.mjs.
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, Menu } = require("electron");
 const fs = require("fs");
 const path = require("path");
 
 const say = o => process.stdout.write("EVENT " + JSON.stringify(o) + "\n");
 const scenario = process.env.FC_SCENARIO;
 const shots = process.env.FC_SHOTS;
+
+// the start error's dialog is answered by nobody: what it offers is reported instead
+let dialogButtons = null;
+if (scenario === "failed") {
+    require("electron").dialog.showMessageBox = (...args) => {
+        dialogButtons = args.at(-1).buttons;
+        return new Promise(() => {});
+    };
+}
 
 require("./dist/js/main.js");
 
@@ -24,6 +33,7 @@ const SPLASH = `({
 
 const taken = new Set();
 let clicked = false;
+let aboutOpened = false;
 let busy = false;
 setInterval(async () => {
     if (busy) return;
@@ -46,7 +56,19 @@ setInterval(async () => {
                   }
                 : null
         };
+        // every window there is, with the colour it has before its page is drawn
+        state.windows = windows.map(w => ({ url: w.webContents.getURL(), bg: w.getBackgroundColor() }));
+        state.dialog = dialogButtons;
         say(state);
+
+        if (scenario === "about" && !aboutOpened && state.main?.nav) {
+            const find = items => items.flatMap(i => [i, ...(i.submenu ? find(i.submenu.items) : [])]);
+            const item = find(Menu.getApplicationMenu()?.items ?? []).find(i => i.label === "About Frame Cord");
+            if (item) {
+                aboutOpened = true;
+                item.click();
+            }
+        }
 
         const s = state.splash;
         const key = s?.ready && `${s.body}|${s.text}`;

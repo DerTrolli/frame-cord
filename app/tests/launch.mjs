@@ -69,7 +69,9 @@ async function run(scenario, onState) {
     fs.writeFileSync(path.join(vencord, "vencordDesktopPreload.js"), "");
     fs.writeFileSync(path.join(vencord, "vencordDesktopRenderer.js"), "window.Vencord = {};");
     fs.writeFileSync(path.join(vencord, "vencordDesktopRenderer.css"), "");
-    fs.writeFileSync(path.join(data, "state.json"), JSON.stringify({ firstLaunch: false }));
+    fs.writeFileSync(path.join(data, "state.json"), JSON.stringify(scenario === "first" ? {} : { firstLaunch: false }));
+    // a Vencord that throws is a start that cannot succeed
+    if (scenario === "failed") fs.writeFileSync(path.join(vencord, "vencordDesktopMain.js"), "throw new Error('broken on purpose');");
 
     const env = { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: path.join(home, "run"),
         XDG_CURRENT_DESKTOP: "gamescope", ELECTRON_DISABLE_SECURITY_WARNINGS: "1", FC_SCENARIO: scenario };
@@ -135,6 +137,26 @@ check("no white window at any time", s.every(x => !x.main || x.main.bg.toLowerCa
 reachable = false;
 const quit = await run("quit", () => {});
 check("Quit on the launch screen quits the app", quit.quit && !quit.timedOut, quit.out.slice(-800));
+
+const failedStart = await run("failed", (s, all, stop) => {
+    if (s.dialog && s.splash?.ready && s.splash.body.includes("stopped")) stop();
+});
+const gaveUp = failedStart.states.at(-1);
+check("a start that failed says what to do, with a button the dialog really has",
+    gaveUp?.splash?.text === "Frame Cord could not start. Choose Repair, or quit and try again." && !!gaveUp.dialog?.includes("Repair"),
+    JSON.stringify(gaveUp) + failedStart.out.slice(-800));
+
+const dark = w => w.bg.toLowerCase() === "#16181e";
+const own = async (scenario, view) => {
+    reachable = true;
+    const result = await run(scenario, (s, all, stop) => {
+        if (s.windows.some(w => w.url.includes(view))) stop();
+    });
+    const window = result.states.at(-1)?.windows.find(w => w.url.includes(view));
+    check(`the ${view} window is never white`, !!window && dark(window), JSON.stringify(window) + result.out.slice(-800));
+};
+await own("first", "first-launch.html");
+await own("about", "about.html");
 
 server.close();
 console.log(`\nlaunch: ${total - failed}/${total} passed`);

@@ -7,14 +7,17 @@ The launch screen is Frame Cord's (our icon, plain status lines, three dots that
 Inter cut down to the characters our screens use), has the size of the window, says what to do when
 Discord cannot be reached, offers Quit after 30 s and stays until Discord has something to show.
 No window is ever white. About, the tray icons, dialogs and the settings entry carry Frame Cord's
-name and mark; Vesktop and Vencord stay in the credits.
+name and mark; Vesktop and Vencord stay in the credits. A failed start says what to do.
 
 On the Frame the settings page shows only what does something in gamescope (reasons in
-src/renderer/frame/settingsPage.tsx); stored values are kept, and elsewhere Vesktop's page stays.
+src/renderer/frame/settingsPage.tsx); stored values are kept, and elsewhere Vesktop's page stays. Its
+About group has the licence and source links: gamescope has no menu or tray to open About from.
 The run-shortcut help names the app binary: the launcher would restart the running app.
 ---
+ src/main/about.ts                             |   2 +
  src/main/autoStart.ts                         |   6 +-
  src/main/cli.ts                               |   2 +-
+ src/main/firstLaunch.ts                       |   2 +
  src/main/frameRevealCore.ts                   |  55 +++++
  src/main/index.ts                             |   4 +-
  src/main/main.ts                              |   2 +-
@@ -30,7 +33,7 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  src/renderer/components/settings/Settings.tsx |   7 +-
  .../settings/WebRTCIPHandlingPolicyPicker.tsx |   8 +-
  src/renderer/components/settings/settings.css |   4 +
- src/renderer/frame/settingsPage.tsx           | 122 +++++++++++
+ src/renderer/frame/settingsPage.tsx           | 134 ++++++++++++
  .../globalShortcuts/ShortcutSettings.tsx      |  26 ++-
  src/renderer/index.ts                         |  13 +-
  static/fonts/Inter-Regular.subset.otf         | Bin 0 -> 162612 bytes
@@ -45,7 +48,7 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  static/views/first-launch.html                |  14 +-
  static/views/frame.css                        |  32 +++
  static/views/splash.html                      | 205 +++++++++++++++---
- 32 files changed, 735 insertions(+), 198 deletions(-)
+ 34 files changed, 752 insertions(+), 197 deletions(-)
  create mode 100644 src/main/frameRevealCore.ts
  create mode 100644 src/renderer/frame/settingsPage.tsx
  create mode 100644 static/fonts/Inter-Regular.subset.otf
@@ -54,6 +57,26 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  delete mode 100644 static/splash.webp
  create mode 100644 static/views/frame.css
 
+diff --git a/src/main/about.ts b/src/main/about.ts
+index e0f7e2d..37cd6eb 100644
+--- a/src/main/about.ts
++++ b/src/main/about.ts
+@@ -6,6 +6,7 @@
+ 
+ import { app, BrowserWindow } from "electron";
+ 
++import { FRAME_CORD_BG } from "./frameRevealCore";
+ import { makeLinksOpenExternally } from "./utils/makeLinksOpenExternally";
+ import { loadView } from "./vesktopStatic";
+ 
+@@ -16,6 +17,7 @@ export async function createAboutWindow() {
+     const about = new BrowserWindow({
+         center: true,
+         autoHideMenuBar: true,
++        backgroundColor: FRAME_CORD_BG,
+         height,
+         width
+     });
 diff --git a/src/main/autoStart.ts b/src/main/autoStart.ts
 index 124b0a5..29ea5c3 100644
 --- a/src/main/autoStart.ts
@@ -87,6 +110,26 @@ index d939d19..ed06203 100644
          `;
  
          const optionLines = Object.entries(options)
+diff --git a/src/main/firstLaunch.ts b/src/main/firstLaunch.ts
+index c23a021..ef5cd85 100644
+--- a/src/main/firstLaunch.ts
++++ b/src/main/firstLaunch.ts
+@@ -8,6 +8,7 @@ import { app } from "electron";
+ import { BrowserWindow } from "electron/main";
+ import { SplashProps } from "shared/browserWinProperties";
+ 
++import { FRAME_CORD_BG } from "./frameRevealCore";
+ import { createWindows } from "./mainWindow";
+ import { Settings, State } from "./settings";
+ import { makeLinksOpenExternally } from "./utils/makeLinksOpenExternally";
+@@ -23,6 +24,7 @@ export function createFirstLaunchTour() {
+     const win = new BrowserWindow({
+         ...SplashProps,
+         transparent: false,
++        backgroundColor: FRAME_CORD_BG,
+         frame: true,
+         autoHideMenuBar: true,
+         height: 620,
 diff --git a/src/main/frameRevealCore.ts b/src/main/frameRevealCore.ts
 new file mode 100644
 index 0000000..8a8bd18
@@ -180,7 +223,7 @@ index 1547d8c..9618f9d 100644
  } else {
      init();
 diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
-index 49711d2..609010f 100644
+index 49711d2..6d4d913 100644
 --- a/src/main/mainWindow.ts
 +++ b/src/main/mainWindow.ts
 @@ -36,6 +36,7 @@ import { AppEvents } from "./events";
@@ -216,7 +259,7 @@ index 49711d2..609010f 100644
      console.error("Failed to start Frame Cord:", error);
  
      const splash = getSplashWindow();
-+    updateSplashMessage("Frame Cord could not start.", "stopped");
++    updateSplashMessage("Frame Cord could not start. Choose Repair, or quit and try again.", "stopped");
      const hasMainWindow = mainWin && !mainWin.isDestroyed();
      let parent = splash;
      if (hasMainWindow) {
@@ -433,17 +476,15 @@ index daa43c7..dd987c4 100644
      if (bg) root.style.setProperty("--bg", bg);
      if (params.has("pixelated")) root.classList.add("pixelated");
 diff --git a/src/renderer/components/SettingsIcon.tsx b/src/renderer/components/SettingsIcon.tsx
-index aa572aa..a865470 100644
+index aa572aa..b031aef 100644
 --- a/src/renderer/components/SettingsIcon.tsx
 +++ b/src/renderer/components/SettingsIcon.tsx
-@@ -1,17 +1,19 @@
- /*
-  * Vesktop, a desktop app aiming to give you a snappier Discord Experience
-- * Copyright (c) 2026 Vendicated and Vesktop contributors
-+ * Copyright (c) 2026 Frame Cord contributors
+@@ -4,14 +4,18 @@
   * SPDX-License-Identifier: GPL-3.0-or-later
   */
  
++// Frame Cord changed this file in 2026: the drawing is Frame Cord's mark, not Vesktop's.
++
  import { IconProps } from "@vencord/types/utils/types";
  
 -export function VesktopSettingsIcon(props: IconProps) {
@@ -610,10 +651,10 @@ index 415cca0..dc99d1b 100644
 +}
 diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
 new file mode 100644
-index 0000000..bab39ed
+index 0000000..af1e7ad
 --- /dev/null
 +++ b/src/renderer/frame/settingsPage.tsx
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,134 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -647,6 +688,13 @@ index 0000000..bab39ed
 +import { getValueAndOnChange, useSettings } from "renderer/settings";
 +
 +export const REPOSITORY = "https://github.com/DerTrolli/frame-cord";
++
++// gamescope has no menu and no tray to open the About window from: its licence and source links are here
++const link = (href: string, text: string) => (
++    <a href={href} target="_blank" rel="noreferrer">
++        {text}
++    </a>
++);
 +
 +function Group({ title, children }: PropsWithChildren<{ title: string }>) {
 +    return (
@@ -722,15 +770,20 @@ index 0000000..bab39ed
 +                    About
 +                </Text>
 +                <Paragraph>Frame Cord {VesktopNative.app.getVersion()}, by Trolli Tools.</Paragraph>
-+                <Paragraph>Based on Vesktop, with Vencord. Free software, GPL-3.0-or-later.</Paragraph>
++                <Paragraph>Based on Vesktop, with Vencord. Free software with no warranty.</Paragraph>
 +                <Paragraph>
-+                    <a href={REPOSITORY} target="_blank" rel="noreferrer">
-+                        Source code
-+                    </a>
++                    Source code: {link(REPOSITORY, "Frame Cord")}
 +                    {" · "}
-+                    <a href={`${REPOSITORY}/issues/new/choose`} target="_blank" rel="noreferrer">
-+                        Report a problem
-+                    </a>
++                    {link("https://github.com/Vencord/Vesktop", "Vesktop")}
++                    {" · "}
++                    {link("https://github.com/Vendicated/Vencord", "Vencord")}
++                </Paragraph>
++                <Paragraph>
++                    {link("https://www.gnu.org/licenses/gpl-3.0.txt", "Licence: GPL-3.0-or-later")}
++                    {" · "}
++                    {link(`${REPOSITORY}/blob/main/THIRD-PARTY-NOTICES.md`, "All licences")}
++                    {" · "}
++                    {link(`${REPOSITORY}/issues/new/choose`, "Report a problem")}
 +                </Paragraph>
 +            </div>
 +        </>

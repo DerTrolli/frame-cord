@@ -13,50 +13,92 @@ is not offered again in this run. The camera fallback is never larger than 720p.
 follows the encoder's picture, not the small stand-in track.
 
 A stream that runs without the hardware encoder says so once. An encoder that stops delivering
-without exiting is restarted once, then the camera takes over. The picker's titles are in sentence
-case.
+without exiting, while the camera still delivers, is restarted once, then the camera takes over. A
+silent camera is waited for, and gets a fresh encoder when it is back. The picker's titles and
+audio labels are in sentence case.
 ---
- src/main/frameEncoder.ts                      | 44 ++++++++--
- src/main/frameEncoderCore.ts                  | 13 ++-
- src/renderer/components/ScreenSharePicker.tsx | 67 ++++++++++-----
- src/renderer/frame/headsetView.ts             | 52 ++++++++++--
- src/renderer/frame/hwStream.ts                | 70 ++++++++++++++--
- src/renderer/frame/power.ts                   |  7 +-
- src/renderer/frame/sources.ts                 | 82 ++++++++++++++-----
- src/renderer/frame/toast.ts                   | 12 +++
- src/renderer/patches/screenShareFixes.ts      | 43 ++++++++--
- src/renderer/settings.ts                      |  3 +-
- 10 files changed, 313 insertions(+), 80 deletions(-)
+ src/main/frameEncoder.ts                      | 117 ++++++++++++++++--
+ src/main/frameEncoderCore.ts                  |  26 +++-
+ src/renderer/components/ScreenSharePicker.tsx | 110 ++++++++++------
+ src/renderer/components/screenSharePicker.css |  17 +++
+ src/renderer/frame/headsetView.ts             |  52 +++++++-
+ src/renderer/frame/hwStream.ts                |  70 +++++++++--
+ src/renderer/frame/power.ts                   |   7 +-
+ src/renderer/frame/sources.ts                 |  82 +++++++++---
+ src/renderer/frame/toast.ts                   |  12 ++
+ src/renderer/patches/screenShareFixes.ts      |  43 +++++--
+ src/renderer/settings.ts                      |   3 +-
+ 11 files changed, 441 insertions(+), 98 deletions(-)
  create mode 100644 src/renderer/frame/toast.ts
 
 diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
-index c1e69ac..91862f6 100644
+index c1e69ac..5e124bb 100644
 --- a/src/main/frameEncoder.ts
 +++ b/src/main/frameEncoder.ts
-@@ -83,6 +83,11 @@ function canPdeathsig() {
+@@ -19,6 +19,7 @@ import { ensureCamera, releaseCamera } from "./frameCamera";
+ import {
+     AnnexBSplitter,
+     buildFfmpegArgs,
++    cameraProbeArgs,
+     ffmpegCommand,
+     findHeadsetCameraDevice,
+     HwEncodeOptions,
+@@ -83,6 +84,32 @@ function canPdeathsig() {
      return setprivOk;
  }
  
 +/** A process that replaces a stalled one has this long to deliver its first picture. */
 +const watchdogMs = () => Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000;
-+/** No picture for this long, though one is due every frame, means the encoder has stopped. */
++/** No picture for this long, though one is due every frame: the encoder or the camera has stopped. */
 +const stallMs = () => Number(process.env.FRAME_CORD_HWENC_STALL_MS) || 4000;
++/** After pictures for this long, a restarted encoder counts as healthy and may be restarted again. */
++const healthyMs = () => Number(process.env.FRAME_CORD_HWENC_HEALTHY_MS) || 30_000;
++/** How long the camera gets to deliver a few pictures when we ask whether it does. */
++const cameraProbeMs = () => Number(process.env.FRAME_CORD_CAMERA_PROBE_MS) || 3000;
++
++/** The question to the camera that is waiting for its answer. */
++let asking: ChildProcess | null = null;
++
++/**
++ * Whether the headset camera delivers right now, asked as a second reader. It may well be silent
++ * while nobody wears the headset (not verified on a device), which is not the encoder's fault. Only
++ * no answer in time counts as silent: when asking fails otherwise we cannot tell, and a frozen
++ * picture must not stay for ever.
++ */
++function askCamera(device: string, answer: (delivers: boolean) => void) {
++    const { cmd, args } = ffmpegCommand(FFMPEG, cameraProbeArgs(device), canPdeathsig() ? SETPRIV : null);
++    const proc = (asking = execFile(cmd, args, { timeout: cameraProbeMs(), killSignal: "SIGKILL" }, err => {
++        if (asking === proc) asking = null;
++        answer(!err?.killed);
++    }));
++}
 +
  /** ffmpeg runs in its own process group, so the whole group can be signalled. */
  function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
      try {
-@@ -142,28 +147,49 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+@@ -106,6 +133,8 @@ function releaseHeldCamera() {
+ 
+ /** Ends the encoder process (and its process group) without touching the camera hold. */
+ function stopProcess() {
++    asking?.kill("SIGKILL");
++    asking = null;
+     if (!current) return;
+     const { proc } = current;
+     current = null;
+@@ -142,28 +171,100 @@ export function start(target: WebContents, o: HwEncodeOptions) {
      const me = { proc, target };
      current = me;
      let units = 0;
++    let firstUnitAt = 0;
 +    let lastUnitAt = 0;
      const splitter = new AnnexBSplitter(au => {
          units++;
 +        lastUnitAt = Date.now();
++        firstUnitAt ||= lastUnitAt;
          if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId);
      });
      proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
--    // A GPU path that hangs without output: give up on it and use CPU scaling
+     // A GPU path that hangs without output: give up on it and use CPU scaling
 -    if (o.scaler === "vulkan") {
 -        setTimeout(
 -            () => {
@@ -64,30 +106,78 @@ index c1e69ac..91862f6 100644
 -            },
 -            Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000
 -        );
-+    // A GPU path that hangs without output: give up on it and use CPU scaling. A restarted
-+    // process that gives nothing is given up on too.
-+    if (o.scaler === "vulkan" || o.restarted) {
++    if (o.scaler === "vulkan" && !o.restarted) {
 +        setTimeout(() => {
 +            if (current === me && units === 0) killGroup(proc, "SIGKILL");
 +        }, watchdogMs());
      }
 +    // ffmpeg can stop delivering without exiting, and viewers would keep the frozen picture.
-+    // Restart it once; when that stops too, the stream has ended (the page uses the camera then).
-+    let checkedAt = Date.now();
++    // While the camera delivers, restart it once; when that stops too, the stream has ended (the
++    // page uses the camera then). While the camera is silent, wait.
++    const startedAt = Date.now();
++    let checkedAt = startedAt;
++    let askedAt = 0;
++    let spent = !!o.spent;
++    /** the units there were when the camera gave no answer; null while it is not known to be silent */
++    let silentAt: number | null = null;
++    /** the camera delivered while ffmpeg was quiet: what it had then, and until when it may go on */
++    let verdict: { units: number; at: number } | null = null;
++    const replace = (used: boolean) => {
++        clearInterval(stallCheck);
++        current = null;
++        killGroup(proc, "SIGKILL");
++        start(target, { ...o, restarted: true, spent: used });
++    };
++    /**
++     * The camera is back after a silence: a fresh ffmpeg, which does not count as the restart. The
++     * old one would repeat its last picture for the whole pause (its fps filter fills the gap).
++     */
++    const cameraBack = () => {
++        console.log("[FrameCord] hw-encode the camera is back, starting the encoder afresh");
++        replace(spent);
++    };
 +    const stallCheck = setInterval(
 +        () => {
 +            const now = Date.now();
 +            // the app itself was held up: the units may be waiting to be read
 +            const late = now - checkedAt > stallMs() / 2;
 +            checkedAt = now;
-+            if (current !== me || late || !units || now - lastUnitAt <= stallMs()) return;
-+            clearInterval(stallCheck);
-+            console.log(`[FrameCord] hw-encode no picture for ${now - lastUnitAt} ms`);
-+            if (o.restarted) return killGroup(proc, "SIGKILL");
-+            current = null;
-+            killGroup(proc, "SIGKILL");
++            if (current !== me || late) return;
++            // going on by itself after the silence
++            if (silentAt && units > silentAt) return cameraBack();
++            if (asking) return;
++            if (spent && units && now - lastUnitAt <= stallMs() && now - firstUnitAt >= healthyMs()) spent = false;
++            // a process that replaces another one may not have delivered anything yet
++            const quiet = units ? now - lastUnitAt > stallMs() : !!o.restarted && now - startedAt > watchdogMs();
++            if (!quiet) {
++                verdict = silentAt = null;
++                return;
++            }
++            if (!verdict) {
++                if (now - askedAt <= stallMs()) return;
++                const seen = units;
++                askCamera(device, delivers => {
++                    askedAt = Date.now();
++                    if (current !== me) return;
++                    // it may only just have come back: the encoder gets a moment to show that
++                    if (delivers) verdict = { units: seen, at: askedAt + Math.min(1000, stallMs() / 4) };
++                    else if (silentAt === null) {
++                        silentAt = seen;
++                        console.log("[FrameCord] hw-encode the camera gives no picture either, waiting for it");
++                    }
++                });
++                return;
++            }
++            if (units !== verdict.units) verdict = null;
++            if (!verdict || now < verdict.at) return;
++            if (silentAt !== null) return cameraBack();
++            console.log(`[FrameCord] hw-encode no picture for ${now - (lastUnitAt || startedAt)} ms`);
++            if (spent) {
++                clearInterval(stallCheck);
++                return killGroup(proc, "SIGKILL");
++            }
 +            console.log("[FrameCord] hw-encode restarting the encoder");
-+            start(target, { ...o, restarted: true });
++            replace(true);
 +        },
 +        Math.min(500, stallMs() / 4)
 +    );
@@ -105,19 +195,39 @@ index c1e69ac..91862f6 100644
              console.log("[FrameCord] hw-encode retrying with CPU scaling");
              return start(target, { ...o, scaler: "cpu" });
 diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
-index 6c7618c..089ef9d 100644
+index 6c7618c..f20312b 100644
 --- a/src/main/frameEncoderCore.ts
 +++ b/src/main/frameEncoderCore.ts
-@@ -26,6 +26,8 @@ export interface HwEncodeOptions {
+@@ -26,6 +26,10 @@ export interface HwEncodeOptions {
      scaler?: "vulkan" | "cpu";
      /** the renderer's id for this stream; events carry it and a stop for another id is ignored */
      streamId?: string;
-+    /** this process already replaces one that stopped delivering (frameEncoder.ts) */
++    /** this process replaces an earlier one of the same stream (frameEncoder.ts) */
 +    restarted?: boolean;
++    /** the one restart for a stalled encoder has been used */
++    spent?: boolean;
  }
  
  export interface AccessUnit {
-@@ -83,7 +85,10 @@ export function encoderPadding(width: number, height: number) {
+@@ -55,6 +59,17 @@ export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): strin
+     return null;
+ }
+ 
++/**
++ * ffmpeg arguments that ask the camera for a few pictures and throw them away: does it deliver? More
++ * than one, so that a picture left over in the device does not count as delivering.
++ */
++export function cameraProbeArgs(device: string, env = process.env): string[] {
++    const input = env.FRAME_CORD_HWENC_INPUT
++        ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
++        : ["-f", "v4l2", "-i", device];
++    return ["-hide_banner", "-loglevel", "error", ...input, "-an", "-frames:v", "10", "-f", "null", "-"];
++}
++
+ /**
+  * Command line for starting ffmpeg so that it dies with us: under `setpriv --pdeathsig KILL`
+  * the kernel kills it when the app dies for any reason (even SIGKILL), instead of leaving it
+@@ -83,7 +98,10 @@ export function encoderPadding(width: number, height: number) {
      return { width: w, height: h, cropRight: w - width, cropBottom: h - height };
  }
  
@@ -129,7 +239,7 @@ index 6c7618c..089ef9d 100644
  export function streamBitrate(width: number, height: number, fps: number) {
      return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
  }
-@@ -94,7 +99,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+@@ -94,7 +112,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
          ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
          : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
      // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
@@ -138,7 +248,7 @@ index 6c7618c..089ef9d 100644
      const vulkan = (o.scaler ?? "vulkan") === "vulkan";
      const pad = encoderPadding(o.width, o.height);
      const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
-@@ -135,9 +140,11 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+@@ -135,9 +153,11 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
          "-bf",
          "0",
          ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
@@ -152,7 +262,7 @@ index 6c7618c..089ef9d 100644
              (env.FRAME_CORD_HWENC_VF
                  ? ""
 diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
-index d8aa1d9..88b2ff5 100644
+index d8aa1d9..7270bf8 100644
 --- a/src/renderer/components/ScreenSharePicker.tsx
 +++ b/src/renderer/components/ScreenSharePicker.tsx
 @@ -33,8 +33,11 @@ import type { Dispatch, SetStateAction } from "react";
@@ -184,6 +294,94 @@ index d8aa1d9..88b2ff5 100644
  type SpecialSource = "None" | "Entire System";
  
  type AudioSource = SpecialSource | Node;
+@@ -197,26 +192,26 @@ function AudioSettingsModal({
+         <Modal
+             {...modalProps}
+             size="lg"
+-            title="Audio Settings"
++            title="Audio settings"
+             actions={[{ text: "Back", variant: "secondary", onClick: close }]}
+         >
+             <div className={cl("venmic-settings")}>
+                 <FormSwitch
+-                    title="Initial Mute"
++                    title="Initial mute"
+                     description="Fix an initial audio spike caused by chromium."
+                     hideBorder
+                     onChange={v => (Settings.audio = { ...Settings.audio, mute: v })}
+                     value={Settings.audio?.mute ?? true}
+                 />
+                 <FormSwitch
+-                    title="Microphone Workaround"
++                    title="Microphone workaround"
+                     description="Work around an issue that causes the microphone to be shared instead of the correct audio. Only enable if you're experiencing this issue."
+                     hideBorder
+                     onChange={v => (Settings.audio = { ...Settings.audio, workaround: v })}
+                     value={Settings.audio?.workaround ?? false}
+                 />
+                 <FormSwitch
+-                    title="Only Speakers"
++                    title="Only speakers"
+                     description={
+                         'When sharing entire desktop audio, only share apps that play to a speaker. You may want to disable this when using "mix bussing".'
+                     }
+@@ -225,7 +220,7 @@ function AudioSettingsModal({
+                     value={Settings.audio?.onlySpeakers ?? true}
+                 />
+                 <FormSwitch
+-                    title="Only Default Speakers"
++                    title="Only default speakers"
+                     description={
+                         <>
+                             When sharing entire desktop audio, only share apps that play to the <b>default</b> speakers.
+@@ -237,14 +232,14 @@ function AudioSettingsModal({
+                     value={Settings.audio?.onlyDefaultSpeakers ?? true}
+                 />
+                 <FormSwitch
+-                    title="Ignore Inputs"
++                    title="Ignore inputs"
+                     description="Exclude nodes that are intended to capture audio."
+                     hideBorder
+                     onChange={v => (Settings.audio = { ...Settings.audio, ignoreInputMedia: v })}
+                     value={Settings.audio?.ignoreInputMedia ?? true}
+                 />
+                 <FormSwitch
+-                    title="Ignore Virtual"
++                    title="Ignore virtual"
+                     description={
+                         'Exclude virtual nodes, such as nodes belonging to loopbacks. This might be useful when using "mix bussing".'
+                     }
+@@ -253,7 +248,7 @@ function AudioSettingsModal({
+                     value={Settings.audio?.ignoreVirtual ?? false}
+                 />
+                 <FormSwitch
+-                    title="Ignore Devices"
++                    title="Ignore devices"
+                     description="Exclude device nodes, such as nodes belonging to microphones or speakers."
+                     hideBorder
+                     onChange={v =>
+@@ -266,7 +261,7 @@ function AudioSettingsModal({
+                     value={Settings.audio?.ignoreDevices ?? true}
+                 />
+                 <FormSwitch
+-                    title="Granular Selection"
++                    title="Granular selection"
+                     description="Allow to select applications more granularly."
+                     hideBorder
+                     onChange={value => {
+@@ -276,10 +271,10 @@ function AudioSettingsModal({
+                     value={Settings.audio?.granularSelect ?? false}
+                 />
+                 <FormSwitch
+-                    title="Device Selection"
++                    title="Device selection"
+                     description={
+                         <>
+-                            Allow to select devices such as microphones. Requires <b>Ignore Devices</b> to be turned
++                            Allow to select devices such as microphones. Requires <b>Ignore devices</b> to be turned
+                             off.
+                         </>
+                     }
 @@ -337,6 +332,15 @@ function StreamSettingsUi({
  }) {
      const Settings = useSettings();
@@ -209,7 +407,7 @@ index d8aa1d9..88b2ff5 100644
              </Heading>
  
              <Card className={cl("card")}>
-@@ -382,42 +386,61 @@ function StreamSettingsUi({
+@@ -382,48 +386,72 @@ function StreamSettingsUi({
                              Resolution
                          </Heading>
                          <OptionRadio
@@ -233,21 +431,29 @@ index d8aa1d9..88b2ff5 100644
 -                            Frame Rate
 +                            Frame rate
                          </Heading>
-                         <OptionRadio
+-                        <OptionRadio
 -                            options={StreamFps}
 -                            settings={qualitySettings}
-+                            options={streamFps(isFrame(), shown.resolution)}
-+                            settings={shown}
-                             settingsKey="frameRate"
+-                            settingsKey="frameRate"
 -                            onChange={value => (qualitySettings.frameRate = value)}
-+                            onChange={value => {
-+                                // 60 fps means 720p, also while a stored 1080p is shown as that
-+                                if (isFrame() && value === "60" && qualitySettings.resolution === "1080") {
-+                                    qualitySettings.resolution = "720";
-+                                }
-+                                qualitySettings.frameRate = value;
-+                            }}
-                         />
+-                        />
++                        {streamFps(isFrame(), shown.resolution).length === 1 ? (
++                            // one choice is no choice: said, not offered as a button
++                            <Paragraph className={cl("fixed-fps")}>30 fps at 1080p</Paragraph>
++                        ) : (
++                            <OptionRadio
++                                options={streamFps(isFrame(), shown.resolution)}
++                                settings={shown}
++                                settingsKey="frameRate"
++                                onChange={value => {
++                                    // 60 fps means 720p, also while a stored 1080p is shown as that
++                                    if (isFrame() && value === "60" && qualitySettings.resolution === "1080") {
++                                        qualitySettings.resolution = "720";
++                                    }
++                                    qualitySettings.frameRate = value;
++                                }}
++                            />
++                        )}
                      </section>
                  </div>
 +                {hdOffered && shown.resolution === "1080" && (
@@ -282,7 +488,46 @@ index d8aa1d9..88b2ff5 100644
                                  a much sharper and clearer image.
                              </Paragraph>
                          </div>
-@@ -708,7 +731,7 @@ function ModalComponent({
+                         {isWindows && (
+                             <FormSwitch
+-                                title="Stream With Audio"
++                                title="Stream with audio"
+                                 hideBorder
+                                 value={settings.audio}
+                                 onChange={checked => setSettings(s => ({ ...s, audio: checked }))}
+@@ -627,7 +655,7 @@ function AudioSourcePickerLinux({
+             <div className={cl("audio-sources")}>
+                 <section>
+                     <Heading tag="h5" className={Margins.bottom8}>
+-                        {loading ? "Loading Sources..." : "Audio Sources"}
++                        {loading ? "Loading sources…" : "Audio sources"}
+                     </Heading>
+                     <SimpleErrorBoundary>
+                         <Select
+@@ -648,7 +676,7 @@ function AudioSourcePickerLinux({
+                 {includeSources === "Entire System" && (
+                     <section>
+                         <Heading tag="h5" className={Margins.bottom8}>
+-                            Exclude Sources
++                            Exclude sources
+                         </Heading>
+                         <SimpleErrorBoundary>
+                             <Select
+@@ -673,11 +701,11 @@ function AudioSourcePickerLinux({
+             <div className={cl("settings-buttons")}>
+                 <Button variant="secondary" onClick={refreshAudioSources} className={cl("settings-button")}>
+                     <RestartIcon className={cl("settings-button-icon")} />
+-                    Refresh Audio Sources
++                    Refresh audio sources
+                 </Button>
+                 <Button variant="secondary" onClick={openSettings} className={cl("settings-button")}>
+                     <CogWheel className={cl("settings-button-icon")} />
+-                    Open Audio Settings
++                    Open audio settings
+                 </Button>
+             </div>
+         </>
+@@ -708,7 +736,7 @@ function ModalComponent({
      if (isFrame()) {
          // settings saved by older versions may hold options we no longer offer
          const { resolution, frameRate } = vesktopState.screenshareQuality;
@@ -291,7 +536,7 @@ index d8aa1d9..88b2ff5 100644
          if (String(q.resolution) !== resolution || String(q.frameRate) !== frameRate) {
              vesktopState.screenshareQuality = { resolution: String(q.resolution), frameRate: String(q.frameRate) };
          }
-@@ -728,7 +751,7 @@ function ModalComponent({
+@@ -728,7 +756,7 @@ function ModalComponent({
          <Modal
              {...modalProps}
              size="lg"
@@ -300,6 +545,41 @@ index d8aa1d9..88b2ff5 100644
              actions={[
                  {
                      text: showGoBack ? "Back" : "Cancel",
+diff --git a/src/renderer/components/screenSharePicker.css b/src/renderer/components/screenSharePicker.css
+index 5f8a8ba..0c191de 100644
+--- a/src/renderer/components/screenSharePicker.css
++++ b/src/renderer/components/screenSharePicker.css
+@@ -108,6 +108,11 @@
+     border-color: var(--brand-500);
+ }
+ 
++/* stands where the frame rate buttons would, with their height */
++.vcd-screen-picker-fixed-fps {
++    padding: 0.3em 0;
++}
++
+ .vcd-screen-picker-quality {
+     display: flex;
+     gap: 1em;
+@@ -118,6 +123,18 @@
+     flex: 1 1 auto;
+ }
+ 
++/* equal buttons that are never narrower than their words, so that no row reaches into the next
++   section ("1080p (test)") */
++.vcd-screen-picker-quality .vcd-screen-picker-option-radios {
++    grid-template-columns: none;
++    grid-auto-flow: column;
++    grid-auto-columns: 1fr;
++}
++
++.vcd-screen-picker-quality .vcd-screen-picker-option-radio {
++    white-space: nowrap;
++}
++
+ .vcd-screen-picker-settings-buttons {
+     display: flex;
+     justify-content: end;
 diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
 index db87183..c149dca 100644
 --- a/src/renderer/frame/headsetView.ts

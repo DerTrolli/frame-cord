@@ -125,20 +125,20 @@ Any of these switches Go Live to the normal software path (the placeholder is th
 - ffmpeg or the codec is missing, there is no SteamVR camera, or `FRAME_CORD_HWENC=0` (checked by the probe).
 - Discord is not sending H.264 (the worker reports the codec).
 - The SSRC is not found, or the worker never swaps a frame, within 8 s.
-- ffmpeg stops while streaming, or stops delivering pictures twice (below).
+- ffmpeg stops while streaming, or stops delivering pictures twice while the camera delivers (below).
 
 On the Frame, a headset stream that runs in software says so once: "Streaming without the hardware encoder. Games may stutter."
 
 Inside the encoder start there are two more safeguards:
 
 - If the GPU scaling path gives no output within 6 s (`FRAME_CORD_HWENC_WATCHDOG_MS`), ffmpeg is killed. If it ends with zero frames, it is started again with CPU scaling.
-- ffmpeg can stop delivering without exiting, and viewers would keep a frozen picture. After 4 s without a frame (`FRAME_CORD_HWENC_STALL_MS`) it is killed and started once more. When that one stops or gives nothing, the stream counts as ended and the page takes the camera.
+- ffmpeg can stop delivering without exiting, and viewers would keep a frozen picture. After 4 s without a frame (`FRAME_CORD_HWENC_STALL_MS`) the camera is asked, as a second reader, for ten frames (`cameraProbeArgs`). No answer within 3 s means the camera itself is silent (for example while nobody wears the headset; not verified on a device): ffmpeg is left running. When pictures can be had again, a fresh ffmpeg is started, because the old one's `fps` filter would repeat the last picture for the whole pause; this does not count as the restart. If the camera delivers, or cannot be asked, and ffmpeg gives nothing, it is killed and started once more; when that one stops or gives nothing too, the stream counts as ended and the page takes the camera. After 30 s of healthy output a later stall gets a restart again.
 - ffmpeg runs in its own process group, under `setpriv --pdeathsig KILL` when that works, and is killed when the app quits. Nothing outlives the app.
 
 ## Frame Cord's own screens
 
 - **Launch screen** (`static/views/splash.html`, `src/main/splash.ts`): in gamescope as large as the Discord window, and it stays until Discord has something to show (`revealWhen` in `frameRevealCore.ts`, 12 s at most). After 30 s, or when the start failed, it has a Quit button.
-- **Settings page** (`src/renderer/frame/settingsPage.tsx`): on the Frame only what does something in gamescope; the file's head lists what is left out and why. Stored values are kept. Elsewhere it is Vesktop's page.
+- **Settings page** (`src/renderer/frame/settingsPage.tsx`): on the Frame only what does something in gamescope; the file's head lists what is left out and why. Stored values are kept. Its About group carries the licence and the Frame Cord, Vesktop and Vencord source links, because gamescope has no menu or tray to open the About window from. Elsewhere it is Vesktop's page.
 - **About** (`static/views/about.html`): version, licences and source links. Vesktop and Vencord stay credited there.
 - Type and colours are in `static/views/frame.css`. Inter is embedded, cut down to the characters these screens use (`app/tools/subset-font.py`; a new character in a static screen needs a new cut).
 
