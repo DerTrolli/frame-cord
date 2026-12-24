@@ -12,9 +12,6 @@ the launcher, the same restart as the overlay's button. During a call it asks fi
 It does nothing outside the installed app. The page can ask for a check, an update and a restart and
 names no version, path or address; only the main window is answered. The settings card replaces
 Vesktop's "outdated" card, which the stubbed updater never showed.
-
-Co-Authored-By: Claude <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
 ---
  src/main/frame.ts                             |   9 +-
  src/main/frameOverlay.ts                      |  19 +-

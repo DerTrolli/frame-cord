@@ -65,6 +65,8 @@ async function run(mode, env = {}) {
     // the copy of an older installer: --version, no --update
     const old = fs.readFileSync(installer, "utf8").replace(/^ {2}--update\)[\s\S]*?;;\n/m, "");
     fs.writeFileSync(copy, mode === "full" ? old : fs.readFileSync(installer, "utf8"));
+    // there from the start: on a busy computer the first check can come before the test's first step
+    if (mode === "full") fs.writeFileSync(path.join(fake, "available"), "0.26.0");
     const launcher = path.join(home, ".local/bin/frame-cord");
     fs.writeFileSync(launcher, `#!/bin/sh\necho run >>"$FAKE/launches"\n`, { mode: 0o755 });
 

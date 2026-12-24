@@ -14,13 +14,14 @@ src/renderer/frame/settingsPage.tsx); stored values are kept, and elsewhere Vesk
 About group has the licence and source links: gamescope has no menu or tray to open About from.
 The run-shortcut help names the app binary: the launcher would restart the running app.
 ---
- src/main/about.ts                             |   2 +
+ src/main/about.ts                             |   6 +-
  src/main/autoStart.ts                         |   6 +-
  src/main/cli.ts                               |   2 +-
+ src/main/constants.ts                         |   2 +-
  src/main/firstLaunch.ts                       |   2 +
  src/main/frameRevealCore.ts                   |  55 +++++
  src/main/index.ts                             |   4 +-
- src/main/main.ts                              |   2 +-
+ src/main/main.ts                              |   5 +-
  src/main/mainWindow.ts                        |  38 +++-
  src/main/splash.ts                            |  36 ++-
  src/main/userAssets.ts                        |   2 +-
@@ -33,9 +34,10 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  src/renderer/components/settings/Settings.tsx |   7 +-
  .../settings/WebRTCIPHandlingPolicyPicker.tsx |   8 +-
  src/renderer/components/settings/settings.css |   4 +
- src/renderer/frame/settingsPage.tsx           | 134 ++++++++++++
+ src/renderer/frame/settingsPage.tsx           | 135 ++++++++++++
  .../globalShortcuts/ShortcutSettings.tsx      |  26 ++-
  src/renderer/index.ts                         |  13 +-
+ src/shared/vesktopVersion.ts                  |   8 +
  static/fonts/Inter-Regular.subset.otf         | Bin 0 -> 162612 bytes
  static/fonts/Inter-SemiBold.subset.otf        | Bin 0 -> 168944 bytes
  static/fonts/OFL.txt                          |  89 ++++++++
@@ -48,9 +50,10 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  static/views/first-launch.html                |  14 +-
  static/views/frame.css                        |  32 +++
  static/views/splash.html                      | 205 +++++++++++++++---
- 34 files changed, 752 insertions(+), 197 deletions(-)
+ 36 files changed, 767 insertions(+), 200 deletions(-)
  create mode 100644 src/main/frameRevealCore.ts
  create mode 100644 src/renderer/frame/settingsPage.tsx
+ create mode 100644 src/shared/vesktopVersion.ts
  create mode 100644 static/fonts/Inter-Regular.subset.otf
  create mode 100644 static/fonts/Inter-SemiBold.subset.otf
  create mode 100644 static/fonts/OFL.txt
@@ -58,18 +61,20 @@ The run-shortcut help names the app binary: the launcher would restart the runni
  create mode 100644 static/views/frame.css
 
 diff --git a/src/main/about.ts b/src/main/about.ts
-index e0f7e2d..37cd6eb 100644
+index e0f7e2d..7687f22 100644
 --- a/src/main/about.ts
 +++ b/src/main/about.ts
-@@ -6,6 +6,7 @@
+@@ -5,7 +5,9 @@
+  */
  
  import { app, BrowserWindow } from "electron";
++import { VESKTOP_VERSION } from "shared/vesktopVersion";
  
 +import { FRAME_CORD_BG } from "./frameRevealCore";
  import { makeLinksOpenExternally } from "./utils/makeLinksOpenExternally";
  import { loadView } from "./vesktopStatic";
  
-@@ -16,6 +17,7 @@ export async function createAboutWindow() {
+@@ -16,6 +18,7 @@ export async function createAboutWindow() {
      const about = new BrowserWindow({
          center: true,
          autoHideMenuBar: true,
@@ -77,6 +82,16 @@ index e0f7e2d..37cd6eb 100644
          height,
          width
      });
+@@ -23,7 +26,8 @@ export async function createAboutWindow() {
+     makeLinksOpenExternally(about);
+ 
+     const data = new URLSearchParams({
+-        APP_VERSION: app.getVersion()
++        APP_VERSION: app.getVersion(),
++        VESKTOP_VERSION
+     });
+ 
+     loadView(about, "about.html", data);
 diff --git a/src/main/autoStart.ts b/src/main/autoStart.ts
 index 124b0a5..29ea5c3 100644
 --- a/src/main/autoStart.ts
@@ -110,6 +125,19 @@ index d939d19..ed06203 100644
          `;
  
          const optionLines = Object.entries(options)
+diff --git a/src/main/constants.ts b/src/main/constants.ts
+index 1cf5697..5b43a06 100644
+--- a/src/main/constants.ts
++++ b/src/main/constants.ts
+@@ -46,7 +46,7 @@ export const VENCORD_QUICKCSS_FILE = join(VENCORD_SETTINGS_DIR, "quickCss.css");
+ export const VENCORD_SETTINGS_FILE = join(VENCORD_SETTINGS_DIR, "settings.json");
+ export const VENCORD_THEMES_DIR = join(DATA_DIR, "themes");
+ 
+-export const USER_AGENT = `Vesktop/${app.getVersion()} (https://github.com/Vencord/Vesktop)`;
++export const USER_AGENT = `FrameCord/${app.getVersion()} (https://github.com/DerTrolli/frame-cord)`;
+ 
+ // dimensions shamelessly stolen from Discord Desktop :3
+ export const MIN_WIDTH = 940;
 diff --git a/src/main/firstLaunch.ts b/src/main/firstLaunch.ts
 index c23a021..ef5cd85 100644
 --- a/src/main/firstLaunch.ts
@@ -210,10 +238,27 @@ index c8ac8ee..6fc4122 100644
          });
  } else {
 diff --git a/src/main/main.ts b/src/main/main.ts
-index 1547d8c..9618f9d 100644
+index 8a70ea2..4cadfb2 100644
 --- a/src/main/main.ts
 +++ b/src/main/main.ts
-@@ -188,7 +188,7 @@ if (!app.requestSingleInstanceLock({ IS_DEV, runShortcut })) {
+@@ -12,6 +12,7 @@ import "./vesktopProtocol";
+ import { app, BrowserWindow, nativeTheme } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ import { parseShortcutCommand } from "shared/utils/keybind";
++import { VESKTOP_VERSION } from "shared/vesktopVersion";
+ 
+ // eslint-disable-next-line no-duplicate-imports
+ import { CommandLine } from "./cli";
+@@ -34,7 +35,7 @@ import { setAsDefaultProtocolClient } from "./utils/setAsDefaultProtocolClient";
+ import { showWindow } from "./utils/showWindow";
+ import { isDeckGameMode } from "./utils/steamOS";
+ 
+-console.log("Frame Cord v" + app.getVersion() + " (based on Vesktop)");
++console.log(`Frame Cord v${app.getVersion()} (based on Vesktop ${VESKTOP_VERSION})`);
+ registerFrameInfo();
+ 
+ // Make the Vencord files use our DATA_DIR
+@@ -192,7 +193,7 @@ if (!app.requestSingleInstanceLock({ IS_DEV, runShortcut })) {
          app.quit();
      }
  } else if (runShortcut) {
@@ -572,7 +617,7 @@ index 4687ee7..a5d9b89 100644
  
              <Heading tag="h4" className={Margins.top16}>
 diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
-index 9f9fc20..232cb7b 100644
+index 4adc0d0..60b0c65 100644
 --- a/src/renderer/components/settings/Settings.tsx
 +++ b/src/renderer/components/settings/Settings.tsx
 @@ -9,6 +9,7 @@ import { classNameFactory } from "@vencord/types/api/Styles";
@@ -595,7 +640,7 @@ index 9f9fc20..232cb7b 100644
 @@ -205,12 +206,12 @@ export default ErrorBoundary.wrap(
          return (
              <section>
-                 <OutdatedVesktopWarning />
+                 <FrameUpdateCard />
 -                <SettingsSections />
 +                {isFrame() ? <FrameSettingsPage /> : <SettingsSections />}
              </section>
@@ -638,12 +683,12 @@ index eb5ebcd..f317a97 100644
                      closeOnSelect={true}
                      select={v => (settings.webRTCIPHandlingPolicy = v)}
 diff --git a/src/renderer/components/settings/settings.css b/src/renderer/components/settings/settings.css
-index 415cca0..dc99d1b 100644
+index a2f3010..c658d7b 100644
 --- a/src/renderer/components/settings/settings.css
 +++ b/src/renderer/components/settings/settings.css
-@@ -39,3 +39,7 @@
-     display: grid;
-     gap: 0.5em;
+@@ -80,3 +80,7 @@ div:has(> .vcd-frame-update-notice) > button {
+     min-width: 44px;
+     line-height: 20px;
  }
 +
 +.vcd-settings-field-title {
@@ -651,10 +696,10 @@ index 415cca0..dc99d1b 100644
 +}
 diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
 new file mode 100644
-index 0000000..af1e7ad
+index 0000000..e5ed2ec
 --- /dev/null
 +++ b/src/renderer/frame/settingsPage.tsx
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,135 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -686,6 +731,7 @@ index 0000000..af1e7ad
 +import { WebRTCIPHandlingPolicyPicker } from "renderer/components/settings/WebRTCIPHandlingPolicyPicker";
 +import { openKeybindsModal } from "renderer/globalShortcuts/ShortcutSettings";
 +import { getValueAndOnChange, useSettings } from "renderer/settings";
++import { VESKTOP_VERSION } from "shared/vesktopVersion";
 +
 +export const REPOSITORY = "https://github.com/DerTrolli/frame-cord";
 +
@@ -770,7 +816,7 @@ index 0000000..af1e7ad
 +                    About
 +                </Text>
 +                <Paragraph>Frame Cord {VesktopNative.app.getVersion()}, by Trolli Tools.</Paragraph>
-+                <Paragraph>Based on Vesktop, with Vencord. Free software with no warranty.</Paragraph>
++                <Paragraph>Based on Vesktop {VESKTOP_VERSION}, with Vencord. Free software with no warranty.</Paragraph>
 +                <Paragraph>
 +                    Source code: {link(REPOSITORY, "Frame Cord")}
 +                    {" · "}
@@ -875,10 +921,10 @@ index 818b04b..e9bb5de 100644
 +    <Button onClick={() => openKeybindsModal()}>Keyboard shortcuts</Button>
  );
 diff --git a/src/renderer/index.ts b/src/renderer/index.ts
-index 9d15ce8..1da9875 100644
+index b6b4b91..db995f8 100644
 --- a/src/renderer/index.ts
 +++ b/src/renderer/index.ts
-@@ -16,15 +16,14 @@ import "__patches__"; // auto generated by the build script
+@@ -17,15 +17,14 @@ import "__patches__"; // auto generated by the build script
  
  export * as Components from "./components";
  
@@ -896,7 +942,7 @@ index 9d15ce8..1da9875 100644
  
  const SettingsPlugin = Vencord.Plugins.plugins
      .Settings as typeof import("@vencord/types/plugins/_core/settings").default;
-@@ -34,5 +33,11 @@ SettingsPlugin.customEntries.push({
+@@ -35,5 +34,11 @@ SettingsPlugin.customEntries.push({
      title: "Frame Cord",
      panelTitle: "Frame Cord Settings",
      Component: SettingsUi,
@@ -909,6 +955,20 @@ index 9d15ce8..1da9875 100644
 +    configurable: true,
 +    get: () => ` (Frame Cord v${VesktopNative.app.getVersion()})`
  });
+diff --git a/src/shared/vesktopVersion.ts b/src/shared/vesktopVersion.ts
+new file mode 100644
+index 0000000..546bb28
+--- /dev/null
++++ b/src/shared/vesktopVersion.ts
+@@ -0,0 +1,8 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++/** The Vesktop release Frame Cord is built on. Frame Cord has its own version numbers (app.getVersion()). */
++export const VESKTOP_VERSION = "1.7.3";
 diff --git a/static/fonts/Inter-Regular.subset.otf b/static/fonts/Inter-Regular.subset.otf
 new file mode 100644
 index 0000000000000000000000000000000000000000..e1b70490fc302513248f7d2e93ef0b909cf8370a
@@ -7304,7 +7364,7 @@ z+Z}?M4aD;ne+bkoO4F8CS5|)6lfJ%}3J6B_@Zs6w^`0jtBLp%5WeQ3ZhY)d!scm<=
 x_kDG;Uz&aI74Wyl-~E@P|4_iG7T{Fl{{in>D<t|g5Pbju002ovPDHLkV1n?g=8gaW
 
 diff --git a/static/views/about.html b/static/views/about.html
-index 4b8d2cd..541fa7a 100644
+index 4b8d2cd..f6e8a87 100644
 --- a/static/views/about.html
 +++ b/static/views/about.html
 @@ -4,88 +4,157 @@
@@ -7490,7 +7550,7 @@ index 4b8d2cd..541fa7a 100644
 +    <main>
 +        <section class="wide">
 +            <p>
-+                Frame Cord is built on Vesktop, with Vencord. It is free software under the
++                Frame Cord is built on Vesktop {{VESKTOP_VERSION}}, with Vencord. It is free software under the
 +                <a href="https://www.gnu.org/licenses/gpl-3.0.txt" target="_blank">GNU General Public License</a>,
 +                version 3 or later, and comes with no warranty. It is not affiliated with Discord or Valve.
 +            </p>

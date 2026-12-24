@@ -11,32 +11,33 @@ SteamVR's. After the window's X the call is left before the app quits.
 The window's state is handed to a restarted helper, and after a run that
 did not end well it stays off until switched on again. Tested against a
 mock of SteamVR, not tried in a headset.
-
 ---
  src/main/frame.ts                             |  24 --
- src/main/frameOverlay.ts                      | 373 ++++++++++++++----
- src/main/frameOverlayCore.ts                  | 151 ++++++-
+ src/main/frameOverlay.ts                      | 347 ++++++++++++++----
+ src/main/frameOverlayCore.ts                  | 153 +++++++-
  src/main/frameOverlayGuard.ts                 |  94 +++++
- src/main/frameWindow.ts                       | 128 ++++++
- src/main/main.ts                              |   3 +-
+ src/main/frameRestart.ts                      |   8 +-
+ src/main/frameWindow.ts                       | 131 +++++++
+ src/main/main.ts                              |   4 +-
  src/main/mainWindow.ts                        |  16 +-
  src/preload/VesktopNative.ts                  |  14 +
  src/preload/frameOverlay.ts                   |  13 +-
  .../components/settings/FrameWindow.tsx       | 101 +++++
- src/renderer/components/settings/Settings.tsx |   3 +
+ src/renderer/components/settings/Settings.tsx |  59 ++-
  src/renderer/frame/overlayKeyboard.ts         |  38 +-
- src/renderer/frame/overlayScreenKeyboard.ts   | 257 ++++++++++++
+ src/renderer/frame/overlayScreenKeyboard.ts   | 257 +++++++++++++
+ src/renderer/frame/settingsPage.tsx           |   5 +
  src/renderer/index.ts                         |   1 +
  src/shared/IpcEvents.ts                       |   6 +
  src/shared/settings.d.ts                      |   6 +
- 16 files changed, 1098 insertions(+), 130 deletions(-)
+ 18 files changed, 1121 insertions(+), 156 deletions(-)
  create mode 100644 src/main/frameOverlayGuard.ts
  create mode 100644 src/main/frameWindow.ts
  create mode 100644 src/renderer/components/settings/FrameWindow.tsx
  create mode 100644 src/renderer/frame/overlayScreenKeyboard.ts
 
 diff --git a/src/main/frame.ts b/src/main/frame.ts
-index 2eb5fcf..5d3fb70 100644
+index dd86e9c..d92b03f 100644
 --- a/src/main/frame.ts
 +++ b/src/main/frame.ts
 @@ -6,13 +6,10 @@
@@ -50,7 +51,7 @@ index 2eb5fcf..5d3fb70 100644
  
  import { describeChildGone, summarizeGpuInfo } from "./frameLogCore";
 -import { overlayEnabled, overlayHelperPath } from "./frameOverlayCore";
- import { handle, handleSync } from "./utils/ipcWrappers";
+ import { handleSync } from "./utils/ipcWrappers";
  
  /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
 @@ -24,26 +21,6 @@ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURR
@@ -80,7 +81,7 @@ index 2eb5fcf..5d3fb70 100644
  export const LEAN_DISABLED_FEATURES = [
      // keeps an idle renderer process around for faster navigation (~40-80 MB)
      "SpareRendererForSitePerProcess",
-@@ -66,7 +43,6 @@ export function registerUpdaterStub() {
+@@ -59,7 +36,6 @@ export const LEAN_DISABLED_FEATURES = [
  /** The renderer asks (from the preload, synchronously) whether it runs on the Frame, to keep Vesktop's behaviour elsewhere. */
  export function registerFrameInfo() {
      handleSync(IpcEvents.FRAME_IS_GAMESCOPE, () => IS_GAMESCOPE);
@@ -89,7 +90,7 @@ index 2eb5fcf..5d3fb70 100644
  
  /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
 diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
-index bfc7621..a0932c5 100644
+index 30d03c1..1f803c2 100644
 --- a/src/main/frameOverlay.ts
 +++ b/src/main/frameOverlay.ts
 @@ -4,21 +4,21 @@
@@ -123,7 +124,7 @@ index bfc7621..a0932c5 100644
  import { IpcEvents } from "shared/IpcEvents";
  
  import {
-@@ -26,30 +26,49 @@ import {
+@@ -26,32 +26,51 @@ import {
      barLine,
      CallState,
      decodeKeyHex,
@@ -164,7 +165,8 @@ index bfc7621..a0932c5 100644
 +    WIN_FRESH_LINE
  } from "./frameOverlayCore";
 +import { CompositorWatch } from "./frameOverlayGuard";
-+
+ import { runLauncher } from "./frameRestart";
+ 
 +/** This many crashes of the helper without a run of HEALTHY_RUN_MS in between, and it is not started again. */
 +export const MAX_CRASHES = 3;
 +/** Exit codes that mean something broke: overlays could not be made, uploads stopped, the laser got stuck. */
@@ -175,10 +177,11 @@ index bfc7621..a0932c5 100644
 +/** The helper ends the launcher and the app 10 s after our answer: be gone well before. */
 +const FORCE_EXIT_MS = 5000;
 +const STALL_MS = 2000;
- 
++
  // How the overlay learns that the page has handled a key, see pressKey()
  const KEY_WAIT_MS = 500;
-@@ -79,6 +98,18 @@ export interface FrameOverlayOptions {
+ const KEY_WORLD = 1077; // any number that nobody else uses; 999 is Electron's own for preload scripts
+@@ -80,6 +99,18 @@ export interface FrameOverlayOptions {
      /** What "Restart Frame Cord" runs (default ~/.local/bin/frame-cord, FRAME_CORD_LAUNCHER). */
      launcher?: string;
      log?: (msg: string) => void;
@@ -197,31 +200,17 @@ index bfc7621..a0932c5 100644
  }
  
  export interface OverlayStatus {
-@@ -92,6 +123,23 @@ export interface OverlayStatus {
+@@ -93,6 +124,9 @@ export interface OverlayStatus {
      gaveUp: boolean;
      keyboardOpen: boolean;
      restarts: number;
 +    surface: "tab" | "win";
 +    /** The keyboard inside the page is open. */
 +    panel: boolean;
-+}
-+
-+/** Restarts the app: the launcher stops the running instance and starts a new one. */
-+export function runLauncher(launcher: string, log: (msg: string) => void) {
-+    log(`restart requested: running ${launcher}`);
-+    try {
-+        const env = { ...process.env };
-+        delete env.ELECTRON_RUN_AS_NODE;
-+        const child = spawn(launcher, [], { detached: true, stdio: "ignore", env });
-+        child.on("error", e => log(`restart: cannot run ${launcher}: ${String(e)}`));
-+        child.unref();
-+    } catch (e) {
-+        log(`restart failed: ${String(e)}`);
-+    }
  }
  
  export class FrameOverlay {
-@@ -111,22 +159,48 @@ export class FrameOverlay {
+@@ -112,22 +146,48 @@ export class FrameOverlay {
      private counter = 0;
      private connected = false; // got "hello" from the current helper
      private visible = false;
@@ -274,7 +263,7 @@ index bfc7621..a0932c5 100644
      };
      private readonly onCallState = (e: Electron.IpcMainEvent, s: CallState) => {
          if (!this.fromPage(e) || !s || typeof s !== "object") return;
-@@ -136,6 +210,12 @@ export class FrameOverlay {
+@@ -137,6 +197,12 @@ export class FrameOverlay {
          this.send(barLine(next));
      };
      private readonly onPaint = (_e: unknown, dirty: Electron.Rectangle, image: NativeImage) => this.paint(dirty, image);
@@ -287,7 +276,7 @@ index bfc7621..a0932c5 100644
  
      constructor(
          private readonly wc: WebContents,
-@@ -146,6 +226,9 @@ export class FrameOverlay {
+@@ -147,6 +213,9 @@ export class FrameOverlay {
          this.fps = o.fps ?? OVERLAY_FPS;
          this.log = o.log ?? (m => console.log("[FrameCord] overlay:", m));
          this.input = new InputMapper(Date.now, o.scrollPx);
@@ -297,7 +286,7 @@ index bfc7621..a0932c5 100644
      }
  
      status(): OverlayStatus {
-@@ -159,7 +242,9 @@ export class FrameOverlay {
+@@ -160,7 +229,9 @@ export class FrameOverlay {
              starts: this.starts,
              gaveUp: this.gaveUp,
              keyboardOpen: this.keyboard.isOpen(),
@@ -308,7 +297,7 @@ index bfc7621..a0932c5 100644
          };
      }
  
-@@ -181,9 +266,14 @@ export class FrameOverlay {
+@@ -182,9 +253,14 @@ export class FrameOverlay {
          } catch {}
  
          this.registerIpc();
@@ -325,7 +314,7 @@ index bfc7621..a0932c5 100644
          this.spawnHelper();
      }
  
-@@ -196,8 +286,14 @@ export class FrameOverlay {
+@@ -197,8 +273,14 @@ export class FrameOverlay {
          if (this.restartTimer) clearTimeout(this.restartTimer);
          this.restartTimer = null;
          for (const t of this.repaintTimers) clearTimeout(t);
@@ -340,7 +329,7 @@ index bfc7621..a0932c5 100644
          } catch {}
          this.unregisterIpc();
          try {
-@@ -237,7 +333,7 @@ export class FrameOverlay {
+@@ -238,7 +320,7 @@ export class FrameOverlay {
              this.conn?.destroy();
          } catch {}
          // leave the page painting normally in case the window outlives us
@@ -349,7 +338,7 @@ index bfc7621..a0932c5 100644
      }
  
      // ---- page <-> overlay (keyboard, call bar) -----------------------------------------------
-@@ -251,6 +347,7 @@ export class FrameOverlay {
+@@ -252,6 +334,7 @@ export class FrameOverlay {
          this.ipcOn = true;
          ipcMain.on(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
          ipcMain.on(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
@@ -357,7 +346,7 @@ index bfc7621..a0932c5 100644
      }
  
      private unregisterIpc() {
-@@ -258,6 +355,20 @@ export class FrameOverlay {
+@@ -259,6 +342,20 @@ export class FrameOverlay {
          this.ipcOn = false;
          ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
          ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
@@ -378,26 +367,7 @@ index bfc7621..a0932c5 100644
      }
  
      /** A line to the helper, if there is one connected. */
-@@ -345,17 +456,7 @@ export class FrameOverlay {
-      */
-     private restart() {
-         this.restarts++;
--        const launcher = this.o.launcher ?? overlayLauncherPath(process.env, homedir());
--        this.log(`restart requested: running ${launcher}`);
--        try {
--            const env = { ...process.env };
--            delete env.ELECTRON_RUN_AS_NODE;
--            const child = spawn(launcher, [], { detached: true, stdio: "ignore", env });
--            child.on("error", e => this.log(`restart: cannot run ${launcher}: ${String(e)}`));
--            child.unref();
--        } catch (e) {
--            this.log(`restart failed: ${String(e)}`);
--        }
-+        runLauncher(this.o.launcher ?? overlayLauncherPath(process.env, homedir()), this.log);
-     }
- 
-     private onBarClick(id: string) {
-@@ -423,10 +524,29 @@ export class FrameOverlay {
+@@ -410,10 +507,29 @@ export class FrameOverlay {
              this.log(`helper exited (code ${code}, signal ${signal})`);
              this.child = null;
              this.helperGone();
@@ -428,7 +398,7 @@ index bfc7621..a0932c5 100644
      private scheduleRestart(code: number | null) {
          if (this.stopping) return;
          if (isPermanentFailure(code)) {
-@@ -450,6 +570,8 @@ export class FrameOverlay {
+@@ -437,6 +553,8 @@ export class FrameOverlay {
          this.connected = false;
          this.visible = false;
          this.keyboard.closed();
@@ -437,7 +407,7 @@ index bfc7621..a0932c5 100644
          try {
              this.conn?.destroy();
          } catch {}
-@@ -464,7 +586,7 @@ export class FrameOverlay {
+@@ -451,7 +569,7 @@ export class FrameOverlay {
              } catch {}
          }
          this.conn = c;
@@ -446,7 +416,7 @@ index bfc7621..a0932c5 100644
          c.on("data", d => parser.push(d));
          c.on("error", () => {});
          c.on("close", () => {
-@@ -480,26 +602,42 @@ export class FrameOverlay {
+@@ -467,26 +585,42 @@ export class FrameOverlay {
  
      // ---- messages from the helper ------------------------------------------------------------
  
@@ -492,7 +462,7 @@ index bfc7621..a0932c5 100644
                      this.fullRepaint();
                  }
                  break;
-@@ -527,26 +665,56 @@ export class FrameOverlay {
+@@ -514,26 +648,56 @@ export class FrameOverlay {
          }
      }
  
@@ -553,7 +523,7 @@ index bfc7621..a0932c5 100644
          } catch (e) {
              this.log(`input failed: ${String(e)}`);
          }
-@@ -556,7 +724,10 @@ export class FrameOverlay {
+@@ -543,7 +707,10 @@ export class FrameOverlay {
          if (this.painting === on) return;
          this.painting = on;
          try {
@@ -565,7 +535,7 @@ index bfc7621..a0932c5 100644
                  this.wc.startPainting();
                  this.wc.setFrameRate(this.fps);
              } else this.wc.stopPainting();
-@@ -565,6 +736,69 @@ export class FrameOverlay {
+@@ -552,6 +719,69 @@ export class FrameOverlay {
          }
      }
  
@@ -635,7 +605,7 @@ index bfc7621..a0932c5 100644
      // ---- frames ------------------------------------------------------------------------------
  
      private paint(dirty: Electron.Rectangle, image: NativeImage) {
-@@ -572,14 +806,27 @@ export class FrameOverlay {
+@@ -559,14 +789,27 @@ export class FrameOverlay {
              this.framesSkipped++;
              return;
          }
@@ -668,7 +638,7 @@ index bfc7621..a0932c5 100644
          const slot = (this.counter + 1) & 1; // the slot the helper is not reading
          const base = slotOffset(slot, this.w, this.h);
          try {
-@@ -609,33 +856,9 @@ export class FrameOverlay {
+@@ -596,33 +839,9 @@ export class FrameOverlay {
          }
          if (!this.firstFrameSent) {
              this.firstFrameSent = true;
@@ -706,7 +676,7 @@ index bfc7621..a0932c5 100644
 -    }
 -}
 diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
-index 6a49fab..559e2dc 100644
+index 6a49fab..8a86b07 100644
 --- a/src/main/frameOverlayCore.ts
 +++ b/src/main/frameOverlayCore.ts
 @@ -4,10 +4,10 @@
@@ -920,6 +890,15 @@ index 6a49fab..559e2dc 100644
  export type KeyOp =
      | { kind: "text"; text: string }
      | { kind: "key"; key: "Backspace" | "Enter" | "Tab" | "Left" | "Right" | "Up" | "Down" | "Delete" };
+@@ -343,7 +466,7 @@ export function keyOps(text: string): KeyOp[] {
+         if (run) out.push({ kind: "text", text: run });
+         run = "";
+     };
+-    for (let i = 0; i < text.length;) {
++    for (let i = 0; i < text.length; ) {
+         if (text[i] === "\x1b") {
+             const seq = Object.keys(ARROWS).find(k => text.startsWith(k, i));
+             if (seq) {
 diff --git a/src/main/frameOverlayGuard.ts b/src/main/frameOverlayGuard.ts
 new file mode 100644
 index 0000000..66f222d
@@ -1020,12 +999,31 @@ index 0000000..66f222d
 +        return this.misses >= 2;
 +    }
 +}
+diff --git a/src/main/frameRestart.ts b/src/main/frameRestart.ts
+index b50d0e8..9fac59f 100644
+--- a/src/main/frameRestart.ts
++++ b/src/main/frameRestart.ts
+@@ -4,10 +4,10 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// Restart through the launcher, for the overlay's Restart button and after an update. The launcher stops the
+-// running instance (TERM, which runs our normal quit: camera feed, ffmpeg, overlay helper) and starts the
+-// installed version. Not app.relaunch + exit(0): the launcher treats exit status 0 as "the user quit" and would
+-// not start the app again.
++// Restart through the launcher, for the Restart buttons (SteamVR window, settings) and after an update. The
++// launcher stops the running instance (TERM, which runs our normal quit: camera feed, ffmpeg, overlay helper) and
++// starts the installed version. Not app.relaunch + exit(0): the launcher treats exit status 0 as "the user quit"
++// and would not start the app again.
+ 
+ import { spawn } from "child_process";
+ 
 diff --git a/src/main/frameWindow.ts b/src/main/frameWindow.ts
 new file mode 100644
-index 0000000..680e10e
+index 0000000..fee448d
 --- /dev/null
 +++ b/src/main/frameWindow.ts
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,131 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -1045,7 +1043,7 @@ index 0000000..680e10e
 +
 +import { DATA_DIR } from "./constants";
 +import { IS_GAMESCOPE } from "./frame";
-+import { FrameOverlay, runLauncher } from "./frameOverlay";
++import { FrameOverlay } from "./frameOverlay";
 +import {
 +    helperWindowArgs,
 +    isLayout,
@@ -1056,6 +1054,7 @@ index 0000000..680e10e
 +    overlayPaths
 +} from "./frameOverlayCore";
 +import { armGuard, clearGuard, disarmGuard, readGuard, tripGuard } from "./frameOverlayGuard";
++import { runLauncher } from "./frameRestart";
 +import { Settings, State } from "./settings";
 +import { handle, handleSync } from "./utils/ipcWrappers";
 +
@@ -1105,7 +1104,9 @@ index 0000000..680e10e
 +        trouble = null;
 +    });
 +    handle(IpcEvents.FRAME_WINDOW_RESTART, () => {
-+        runLauncher(overlayLauncherPath(process.env, homedir()), log);
++        const launcher = overlayLauncherPath(process.env, homedir());
++        log(`restart requested: running ${launcher}`);
++        runLauncher(launcher).catch(e => log(`restart: cannot run ${launcher}: ${String(e)}`));
 +    });
 +    if (trouble && Settings.store.frameWindow)
 +        log(`off: the last run with the window did not end well (${trouble}). Switch it on again in the settings`);
@@ -1155,38 +1156,38 @@ index 0000000..680e10e
 +    }
 +}
 diff --git a/src/main/main.ts b/src/main/main.ts
-index 1547d8c..b34b148 100644
+index 4cadfb2..f32ee8b 100644
 --- a/src/main/main.ts
 +++ b/src/main/main.ts
-@@ -19,7 +19,6 @@ import { createFirstLaunchTour } from "./firstLaunch";
- import {
-     LEAN,
-     LEAN_DISABLED_FEATURES,
--    OVERLAY,
-     logGpuDiagnostics,
-     logGpuStatus,
-     registerFrameInfo,
-@@ -30,6 +29,7 @@ import { registerFrameEncoder } from "./frameEncoder";
+@@ -18,13 +18,14 @@ import { VESKTOP_VERSION } from "shared/vesktopVersion";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { LEAN, LEAN_DISABLED_FEATURES, OVERLAY, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
  import { refreshLauncher } from "./frameLauncher";
  import { startFrameLog } from "./frameLog";
  import { registerFramePower } from "./framePower";
+ import { registerFrameUpdate } from "./frameUpdate";
 +import { OVERLAY, registerFrameWindow } from "./frameWindow";
  import { initSocket } from "./ipcSocket";
  import { initKeybinds, runShortcutCommand } from "./keybinds";
- import { createWindows, mainWin, openDeepLink } from "./mainWindow";
-@@ -43,6 +43,7 @@ import { isDeckGameMode } from "./utils/steamOS";
- console.log("Frame Cord v" + app.getVersion() + " (based on Vesktop)");
- registerUpdaterStub();
+ import { createWindows, isMainWindowSender, mainWin, openDeepLink } from "./mainWindow";
+@@ -37,6 +38,7 @@ import { isDeckGameMode } from "./utils/steamOS";
+ 
+ console.log(`Frame Cord v${app.getVersion()} (based on Vesktop ${VESKTOP_VERSION})`);
  registerFrameInfo();
 +registerFrameWindow();
  
  // Make the Vencord files use our DATA_DIR
  process.env.VENCORD_USER_DATA_DIR = DATA_DIR;
 diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
-index 49711d2..2ba00c7 100644
+index 6d4d913..9d67154 100644
 --- a/src/main/mainWindow.ts
 +++ b/src/main/mainWindow.ts
-@@ -33,10 +33,10 @@ import { createAboutWindow } from "./about";
+@@ -33,11 +33,11 @@ import { createAboutWindow } from "./about";
  import { CommandLine } from "./cli";
  import { BrowserUserAgent, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH } from "./constants";
  import { AppEvents } from "./events";
@@ -1194,12 +1195,13 @@ index 49711d2..2ba00c7 100644
 -import { startFrameOverlay } from "./frameOverlay";
 +import { IS_GAMESCOPE, LEAN } from "./frame";
  import { applyOverlayWindowOptions } from "./frameOverlayCore";
+ import { DISCORD_IS_THERE, FRAME_CORD_BG, revealWhen } from "./frameRevealCore";
  import { FRAME_CORD_TITLE, frameWindowTitle } from "./frameTitle";
 +import { OVERLAY, OVERLAY_OFFSCREEN, startFrameWindow } from "./frameWindow";
  import { sendRendererCommand } from "./ipcCommands";
  import { darwinURL } from "./main";
  import { Settings, State, VencordSettings } from "./settings";
-@@ -402,8 +402,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+@@ -405,8 +405,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
  
      options.title = FRAME_CORD_TITLE;
  
@@ -1210,7 +1212,7 @@ index 49711d2..2ba00c7 100644
  
      if (process.platform === "darwin") {
          if (!nativeTitleBar) {
-@@ -459,7 +459,7 @@ function createMainWindow() {
+@@ -462,7 +462,7 @@ function createMainWindow() {
      win.webContents.session.setUserAgent(BrowserUserAgent);
      win.webContents.setUserAgent(BrowserUserAgent);
  
@@ -1219,7 +1221,7 @@ index 49711d2..2ba00c7 100644
  
      // if the open-url event is fired (in index.ts) while starting up, darwinURL will be set. If not fall back to checking the process args (which Windows and Linux use for URI calling.)
      // win.webContents.session.clearCache().then(() => {
-@@ -550,7 +550,7 @@ export async function createWindows() {
+@@ -557,7 +557,7 @@ export async function createWindows() {
      const startMinimized = CommandLine.values["start-minimized"];
  
      let splash: BrowserWindow | undefined;
@@ -1228,7 +1230,7 @@ index 49711d2..2ba00c7 100644
          splash = createSplashWindow(startMinimized);
  
          // SteamOS letterboxes and scales it terribly, so just full screen it
-@@ -579,8 +579,8 @@ export async function createWindows() {
+@@ -586,8 +586,8 @@ export async function createWindows() {
          }
  
          if (isDeckGameMode) {
@@ -1240,10 +1242,10 @@ index 49711d2..2ba00c7 100644
              askToApplySteamLayout(mainWin);
          }
 diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
-index ac5445a..59797aa 100644
+index 6fc8ea4..72b1eb8 100644
 --- a/src/preload/VesktopNative.ts
 +++ b/src/preload/VesktopNative.ts
-@@ -113,6 +113,20 @@ export const VesktopNative = {
+@@ -114,6 +114,20 @@ export const VesktopNative = {
      },
      /** Frame Cord: the SteamVR overlay's keyboard and call bar (only active in overlay mode). */
      frameOverlay: frameOverlayNative,
@@ -1402,26 +1404,89 @@ index 0000000..1acc42c
 +    );
 +};
 diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
-index 9f9fc20..c811868 100644
+index 60b0c65..cfeed03 100644
 --- a/src/renderer/components/settings/Settings.tsx
 +++ b/src/renderer/components/settings/Settings.tsx
-@@ -18,6 +18,7 @@ import { AutoStartToggle } from "./AutoStartToggle";
+@@ -18,7 +18,6 @@ import { isMac } from "renderer/utils";
+ import { AutoStartToggle } from "./AutoStartToggle";
  import { DeveloperOptionsButton } from "./DeveloperOptions";
  import { DiscordBranchPicker } from "./DiscordBranchPicker";
- import { FramePowerSection } from "./FramePower";
-+import { FrameWindowSection } from "./FrameWindow";
+-import { FramePowerSection } from "./FramePower";
+ import { FrameUpdateCard } from "./FrameUpdate";
  import { NotificationBadgeToggle } from "./NotificationBadgeToggle";
- import { OutdatedVesktopWarning } from "./OutdatedVesktopWarning";
  import { UserAssetsButton } from "./UserAssets";
-@@ -160,6 +161,8 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+@@ -159,44 +158,40 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         WebRTCIPHandlingPolicyPicker
+     ],
  
-     "Frame Cord · Power": [FramePowerSection],
- 
-+    "Frame Cord · SteamVR window (beta)": [FrameWindowSection],
-+
+-    "Frame Cord · Power": [FramePowerSection],
+-
      "Developer Options": [DeveloperOptionsButton]
  };
  
+ function SettingsSections() {
+     const Settings = useSettings();
+ 
+-    const sections = Object.entries(SettingsOptions)
+-        .filter(([title]) => isFrame() || !title.startsWith("Frame Cord"))
+-        .map(([title, settings], i, arr) => (
+-            <div key={title} className={cl("category")}>
+-                <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
+-                    {title}
+-                </Text>
+-
+-                <div className={cl("category-content")}>
+-                    {settings.map((Setting, i) => {
+-                        if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
+-
+-                        const { title, description, key, disabled, invisible } = Setting;
+-                        if (invisible?.()) return null;
+-
+-                        return (
+-                            <VesktopSettingsSwitch
+-                                title={title}
+-                                description={description}
+-                                disabled={disabled?.()}
+-                                {...getValueAndOnChange(key)}
+-                                key={key}
+-                            />
+-                        );
+-                    })}
+-                </div>
+-
+-                {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
++    const sections = Object.entries(SettingsOptions).map(([title, settings], i, arr) => (
++        <div key={title} className={cl("category")}>
++            <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
++                {title}
++            </Text>
++
++            <div className={cl("category-content")}>
++                {settings.map((Setting, i) => {
++                    if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
++
++                    const { title, description, key, disabled, invisible } = Setting;
++                    if (invisible?.()) return null;
++
++                    return (
++                        <VesktopSettingsSwitch
++                            title={title}
++                            description={description}
++                            disabled={disabled?.()}
++                            {...getValueAndOnChange(key)}
++                            key={key}
++                        />
++                    );
++                })}
+             </div>
+-        ));
++
++            {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
++        </div>
++    ));
+ 
+     return <>{sections}</>;
+ }
 diff --git a/src/renderer/frame/overlayKeyboard.ts b/src/renderer/frame/overlayKeyboard.ts
 index e022d09..37f2b02 100644
 --- a/src/renderer/frame/overlayKeyboard.ts
@@ -1769,8 +1834,31 @@ index 0000000..190c3d4
 +} catch (e) {
 +    console.error("[FrameCord] page keyboard: setup failed", e); // never break startup
 +}
+diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
+index e5ed2ec..10bc197 100644
+--- a/src/renderer/frame/settingsPage.tsx
++++ b/src/renderer/frame/settingsPage.tsx
+@@ -24,6 +24,7 @@ import type { PropsWithChildren } from "react";
+ import { DeveloperOptionsButton } from "renderer/components/settings/DeveloperOptions";
+ import { DiscordBranchPicker } from "renderer/components/settings/DiscordBranchPicker";
+ import { FramePowerSection } from "renderer/components/settings/FramePower";
++import { FrameWindowSection } from "renderer/components/settings/FrameWindow";
+ import { cl } from "renderer/components/settings/Settings";
+ import { VesktopSettingsSwitch } from "renderer/components/settings/VesktopSettingsSwitch";
+ import { WebRTCIPHandlingPolicyPicker } from "renderer/components/settings/WebRTCIPHandlingPolicyPicker";
+@@ -57,6 +58,10 @@ export function FrameSettingsPage() {
+ 
+     return (
+         <>
++            <Group title="SteamVR window (beta)">
++                <FrameWindowSection settings={settings} />
++            </Group>
++
+             <Group title="Power">
+                 <FramePowerSection settings={settings} />
+             </Group>
 diff --git a/src/renderer/index.ts b/src/renderer/index.ts
-index 9d15ce8..2b553a4 100644
+index db995f8..0a1cab9 100644
 --- a/src/renderer/index.ts
 +++ b/src/renderer/index.ts
 @@ -11,6 +11,7 @@ import "./fixes";
@@ -1779,16 +1867,16 @@ index 9d15ce8..2b553a4 100644
  import "./frame/overlayKeyboard";
 +import "./frame/overlayScreenKeyboard";
  import "./frame/power";
+ import "./frame/update";
  import "__patches__"; // auto generated by the build script
- 
 diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
-index 621ea25..60055ba 100644
+index 8cf7ebf..f655042 100644
 --- a/src/shared/IpcEvents.ts
 +++ b/src/shared/IpcEvents.ts
-@@ -68,6 +68,12 @@ export const enum IpcEvents {
-     FRAME_OVERLAY_EDIT = "FC_OVERLAY_EDIT",
-     FRAME_OVERLAY_CALL_STATE = "FC_OVERLAY_CALL_STATE",
-     FRAME_OVERLAY_CALL_ACTION = "FC_OVERLAY_CALL_ACTION",
+@@ -73,6 +73,12 @@ export const enum IpcEvents {
+     FRAME_UPDATE_START = "FC_UPDATE_START",
+     FRAME_UPDATE_RESTART = "FC_UPDATE_RESTART",
+     FRAME_UPDATE_CHANGED = "FC_UPDATE_CHANGED",
 +    FRAME_OVERLAY_PANEL = "FC_OVERLAY_PANEL",
 +    FRAME_OVERLAY_PANEL_ACTION = "FC_OVERLAY_PANEL_ACTION",
 +    FRAME_WINDOW_GET = "FC_WINDOW_GET",

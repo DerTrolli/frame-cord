@@ -17,7 +17,7 @@ without exiting, while the camera still delivers, is restarted once, then the ca
 silent camera is waited for, and gets a fresh encoder when it is back. The picker's titles and
 audio labels are in sentence case.
 ---
- src/main/frameEncoder.ts                      | 117 ++++++++++++++++--
+ src/main/frameEncoder.ts                      | 118 ++++++++++++++++--
  src/main/frameEncoderCore.ts                  |  26 +++-
  src/renderer/components/ScreenSharePicker.tsx | 110 ++++++++++------
  src/renderer/components/screenSharePicker.css |  17 +++
@@ -28,11 +28,11 @@ audio labels are in sentence case.
  src/renderer/frame/toast.ts                   |  12 ++
  src/renderer/patches/screenShareFixes.ts      |  43 +++++--
  src/renderer/settings.ts                      |   3 +-
- 11 files changed, 441 insertions(+), 98 deletions(-)
+ 11 files changed, 442 insertions(+), 98 deletions(-)
  create mode 100644 src/renderer/frame/toast.ts
 
 diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
-index c1e69ac..5e124bb 100644
+index 2283e87..e86deba 100644
 --- a/src/main/frameEncoder.ts
 +++ b/src/main/frameEncoder.ts
 @@ -19,6 +19,7 @@ import { ensureCamera, releaseCamera } from "./frameCamera";
@@ -43,7 +43,7 @@ index c1e69ac..5e124bb 100644
      ffmpegCommand,
      findHeadsetCameraDevice,
      HwEncodeOptions,
-@@ -83,6 +84,32 @@ function canPdeathsig() {
+@@ -88,6 +89,33 @@ function canPdeathsig() {
      return setprivOk;
  }
  
@@ -67,7 +67,8 @@ index c1e69ac..5e124bb 100644
 + */
 +function askCamera(device: string, answer: (delivers: boolean) => void) {
 +    const { cmd, args } = ffmpegCommand(FFMPEG, cameraProbeArgs(device), canPdeathsig() ? SETPRIV : null);
-+    const proc = (asking = execFile(cmd, args, { timeout: cameraProbeMs(), killSignal: "SIGKILL" }, err => {
++    const o = { timeout: cameraProbeMs(), killSignal: "SIGKILL", env: systemEnv() } as const;
++    const proc = (asking = execFile(cmd, args, o, err => {
 +        if (asking === proc) asking = null;
 +        answer(!err?.killed);
 +    }));
@@ -76,7 +77,7 @@ index c1e69ac..5e124bb 100644
  /** ffmpeg runs in its own process group, so the whole group can be signalled. */
  function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
      try {
-@@ -106,6 +133,8 @@ function releaseHeldCamera() {
+@@ -111,6 +139,8 @@ function releaseHeldCamera() {
  
  /** Ends the encoder process (and its process group) without touching the camera hold. */
  function stopProcess() {
@@ -85,7 +86,7 @@ index c1e69ac..5e124bb 100644
      if (!current) return;
      const { proc } = current;
      current = null;
-@@ -142,28 +171,100 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+@@ -147,28 +177,100 @@ export function start(target: WebContents, o: HwEncodeOptions) {
      const me = { proc, target };
      current = me;
      let units = 0;
@@ -195,7 +196,7 @@ index c1e69ac..5e124bb 100644
              console.log("[FrameCord] hw-encode retrying with CPU scaling");
              return start(target, { ...o, scaler: "cpu" });
 diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
-index 6c7618c..f20312b 100644
+index 0fe2461..fff3da4 100644
 --- a/src/main/frameEncoderCore.ts
 +++ b/src/main/frameEncoderCore.ts
 @@ -26,6 +26,10 @@ export interface HwEncodeOptions {
@@ -227,8 +228,8 @@ index 6c7618c..f20312b 100644
  /**
   * Command line for starting ffmpeg so that it dies with us: under `setpriv --pdeathsig KILL`
   * the kernel kills it when the app dies for any reason (even SIGKILL), instead of leaving it
-@@ -83,7 +98,10 @@ export function encoderPadding(width: number, height: number) {
-     return { width: w, height: h, cropRight: w - width, cropBottom: h - height };
+@@ -94,7 +109,10 @@ export function systemEnv(env = process.env): NodeJS.ProcessEnv {
+     return clean;
  }
  
 -/** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
@@ -239,7 +240,7 @@ index 6c7618c..f20312b 100644
  export function streamBitrate(width: number, height: number, fps: number) {
      return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
  }
-@@ -94,7 +112,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+@@ -105,7 +123,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
          ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
          : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
      // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
@@ -248,7 +249,7 @@ index 6c7618c..f20312b 100644
      const vulkan = (o.scaler ?? "vulkan") === "vulkan";
      const pad = encoderPadding(o.width, o.height);
      const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
-@@ -135,9 +153,11 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+@@ -146,9 +164,11 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
          "-bf",
          "0",
          ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
@@ -859,7 +860,7 @@ index 484f9ab..8c963ef 100644
  
  if (isFrame()) {
 diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
-index e4221ef..3be491f 100644
+index e4221ef..c79307c 100644
 --- a/src/renderer/frame/sources.ts
 +++ b/src/renderer/frame/sources.ts
 @@ -6,6 +6,8 @@
@@ -939,13 +940,13 @@ index e4221ef..3be491f 100644
 - * Opening the picker stores the default as if it had been chosen, so the new default would only
 - * reach new users. Move the old default (480p30) to 720p once; a 480p picked after that stays, and
 - * so does 480p60, which somebody chose by hand.
-+ * frame.26 puts everybody on the Frame on 720p30 once, whatever was stored: opening the picker
++ * 0.26.0 puts everybody on the Frame on 720p30 once, whatever was stored: opening the picker
 + * stored defaults as if they had been chosen, and 60 fps stayed for some. What is picked
 + * afterwards stays.
 + *
 + * Returns the state to store, or null when there is nothing to do. Quality and mark come in one
 + * object, so that one write holds both and nothing can happen between them. frameDefault720 is
-+ * frame.25's mark: set too, so that going back to that version moves nothing.
++ * 1.7.3-frame.25's mark: set too, so that going back to that version moves nothing.
   */
 -export function moveOldDefault(
 -    state: { screenshareQuality?: { resolution: string; frameRate: string }; frameDefault720?: boolean },

@@ -409,6 +409,7 @@ async function cameraScenario(plan, env, script) {
     const f = path.join(dir, "ffmpeg-fake.sh");
     const camera = path.join(dir, "camera");
     fs.writeFileSync(f, `#!/bin/bash
+echo "\${LD_LIBRARY_PATH:-none}" >> "${dir}/libs.log"
 case "$*" in *"-f null"*)
   echo "$*" >> "${dir}/asked.log"
   if [ -e "${dir}/broken" ]; then echo "Device or resource busy" >&2; exit 1; fi
@@ -446,6 +447,7 @@ done
         ended: () => of("FC_HWENC_ENDED").length,
         spawns: () => lines("spawns.log").length,
         asked: () => lines("asked.log"),
+        libs: () => lines("libs.log"),
         camera: on => (on ? fs.writeFileSync(camera, "") : fs.rmSync(camera, { force: true })),
         breakAsking: () => fs.writeFileSync(path.join(dir, "broken"), ""),
         /** pictures keep coming */
@@ -475,6 +477,25 @@ test("stall: a camera that pauses is waited for, the stream stays on the hardwar
         await sleep(2000);
         eq([t.spawns(), t.ended()], [3, 0], "and nothing after it");
     }));
+test("stall: the question to the camera gets none of Steam's library paths either", async () => {
+    // with them ffmpeg fails at once, which counts as "the camera delivers": the stream would end up in software
+    const before = process.env.LD_LIBRARY_PATH;
+    process.env.LD_LIBRARY_PATH = "/steam/steamrtarm64";
+    try {
+        await cameraScenario(["ok"], {}, async t => {
+            t.camera(false);
+            await until(() => t.asked().length > 0, 8000, "the question");
+            eq([...new Set(t.libs())], ["none"], "library paths ffmpeg saw");
+        });
+    } finally {
+        if (before === undefined) delete process.env.LD_LIBRARY_PATH; else process.env.LD_LIBRARY_PATH = before;
+    }
+});
+test("the Vesktop version we show is the one we are built on", () => {
+    const upstream = fs.readFileSync(new URL("../UPSTREAM", import.meta.url), "utf8");
+    const shown = fs.readFileSync(path.join(src, "src/shared/vesktopVersion.ts"), "utf8");
+    eq(/VESKTOP_VERSION = "(.+)"/.exec(shown)[1], /^VESKTOP_TAG=v(.+)$/m.exec(upstream)[1], "src/shared/vesktopVersion.ts");
+});
 test("stall: an encoder that stays silent after the camera is back is restarted", () =>
     cameraScenario(["stuck", "ok"], {}, async t => {
         t.camera(false);

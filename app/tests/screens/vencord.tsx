@@ -88,7 +88,7 @@ export function useForceUpdater() {
 }
 export const identity = (x: any) => x;
 export const promptToRestart = () => {};
-export const onceReady = new Promise<void>(() => {});
+export const onceReady = Promise.resolve();
 
 // ---- @vencord/types/webpack/common ----
 export const modals: Array<{ key: number; draw: (props: any) => any }> = [];
@@ -120,6 +120,7 @@ export const Modal = ({ title, actions = [], children }: any) => (
 export const toasts: any[] = [];
 export const showToast = (t: any) => void toasts.push(t);
 export const FluxDispatcher = { subscribe() {}, dispatch() {} };
+export const SelectedChannelStore = { getVoiceChannelId: () => undefined, addChangeListener() {}, removeChangeListener() {} };
 export const UserStore = { getCurrentUser: () => ({ id: "1", premiumType: (window as any).premiumType ?? 0 }) };
 export const onIpcCommand = () => {};
 

@@ -66,9 +66,11 @@ function preload({ frame, stored }) {
     });
     window.VesktopNative = soft({
         frame: { isGamescope: frame },
-        app: { getVersion: () => "1.7.3-frame.26", supportsWindowsTransparency: () => false },
+        app: { getVersion: () => "0.26.0", supportsWindowsTransparency: () => false },
         settings: { get: () => ({ tray: true, arRPC: true, hardwareAcceleration: true, enableSplashScreen: true }), set: s => window.saved.push(JSON.parse(JSON.stringify(s))) },
         framePower: { get: async () => ({ profile: "lite", text: "On battery, 64 %. Lite is on." }), onChange: () => () => {} },
+        frameWindow: { get: async () => ({ available: true, running: false, env: null, trouble: null, layout: "en" }), reset: async () => {} },
+        frameUpdate: { get: async () => ({ supported: true, running: "0.26.0", version: null, percent: null, error: null, checking: false, checkFailed: false, offer: true, phase: "current" }), onChange: () => () => {} },
         autostart: { isEnabled: () => false, enable() {}, disable() {} },
         arrpc: {}, fileManager: {}, debug: {}, capturer: {},
         virtmic: { list: async () => ({ ok: true, targets: [], hasPipewirePulse: true }), stop: async () => {} },
@@ -110,7 +112,7 @@ const picture = async (page, name) => {
 const texts = (page, selector) => page.$$eval(selector, all => all.map(e => e.textContent.trim()));
 const stored = page => page.evaluate(() => JSON.parse(localStorage.getItem("VesktopState")));
 
-test("frame.26's one-time reset runs when the patches load and is stored in one piece", async () => {
+test("0.26.0's one-time reset runs when the patches load and is stored in one piece", async () => {
     const page = await open({ stored: { screenshareQuality: { resolution: "720", frameRate: "60" }, frameDefault720: true, other: 1 } });
     eq(await stored(page), { screenshareQuality: { resolution: "720", frameRate: "30" }, frameDefault720: true, other: 1, frameQuality720p30: true }, "moved");
     eq(await page.evaluate(() => window.t.State.store.screenshareQuality.frameRate), "30", "and in use");
@@ -124,19 +126,20 @@ test("frame.26's one-time reset runs when the patches load and is stored in one 
     await desktop.done();
 });
 
-test("settings on the Frame: only what works there, in four groups", async () => {
+test("settings on the Frame: only what works there, in five groups", async () => {
     const page = await open({ height: 1100 });
     await page.evaluate(() => window.t.show("settings"));
     await page.waitForFunction(() => document.body.textContent.includes("Lite is on"));
     await picture(page, "settings-frame");
-    eq(await texts(page, ".vcd-settings-category-title"), ["Power", "While you play", "Advanced", "About"], "groups");
-    eq(await texts(page, ".vc-form-title"), ["Show what you play", "Launch screen", "Smooth scrolling", "Hardware acceleration", "Hardware video decoding"], "switches");
+    eq(await texts(page, ".vcd-settings-category-title"), ["SteamVR window (beta)", "Power", "While you play", "Advanced", "About"], "groups");
+    eq(await texts(page, ".vc-form-title"), ["SteamVR window", "Show what you play", "Launch screen", "Smooth scrolling", "Hardware acceleration", "Hardware video decoding"], "switches");
+    eq(await page.$eval("section > :first-child .vc-heading", e => e.textContent), "Frame Cord updates", "the update card is on top");
     const all = await page.evaluate(() => document.body.textContent);
     for (const gone of ["Tray", "Titlebar", "Menu Bar", "Notification", "Taskbar", "Splash theming", "Start With System", "Video Hardware Encoding"]) {
         assert(!all.includes(gone), "not shown: " + gone);
     }
-    assert(all.includes("Frame Cord 1.7.3-frame.26, by Trolli Tools."), "about");
-    assert(all.includes("Based on Vesktop, with Vencord. Free software with no warranty."), "credits");
+    assert(all.includes("Frame Cord 0.26.0, by Trolli Tools."), "about");
+    assert(all.includes("Based on Vesktop 1.7.3, with Vencord. Free software with no warranty."), "credits");
     // the About window cannot be opened in gamescope: its licence and source links are here
     eq(await page.$$eval(".vcd-settings-category a", a => a.map(x => [x.textContent, x.href])), [
         ["Frame Cord", "https://github.com/DerTrolli/frame-cord"],
@@ -367,10 +370,11 @@ test("launch screen: no motion where the system asks for none; no progress it ca
 });
 
 test("About: Frame Cord and its version, the sources and licences, fits its window", async () => {
-    const page = await staticPage("about.html", { width: 1000, height: 750, query: "?APP_VERSION=1.7.3-frame.26" });
+    const page = await staticPage("about.html", { width: 1000, height: 750, query: "?APP_VERSION=0.26.0&VESKTOP_VERSION=1.7.3" });
     await picture(page, "about");
     const now = await seen(page);
-    assert(now.text.includes("Version 1.7.3-frame.26. Discord for your Steam Frame."), "version");
+    assert(now.text.includes("Version 0.26.0. Discord for your Steam Frame."), "version");
+    assert(now.text.some(t => t.includes("built on Vesktop 1.7.3, with Vencord")), "what it is built on");
     assert(now.text.includes("Trolli Tools"), "footer");
     eq(now.outside, [], "nothing cut");
     eq(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight), true, "no scrolling");

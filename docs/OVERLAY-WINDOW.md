@@ -15,7 +15,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 | Looking at it and using it in the headset | **Not verified.** Neither phase has a recorded in-headset test. |
 | The floating window and the wrist buttons in the helper (step 1): laser, moving, resizing, double press, pin, lock, Block input, the X with its question, state after a restart | Built Dec 24, tested against a mock with scripted head, hands and buttons. **Not tried on a Frame.** |
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | In use, also for the call bar in the menu tab. |
-| The app side (step 2, patch 0040): the setting, a keyboard inside the window, leaving the call before closing, protection after a bad run, `install.sh --window-check` | Built Dec 24, tested against the mock with real Electron. **Not tried on a Frame.** |
+| The app side (step 2, patch 0043): the setting, a keyboard inside the window, leaving the call before closing, protection after a bad run, `install.sh --window-check` | Built Dec 24, tested against the mock with real Electron. **Not tried on a Frame.** |
 
 ## 2. What it should look like
 
@@ -177,7 +177,7 @@ General reference: [Valve's overlay overview](https://github.com/ValveSoftware/o
 - Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-hidden`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
 - The mock has a "world" mode for this: `OPENVR_MOCK_WORLD`, described at the top of `app/vr-probe/mock/mock_openvr.cpp`.
 
-### Step 2: the app side (Electron patch 0040)
+### Step 2: the app side (Electron patch 0043)
 **Built Dec 24.** How it works is in [section 10](#10-how-the-app-does-it). Not tried on a Frame.
 
 - Off until "SteamVR window" is switched on in the settings (Frame Cord's section, beta) or `FRAME_CORD_OVERLAY=1` is set. Off means no overlay code runs in SteamVR.

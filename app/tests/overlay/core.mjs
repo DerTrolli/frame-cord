@@ -21,7 +21,8 @@ const stubs = {
     electron: "export const app = { on: (e, f) => (FW.on[e] = f), getLocale: () => 'de-DE', quit: () => FW.quits++, exit: () => FW.exits++ };",
     "./constants": "export const DATA_DIR = FW.dir;",
     "./frame": "export const IS_GAMESCOPE = FW.gamescope;",
-    "./frameOverlay": "export class FrameOverlay { constructor(wc, o) { FW.options = o; } start() { return Promise.resolve(); } stopNow() { FW.stopped++; } } export const runLauncher = l => FW.launched.push(l);",
+    "./frameOverlay": "export class FrameOverlay { constructor(wc, o) { FW.options = o; } start() { return Promise.resolve(); } stopNow() { FW.stopped++; } }",
+    "./frameRestart": "export const runLauncher = async l => void FW.launched.push(l);",
     "./settings": "export const Settings = { store: FW.settings }; export const State = { store: FW.state };",
     "./utils/ipcWrappers": "export const handle = (e, f) => (FW.ipc[e] = f); export const handleSync = handle;"
 };
@@ -29,7 +30,7 @@ await loader(src)("esbuild").build({
     stdin: { contents: `export * from "./src/main/frameWindow"; export { IpcEvents } from "./src/shared/IpcEvents";`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "node", format: "cjs", outfile: windowOut, logLevel: "silent",
     plugins: [{ name: "stubs", setup(b) {
-        b.onResolve({ filter: /^(electron|\.\/(constants|frame|frameOverlay|settings|utils\/ipcWrappers))$/ }, a => ({ path: a.path, namespace: "stub" }));
+        b.onResolve({ filter: /^(electron|\.\/(constants|frame|frameOverlay|frameRestart|settings|utils\/ipcWrappers))$/ }, a => ({ path: a.path, namespace: "stub" }));
         b.onLoad({ filter: /.*/, namespace: "stub" }, a => ({ contents: stubs[a.path] }));
         b.onResolve({ filter: /^shared\// }, a => ({ path: path.join(src, "src", a.path + ".ts") }));
     } }]

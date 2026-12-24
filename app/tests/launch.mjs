@@ -40,7 +40,7 @@ fs.writeFileSync(path.join(appDir, "dist/js/renderer.css"), "");
 fs.cpSync(path.join(src, "static"), path.join(appDir, "static"), { recursive: true });
 fs.copyFileSync(path.join(here, "launch/harness.cjs"), path.join(appDir, "harness.cjs"));
 fs.writeFileSync(path.join(appDir, "package.json"),
-    JSON.stringify({ name: "frame-cord", version: "1.7.3-frame.26", main: "harness.cjs" }));
+    JSON.stringify({ name: "frame-cord", version: "0.26.0", main: "harness.cjs" }));
 
 // 2. a stand-in for discord.com
 const cert = path.join(work, "cert.pem"), key = path.join(work, "key.pem");

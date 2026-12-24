@@ -58,7 +58,6 @@ const V = n => (n <= 25 ? `1.7.3-frame.${n}` : `0.${n}.0`); // our own count sta
 const modes = {
     async full() {
         await test("the check after the start announces the new version: notice and card", async () => {
-            put("available", V(26));
             await shows("settings", `You have version ${V(25)}.`); // before the first check
             await shows("notice", `Frame Cord ${V(26)} is available.`);
             eq(await buttons("notice"), ["×", "Update"], "notice buttons");

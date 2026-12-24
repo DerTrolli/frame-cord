@@ -25,7 +25,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 8 | 720p default (0035), padding (0036), right colours (0037), a stored 480p moves to 720p once (0038) (PR 9) | 1 | | **Done**, in frame.25. Picture and colours to confirm in the test round |
 | 9 | One release with 5, 7 and 8 | 5, 7, 8 | | **Done**: 1.7.3-frame.25, Dec 24. The test round comes after it, by the owner's choice |
 | 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | 4 | | Rules built, wiring to do |
-| 11 | Window, app side (patch 0040, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 10 | | To do |
+| 11 | Window, app side (patch 0043, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 10 | | To do |
 | 12 | Window on the headset, then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 3 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
 | 14 | Game-only audio, fist-to-face mute, controller menu, README screenshots, beta | 9 | Headset for each | |
@@ -77,7 +77,7 @@ Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY
 
 - Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.
-- Order: (0) do not let the helper start SteamVR, (1) a small probe on the Frame (can an overlay read the D-pad and grab button during a game?), then the floating window in the helper, (2) app side as Electron patch 0040 with its own keyboard, a clean quit and an entry in SteamVR's app list, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
+- Order: (0) do not let the helper start SteamVR, (1) a small probe on the Frame (can an overlay read the D-pad and grab button during a game?), then the floating window in the helper, (2) app side as Electron patch 0043 with its own keyboard, a clean quit and an entry in SteamVR's app list, (3) Touch and Gaze select know the new overlays, (4) headset tests, (5) make it the default.
 - Controls the owner decided (Dec 23): the window is open when Frame Cord starts; a double press down on the left D-pad hides and shows it; a pinned window stays on the double press but locks (no buttons, no moving or resizing), and a Block input button also stops clicks while locked; corner resizing, grab button plus stick to move; the X is always there and only closes the program, after "Are you sure you want to close Frame Cord?" (ending a call); Mute and Full mute on the raised left wrist, only during a call, in every state of the window. Details and the tracked-hand equivalents are in section 2 of the document.
 - Not built yet: the window itself. `window.hpp` and `strips.hpp` are unit tested but not wired in. Step 0 is done.
 - Mute, deafen and leave already work without any window: the app listens on `$XDG_RUNTIME_DIR/vesktop.sock` for `run-shortcut toggleMute` and the like (from the code). So the fist gesture does not have to wait for the window.
