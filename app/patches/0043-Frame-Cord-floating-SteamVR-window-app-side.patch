@@ -90,7 +90,7 @@ index dd86e9c..d92b03f 100644
  
  /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
 diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
-index 30d03c1..1f803c2 100644
+index 30d03c1..3fe4493 100644
 --- a/src/main/frameOverlay.ts
 +++ b/src/main/frameOverlay.ts
 @@ -4,21 +4,21 @@
@@ -479,7 +479,7 @@ index 30d03c1..1f803c2 100644
 +        force.unref?.();
 +        const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 +        try {
-+            const inCall = this.callState.inCall;
++            const { inCall } = this.callState;
 +            this.wc.send(IpcEvents.FRAME_OVERLAY_CALL_ACTION, "leave");
 +            const until = Date.now() + LEAVE_MS;
 +            while (this.callState.inCall && Date.now() < until) await wait(50);
@@ -588,7 +588,7 @@ index 30d03c1..1f803c2 100644
 +        this.held = { image, dirty: { x: dirty.x, y: dirty.y, w: dirty.width, h: dirty.height } };
 +        this.heldTimer = setTimeout(() => {
 +            this.heldTimer = null;
-+            const held = this.held;
++            const { held } = this;
 +            this.held = null;
 +            if (held) {
 +                const { x, y, w, h } = held.dirty;
@@ -1573,7 +1573,7 @@ index e022d09..37f2b02 100644
          doc.removeEventListener("pointerdown", onPointer, { capture: true });
 diff --git a/src/renderer/frame/overlayScreenKeyboard.ts b/src/renderer/frame/overlayScreenKeyboard.ts
 new file mode 100644
-index 0000000..190c3d4
+index 0000000..c8b9378
 --- /dev/null
 +++ b/src/renderer/frame/overlayScreenKeyboard.ts
 @@ -0,0 +1,257 @@
@@ -1782,7 +1782,7 @@ index 0000000..190c3d4
 +    const onEvent = (e: Event) => {
 +        const path = e.composedPath();
 +        const mine = !!host && path.includes(host);
-+        const type = e.type;
++        const { type } = e;
 +        if (!mine) {
 +            if (type === "pointerdown") held = true;
 +            else if (type === "pointerup" || type === "pointercancel") {
