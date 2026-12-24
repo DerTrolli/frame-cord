@@ -479,7 +479,7 @@ test("worker: fixKeyframeHeaders still reorders IDR,SPS,PPS to SPS,PPS,IDR for k
 
 
 // ---- ffmpeg dies with the app (setpriv --pdeathsig, process group) ------------------------
-import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn, spawnSync } from "node:child_process";
 const hasSetpriv = spawnSync("setpriv", ["--pdeathsig", "KILL", "--", "true"]).status === 0;
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function gone(pid, ms) { const t0 = Date.now(); while (alive(pid)) { if (Date.now() - t0 > ms) return false; await sleep(25); } return true; }
@@ -783,6 +783,27 @@ test("probe: ffmpeg not usable is not remembered, a yes is; 'no such encoder' is
     assert(!no.ok && /has no/.test(no.reason), "no encoder: " + JSON.stringify(no));
     fs.writeFileSync(f, "#!/bin/bash\necho ' V..... h264_v4l2m2m'\n", { mode: 0o755 });
     assert(!(await c.enc.probe()).ok, "'ffmpeg has no encoder' is cached");
+});
+test("ffmpeg gets none of Steam's library paths: probe and stream work with a libavformat that does not fit", async () => {
+    // Started from Steam we inherit its LD_LIBRARY_PATH; on the Frame its libavformat kept ffmpeg from starting.
+    const lib = /(libavformat\.so\.\d+)/.exec(execFileSync("ldd", ["/usr/bin/ffmpeg"], { encoding: "utf8" }))[1];
+    const dir = tmpdir(); fs.writeFileSync(path.join(dir, lib), "");
+    const before = { ...process.env };
+    Object.assign(process.env, { LD_LIBRARY_PATH: dir, LD_PRELOAD: path.join(dir, "overlay.so") });
+    try {
+        const bad = spawnSync("/usr/bin/ffmpeg", ["-version"], { encoding: "utf8" });
+        assert(bad.status !== 0 && bad.stderr.includes(lib), "the stand-in breaks ffmpeg: " + bad.stderr);
+        const c = load({ FRAME_CORD_FFMPEG: "/usr/bin/ffmpeg", FRAME_CORD_HWENC_INPUT: LAVFI, FRAME_CORD_HWENC_CODEC: "libx264",
+            FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_SCALER: "cpu" });
+        eq(await c.enc.probe(), { ok: true }, "probe");
+        const target = mockTarget();
+        c.enc.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6 });
+        await until(() => target.sent.some(m => m.ch === "FC_HWENC_ENDED"), 30000, "ended");
+        eq(target.sent.filter(m => m.ch === "FC_HWENC_AU").length, 60, "AUs");
+        eq(process.env.LD_LIBRARY_PATH, dir, "our own environment stays as it is");
+    } finally {
+        for (const k of ["LD_LIBRARY_PATH", "LD_PRELOAD"]) if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k];
+    }
 });
 test("probe: concurrent calls share one run", async () => {
     const dir = tmpdir(); const f = path.join(dir, "ff.sh");

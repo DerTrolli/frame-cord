@@ -148,7 +148,7 @@ mktar() {
   cat >"$st/vesktop-$ver-arm64/frame-cord" <<APP
 #!/usr/bin/env bash
 mkdir -p "\$HOME/record"
-{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
+{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "libs=\${LD_LIBRARY_PATH:-}\${LD_PRELOAD:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
 [ -x "\$HOME/record/on-start" ] && "\$HOME/record/on-start"
 # Crash on demand: each line of record/crash is used up by one run.
@@ -404,6 +404,32 @@ case_new_version_names() {
   "$LAUNCHER"
   settle
   expect "0.26.0 is not installed again by itself" eq "$(cur)" 1.7.3-frame.25
+}
+
+case_started_by_steam() {
+  # Steam starts programs with its own library paths. An empty file stands for a library that does not fit:
+  # curl (the update) and ffmpeg (Go Live, --check) must not see it, nor the app and what the app starts.
+  local steam="$T/steamrt"
+  publish 1.7.3-frame.25
+  installed
+  mkdir -p "$steam"
+  : >"$steam/libcurl.so.4"
+  expect "the stand-in breaks curl" test "$(LD_LIBRARY_PATH="$steam" curl --version >/dev/null 2>&1; echo $?)" -ne 0
+  publish 0.26.0
+  LD_LIBRARY_PATH="$steam" LD_PRELOAD="$steam/overlay.so" "$LAUNCHER" 2>/dev/null
+  expect "app started" eq "$(recorded version)" 1.7.3-frame.25
+  expect "app does not get Steam's library paths" eq "$(recorded libs)" ""
+  expect "background update works" wait_for 15 cur_is 0.26.0
+  settle
+  expect "launcher.log says so" has "$BASE/launcher.log" "started by Steam: left its library paths out"
+  # The launcher before this one passes the paths on to the installer.
+  publish 0.26.1
+  LD_LIBRARY_PATH="$steam" bash "$BASE/install.sh" --background-update >/dev/null 2>&1
+  expect "installer works with Steam's library paths" eq "$(cur)" 0.26.1
+  rm -f "$BASE/launcher.log"
+  "$LAUNCHER"
+  settle
+  expect "a normal start logs nothing about it" not_has "$BASE/launcher.log" "started by Steam"
 }
 
 case_offline_fast() {
@@ -1007,8 +1033,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=6
-LAUNCHER_SHA_EXPECTED=b1e5af58ee23ab84aa4806637b0559ae04766dda9b4e6d818a4365befe2c6c52
+LAUNCHER_VERSION_EXPECTED=7
+LAUNCHER_SHA_EXPECTED=36bff26fb1e186b7eaa3118deb3cb15ba5615fb39c845b3d0d717522e3a382a8
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }
@@ -1290,6 +1316,11 @@ case_check_report() {
   expect "free space line" has "$OUT" "Free space: 5000 MB"
   expect "report saved" test -s "$BASE/check.txt"
   expect "saved copy has the header" has "$BASE/check.txt" "Common personal data is removed, but names can remain: read it before posting."
+  # ffmpeg that does not start (library mismatch).
+  printf '#!/bin/sh\necho "ffmpeg: symbol lookup error" >&2\nexit 127\n' >"$T/ffbin/ffmpeg"
+  PATH="$T/ffbin:$PATH" run_install --check
+  expect "broken ffmpeg: said so" has "$OUT" "! ffmpeg: found, but it does not start"
+  expect "broken ffmpeg: no encoder" has "$OUT" "! Hardware encoder (h264_v4l2m2m): not found"
   # No ffmpeg: warning only.
   mkdir -p "$T/noff"
   for t in bash env dirname uname id mktemp sed head tail awk grep tr sort cat df hostname readlink basename stat pgrep; do
@@ -1703,7 +1734,7 @@ case_crash_restart_newer_launch() {
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
-  fresh_install launcher_args no_token bad_checksum background_update_ordering new_version_names
+  fresh_install launcher_args no_token bad_checksum background_update_ordering new_version_names started_by_steam
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log
