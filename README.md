@@ -130,7 +130,7 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
 | `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
-| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab with keyboard and call bar (opt-in, gamescope only, see docs/ARCHITECTURE.md) |
+| `FRAME_CORD_OVERLAY` | off | `1` shows Discord in SteamVR: a tab in its menu with keyboard and call bar, and a floating window that stays when the menu closes (opt-in, gamescope only, not yet tried in a headset, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |
 | `FRAME_CORD_OVERLAY_BAR_GAP` | 0.14 | Metres between the dashboard tab and the call bar |
 | `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |

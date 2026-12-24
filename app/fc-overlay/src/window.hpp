@@ -1,9 +1,7 @@
-// NOT WIRED IN YET: fc-overlay.cpp uses this when the floating window is built (docs/OVERLAY-WINDOW.md, step 1).
-//
 // The floating window's geometry and rules, without OpenVR calls so that they can be tested on their own:
 // where a hand's laser meets a panel, when a panel may take the laser from the game, carrying and placing the
 // window, resizing it at a corner, the double press that opens and closes it, pinning, when the wrist buttons show,
-// and when nobody can see the window.
+// and when nobody can see the window. floating.hpp connects all of it to SteamVR (docs/OVERLAY-WINDOW.md).
 //
 // How to use panels inside a running game is known from other Steam Frame projects: SteamVR's laser is switched on
 // for one overlay only while a hand points at it, and stays on a moment after it leaves (Frametop, MIT,
@@ -44,6 +42,18 @@ struct Pose {
 inline V3 rotate(const Pose &a, V3 v) { return a.x * v.x + a.y * v.y + a.z * v.z; }
 inline V3 local(const Pose &a, V3 v) { return {dot(a.x, v), dot(a.y, v), dot(a.z, v)}; }  // inverse rotation
 inline Pose operator*(const Pose &a, const Pose &b) { return {rotate(a, b.x), rotate(a, b.y), rotate(a, b.z), rotate(a, b.p) + a.p}; }
+inline Pose inverse(const Pose &a) {
+    Pose r{{a.x.x, a.y.x, a.z.x}, {a.x.y, a.y.y, a.z.y}, {a.x.z, a.y.z, a.z.z}, {}};
+    r.p = local(a, a.p) * -1;
+    return r;
+}
+// Axes of length 1 at right angles and a place in the room: anything else (all zeros, garbage from a file) is no pose.
+inline bool sane(const Pose &a) {
+    const float v[] = {a.p.x, a.p.y, a.p.z, a.x.x, a.x.y, a.x.z, a.y.x, a.y.y, a.y.z};
+    for (float f : v)
+        if (!std::isfinite(f)) return false;
+    return len(a.p) < 100 && std::fabs(len(a.x) - 1) < 0.02f && std::fabs(len(a.y) - 1) < 0.02f && std::fabs(dot(a.x, a.y)) < 0.02f && len(cross(a.x, a.y) - a.z) < 0.04f;
+}
 inline Pose from_vr(const vr::HmdMatrix34_t &m) {
     return {{m.m[0][0], m.m[1][0], m.m[2][0]}, {m.m[0][1], m.m[1][1], m.m[2][1]}, {m.m[0][2], m.m[1][2], m.m[2][2]}, {m.m[0][3], m.m[1][3], m.m[2][3]}};
 }
@@ -391,10 +401,50 @@ inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) {
 // place Frame Dock found for the Frame's controllers, MIT).
 inline Pose wrist_offset() { return {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}, {0, 0.05f, 0.08f}}; }
 
-// What is remembered between runs: size, and where in front of the wearer the window opens.
+// SteamVR moves the origin of its room: a recentre, or a temporary room while it looks for the real one. Every place
+// then has new numbers, and a window that keeps its old ones jumps. update() gives the correction for the window, once,
+// or nullptr. `zero` is the tracking origin in the room (GetRawZeroPoseToStandingAbsoluteTrackingPose).
+// The head decides whether a new origin really moved the numbers: tracking can also start over with a new raw origin
+// while the room stays where it was. The two values do not have to change in the same loop.
+struct Room {
+    static constexpr double WAIT = 0.5, BEFORE = 0.25;  // how long the head may take to follow; how old the head to compare with is
+    struct Seen {
+        double t;
+        Pose head;
+    };
+    bool have = false, open = false;  // open: a new origin that the head has not confirmed yet
+    double t0 = 0;
+    Pose zero, moved, fix, before;
+    Seen seen[16];
+    int n = 0;
+    static float apart(const Pose &a, const Pose &b) { return len(a.p - b.p) + 0.5f * len(a.z - b.z); }
+    const Pose *update(const Pose &z, bool head_valid, const Pose &head, double t) {
+        if (!sane(z)) return nullptr;
+        if (have && apart(z, zero) + len(z.x - zero.x) > 0.002f) {
+            const Pose d = z * inverse(zero);
+            if (open) moved = d * moved;
+            else {
+                moved = d, open = n > 0, t0 = t;
+                for (int i = std::max(0, n - 16); i < n; i++)
+                    if (before = seen[i % 16].head, t - seen[i % 16].t <= BEFORE) break;  // the oldest that is young enough
+            }
+        }
+        have = true, zero = z;
+        const Pose *r = nullptr;
+        if (open && head_valid && apart(moved * before, head) + 0.02f < apart(before, head)) open = false, n = 0, fix = moved, r = &fix;
+        if (open && t - t0 > WAIT) open = false;
+        if (head_valid && !open) seen[n++ % 16] = {t, head};
+        return r;
+    }
+};
+
+// What is remembered between runs: size, where in front of the wearer the window opens, and the button for the double
+// press on the Frame's left controller (SteamVR's name for it), which can be changed when a game needs D-pad down itself.
 struct Settings {
     static constexpr float MIN_W = 0.5f, MAX_W = 2.6f;
     float width = 1.0f, dist = 1.2f, up = -0.1f;
+    std::string button = "dpad_down";
+    static bool button_name(const std::string &s) { return !s.empty() && s.size() < 32 && s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos; }
     void clamp() {
         auto fix = [](float &v, float lo, float hi, float def) { v = std::isfinite(v) ? std::clamp(v, lo, hi) : def; };
         fix(width, MIN_W, MAX_W, 1.0f);
@@ -410,6 +460,7 @@ struct Settings {
             if (!strcmp(k, "width")) width = n;
             else if (!strcmp(k, "distance")) dist = n;
             else if (!strcmp(k, "height")) up = n;
+            else if (!strcmp(k, "button") && button_name(v)) button = v;
         }
         fclose(f);
         clamp();
@@ -419,7 +470,7 @@ struct Settings {
         std::string tmp = path + ".tmp";
         FILE *f = fopen(tmp.c_str(), "w");
         if (!f) return false;
-        bool ok = fprintf(f, "width = %.3f\ndistance = %.3f\nheight = %.3f\n", width, dist, up) > 0;
+        bool ok = fprintf(f, "width = %.3f\ndistance = %.3f\nheight = %.3f\nbutton = %s\n", width, dist, up, button.c_str()) > 0;
         ok = fclose(f) == 0 && ok;
         return ok && rename(tmp.c_str(), path.c_str()) == 0;
     }

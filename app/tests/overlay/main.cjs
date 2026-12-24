@@ -41,8 +41,8 @@ app.whenReady().then(async () => {
     await win.webContents.executeJavaScript(read(cfg.renderer));  // the real renderer scripts (keyboard focus tracking, call bar)
     const overlay = new FrameOverlay(win.webContents, {
         helper: cfg.helper, socketPath: cfg.socket, shmPath: cfg.shm, backoff: [200, 400], launcher: cfg.fakeLauncher,
-        helperArgs: ["--launcher", cfg.fakeLauncher, "--restart-timeout", "2000", "--bar-dump", cfg.ppm],
-        helperEnv: { OPENVR_MOCK_LOG: cfg.mockLog, OPENVR_MOCK_EVENTS: cfg.events, OPENVR_MOCK_TEXLOG: "1", FC_OVERLAY_DEBUG: "1" },
+        helperArgs: ["--launcher", cfg.fakeLauncher, "--restart-timeout", "2000", "--bar-dump", cfg.ppm, "--no-window", "--no-wrist"],
+        helperEnv: { OPENVR_MOCK_LOG: cfg.mockLog, OPENVR_MOCK_EVENTS: cfg.events, OPENVR_MOCK_TEXLOG: "1", FC_OVERLAY_DEBUG: "1", ...cfg.home },
         log: m => { logs.push(m); if (process.env.E2E_VERBOSE) console.log("[overlay]", m); }
     });
     const js = code => win.webContents.executeJavaScript(code);
@@ -126,7 +126,7 @@ app.whenReady().then(async () => {
     const click = (x, y) => { script(`down ${x} ${800 - y} 1`); script(`up ${x} ${800 - y} 1`); };
     const ppm = () => { const b = fs.readFileSync(cfg.ppm); const m = /^P6\n(\d+) (\d+)\n255\n/.exec(b.toString("latin1", 0, 30)); return (x, y) => [...b.subarray(m[0].length + (y * +m[1] + x) * 3, m[0].length + (y * +m[1] + x) * 3 + 3)].join(); };
     const barColor = async (x, want, what) => waitFor(() => { try { return ppm()(x, 10) === want; } catch { return false; } }, 5000, what);
-    const GREY = "56,58,64", RED = "218,55,60", DIM = "43,45,49", GREY_HOVER = "78,80,88", RED_HOVER = "240,71,71";  // the pointer stays on the button it clicked
+    const GREY = "46,50,60", MARKED = "255,153,51", DIM = "34,37,45", GREY_HOVER = "70,75,88";  // the pointer stays on the button it clicked
     const launches = () => (fs.existsSync(cfg.marker) ? fs.readFileSync(cfg.marker, "utf8").trim().split("\n").filter(Boolean) : []);
 
     await test("keyboard: click into an input -> ShowKeyboardForOverlay (single line, placeholder, 256 chars, not modal); a read-only input does not", async () => {
@@ -202,13 +202,13 @@ app.whenReady().then(async () => {
 
     await test("call bar: the call state of the page (joined a call) is drawn", async () => {
         await js('window.__setVoice({ ch: "123" })');
-        await barColor(320, RED, "leave red in a call");
+        await barColor(320, MARKED, "leave marked in a call");
     });
 
     await test("call bar: Mute click -> the page's toggleSelfMute runs -> state comes back and Mute turns red; again toggles back", async () => {
         script("bar move 64 48"); script("bar down 64 48"); script("bar up 64 48");
         await waitFor(async () => (await js("window.__voice.calls")).includes("mute"), 5000, "toggleSelfMute called");
-        await barColor(64, RED_HOVER, "mute button red");
+        await barColor(64, MARKED, "mute button marked");
         assert((await js("window.__voice.mute")) === true, "muted");
         script("bar down 64 48"); script("bar up 64 48");
         await barColor(64, GREY_HOVER, "mute button idle again");
@@ -218,8 +218,8 @@ app.whenReady().then(async () => {
     await test("call bar: Deafen click -> toggleSelfDeaf; deafened shows muted too", async () => {
         script("bar move 192 48"); script("bar down 192 48"); script("bar up 192 48");
         await waitFor(async () => (await js("window.__voice.calls")).includes("deafen"), 5000, "toggleSelfDeaf called");
-        await barColor(192, RED_HOVER, "deafen red");
-        await barColor(64, RED, "mute red while deafened");
+        await barColor(192, MARKED, "deafen marked");
+        await barColor(64, MARKED, "mute marked while deafened");
         script("bar down 192 48"); script("bar up 192 48");
         await barColor(192, GREY_HOVER, "deafen idle again");
         await barColor(64, GREY, "mute idle again");
@@ -296,8 +296,8 @@ app.whenReady().then(async () => {
         await waitFor(() => tex() > t, 10000, "a texture from the new helper\n" + logs.join("\n"));
         script("shown");
         await waitFor(() => overlay.status().visible, 5000, "visible again");
-        await barColor(64, RED, "the new helper draws the current call state (muted)");
-        await barColor(320, RED, "... in a call");
+        await barColor(64, MARKED, "the new helper draws the current call state (muted)");
+        await barColor(320, MARKED, "... in a call");
         await clearEvents();
         script("down 300 600 1"); script("up 300 600 1");
         await waitFor(async () => (await events()).some(e => e.type === "click"), 5000, "click after the restart");
@@ -316,6 +316,31 @@ app.whenReady().then(async () => {
         assert(!fs.existsSync(cfg.socket) && !fs.existsSync(cfg.shm), "socket and shm files removed");
         assert(starts() === 2, "no restart after stop: " + starts());
         assert(overlay.status().painting, "page painting restored");
+    });
+
+    await test("floating window: with the menu closed the page is painted for the window, and a click with its laser arrives", async () => {
+        const at = mock().length, since = () => mock().slice(at);
+        const own = new FrameOverlay(win.webContents, {
+            helper: cfg.helper, socketPath: cfg.socket, shmPath: cfg.shm, backoff: [200, 400], launcher: cfg.fakeLauncher, helperArgs: [],
+            helperEnv: { OPENVR_MOCK_LOG: cfg.mockLog, OPENVR_MOCK_EVENTS: cfg.events, OPENVR_MOCK_TEXLOG: "1", OPENVR_MOCK_WORLD: "head 0 1.6 0;hand right 0.15 1.3 -0.2 0.15 0 -0.1", ...cfg.home },
+            log: m => { logs.push(m); if (process.env.E2E_VERBOSE) console.log("[overlay]", m); }
+        });
+        await own.start();
+        try {
+            await waitFor(() => /^ShowOverlay handle=4099$/m.test(since()), 10000, "window\n" + since());
+            await waitFor(() => own.status().visible && own.status().painting, 3000, "painting for the window");
+            const shows = () => since().split("\n").filter(l => l.startsWith("TEX handle=4099 ")).length, n = shows();
+            await js("document.body.style.background = 'rgb(9, 99, 9)'");
+            await waitFor(() => shows() > n, 5000, "a change of the page reaches the window");
+            await clearEvents();
+            script("hand right 0.15 1.3 -0.2 0 1.5 -1.2");
+            await waitFor(() => /^LASER on framecord\.window$/m.test(since()), 3000, "laser");
+            await sleep(150);
+            script("trigger right 1"); await sleep(100); script("trigger right 0");
+            await waitFor(async () => (await events()).some(e => e.type === "click"), 5000, "click in the page");
+            assert(logs.every(l => !/unknown|TypeError/.test(l)), "no complaint about the new lines");
+        } finally { await own.stop(); }
+        assert(since().lastIndexOf("LASER off framecord.window") > since().lastIndexOf("LASER on framecord.window"), "the laser is off afterwards");
     });
 
     console.log("RESULTS:" + JSON.stringify(results));

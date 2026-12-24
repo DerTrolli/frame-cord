@@ -375,7 +375,8 @@ inline bool copy_rect(Gpu &g, Upload &u, uint32_t x, uint32_t y, uint32_t w, uin
     return true;
 }
 
-inline vr::EVROverlayError submit(vr::IVROverlay *ov, Gpu &g, Upload &u) {
+// Hands the image to an overlay. SteamVR copies it during the call, so one image can serve two overlays.
+inline vr::EVROverlayError submit_to(vr::IVROverlay *ov, Gpu &g, Upload &u, vr::VROverlayHandle_t overlay) {
     vr::VRVulkanTextureData_t vt = {};
     vt.m_nImage = (uint64_t)u.image;
     vt.m_pDevice = (VkDevice_T *)g.dev;
@@ -388,9 +389,10 @@ inline vr::EVROverlayError submit(vr::IVROverlay *ov, Gpu &g, Upload &u) {
     vt.m_nFormat = (uint32_t)g.format;
     vt.m_nSampleCount = 1;
     vr::Texture_t tex = {&vt, vr::TextureType_Vulkan, vr::ColorSpace_Auto};
-    vr::EVROverlayError err = ov->SetOverlayTexture(u.overlay, &tex);
+    vr::EVROverlayError err = ov->SetOverlayTexture(overlay, &tex);
     if (err == vr::VROverlayError_None) u.has_texture = true;
     return err;
 }
+inline vr::EVROverlayError submit(vr::IVROverlay *ov, Gpu &g, Upload &u) { return submit_to(ov, g, u, u.overlay); }
 
 }  // namespace vku

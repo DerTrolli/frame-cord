@@ -1,0 +1,874 @@
+// The floating window and the wrist buttons: the real helper against the mock of SteamVR in its "world" mode, where head,
+// hands, triggers and buttons are scripted and the laser works like SteamVR's (app/vr-probe/mock/mock_openvr.cpp).
+// Usage: node floating.mjs <dir with fc-overlay + mock libopenvr_api.so> [part of a test name]
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { readPpm, sleep, startSession, texCount, waitFor } from "./lib.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const bin = path.join(path.resolve(process.argv[2]), "fc-overlay");
+const only = process.argv[3] ?? "";
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "fc-ov-float-"));
+const results = [];
+const test = (name, fn) => results.push([name, fn]);
+const assert = (c, m) => { if (!c) throw new Error("assertion failed: " + m); };
+const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
+const near = (a, b, d, m) => assert(Math.abs(a - b) <= d, `${m}: expected ${b} (+-${d}), got ${a}`);
+
+// The order in which the helper makes them, after the tab (4096), its thumbnail and the call bar (4098)
+const DASH = 4096, WIN = 4099, WBAR = 4100, CORNER = 4101, CHIP = 4102;
+const LASER = /^LASER (on|off) (\S+)$/gm;
+
+// Nothing is left running when a test fails while it starts, or when this script is stopped
+const children = new Set();
+process.on("exit", () => {
+    for (const p of children) p.kill("SIGKILL");
+    fs.rmSync(work, { recursive: true, force: true });
+});
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => process.exit(1));
+
+/** Stands in for SteamVR's web socket. */
+async function fakeWeb(dir) {
+    const port = path.join(dir, "web-port"), script = path.join(dir, "web-script");
+    fs.writeFileSync(script, "");
+    const p = spawn("python3", [path.join(here, "../fake-vrserver.py"), port, script], { stdio: "ignore" });
+    children.add(p);
+    await waitFor(() => fs.existsSync(port) && fs.readFileSync(port, "utf8"), 5000, "fake web socket");
+    return { port: fs.readFileSync(port, "utf8"), send: l => fs.appendFileSync(script, l + "\n"), stop: () => p.kill("SIGKILL") };
+}
+
+/**
+ * A helper with a head at eye height that looks along -z, and both controllers pointing at the floor. The window opens at
+ * 0,1.5,-1.2, 1 m wide, facing the head. win: the app's answer to hello (default: nothing is known); null: an old app.
+ */
+let count = 0;
+async function world(o = {}) {
+    const id = ++count, dir = path.join(work, "x" + id);
+    fs.mkdirSync(dir);
+    const web = o.web ? await fakeWeb(dir) : null;
+    const dump = path.join(dir, "dump");
+    const conf = path.join(work, "s" + id, ".config/frame-cord/overlay-window.conf");
+    const s = await startSession(bin, work, "s" + id, { args: ["--bar-dump", dump, ...(o.args ?? [])], env: { OPENVR_MOCK_WORLD: (o.before ?? ["1"]).join(";"), ...(web ? { FC_VRSERVER_PORT: web.port } : {}), ...(o.env ?? {}) } });
+    children.add(s.proc);
+    s.web = web, s.conf = conf;
+    const closeSession = s.close;
+    s.close = async () => { web?.stop(); await closeSession(); };
+    s.shown = h => { const m = [...s.mocklog().matchAll(new RegExp(`^(Show|Hide)Overlay handle=${h}$`, "gm"))].pop(); return m?.[1] === "Show"; };
+    s.laser = (key = "framecord.window") => [...s.mocklog().matchAll(LASER)].filter(m => m[2] === key).map(m => m[1]);
+    s.on = key => s.laser(key).at(-1) === "on";
+    /** Where an overlay was put last: axes x, y, z and position p. */
+    s.pose = h => {
+        const m = [...s.mocklog().matchAll(new RegExp(`^SetOverlayTransformAbsolute handle=${h} .* m=(\\S+)$`, "gm"))].pop();
+        assert(m, "no pose for " + h);
+        const v = m[1].split(/[/,]/).map(Number);
+        return { x: [v[0], v[4], v[8]], y: [v[1], v[5], v[9]], z: [v[2], v[6], v[10]], p: [v[3], v[7], v[11]] };
+    };
+    s.width = h => Number([...s.mocklog().matchAll(new RegExp(`^SetOverlayWidthInMeters handle=${h} width=(\\S+)$`, "gm"))].pop()[1]);
+    /** The room position of a point on an overlay's plane, metres right of and above its middle. */
+    s.at = (h, x, y) => { const q = s.pose(h); return q.p.map((v, i) => v + q.x[i] * x + q.y[i] * y); };
+    s.hands = { left: [-0.15, 1.3, -0.2], right: [0.15, 1.3, -0.2] };
+    s.aim = (hand, [x, y, z]) => s.event(`hand ${hand} ${s.hands[hand].join(" ")} ${x} ${y} ${z}`);
+    s.point = (hand, x, y) => s.aim(hand, s.at(WIN, x, y));
+    s.rest = hand => s.event(`hand ${hand} ${s.hands[hand].join(" ")} ${s.hands[hand][0]} 0 -0.1`);
+    s.button = (hand, x, w = 512) => s.aim(hand, s.at(WBAR, (x - w / 2) * 0.075 / 96, 0));  // x: pixels in the window's bar
+    s.lit = async (on = true, key, ms = 2500) => waitFor(() => s.on(key) === on, ms, `laser ${on ? "on" : "off"} ${key ?? ""}\n` + s.out.slice(-1500));
+    /** A click with the laser: rests there first, as people do. */
+    s.click = async (hand = "right") => { s.event(`trigger ${hand} 1`); await sleep(80); s.event(`trigger ${hand} 0`); await sleep(80); };
+    s.clickBar = async (x, w) => { s.button("right", x, w); await s.lit(); await sleep(80); await s.click(); };
+    s.twice = async press => { for (const v of [1, 0, 1, 0]) { press(v); await sleep(130); } };
+    s.show = () => s.twice(v => s.event(`btn left show ${v}`));  // the double press, as an action
+    s.state = () => s.msgs.filter(m => m.t === "win").at(-1);
+    s.look = async (t, what) => waitFor(() => s.out.includes(`window: ${t} (`) && [...s.out.matchAll(/window: (hidden|open|locked)[^(\n]* \(/g)].at(-1)[0].startsWith(`window: ${t} (`), 3000, `"${t}" ${what ?? ""}\n` + s.out.slice(-1500));
+    s.ppm = name => readPpm(`${dump}.${name}`);
+
+    await s.msg(m => m.t === "hello", "hello");
+    s.event("head 0 1.6 0");
+    s.rest("left"), s.rest("right");
+    if (o.call) s.send({ t: "bar", muted: 0, deaf: 0, call: 1 });
+    if (o.win !== null) s.send({ t: "win", fresh: 1, ...(o.win ? { fresh: 0, ...o.win } : {}) });
+    s.shm.fill(0, 0xff112233), s.shm.fill(1, 0xff112233);
+    s.frame = (slot = 0) => s.send(s.shm.publish(slot));
+    s.frame();
+    // SteamVR is told again and again to send the states of a controller; what counts is that it has said something
+    if (web) await waitFor(() => { for (const h of ["left", "right"]) web.send(h + " /input/thumbstick/x 0"); return ["left", "right"].every(h => s.out.includes(`the ${h} controller answers`)); }, 6000, "web socket\n" + s.out);
+    if (!o.closed) await waitFor(() => s.shown(WIN), 4000, "window shown\n" + s.out);
+    await sleep(60);
+    return s;
+}
+const PIN = 64, BLOCK = 256, CLOSE = 448, YES = 704, NO = 832;  // pixels in the window's bar
+
+test("start: its own overlays after the others, all plain mouse overlays, no laser; it opens straight ahead with the page's image", async () => {
+    const s = await world();
+    try {
+        const m = s.mocklog();
+        for (const [h, key] of [[WIN, "window"], [WBAR, "windowbar"], [CORNER, "corner"], [CHIP, "wrist"]]) {
+            assert(new RegExp(`^CreateOverlay key=framecord\\.${key} .* handle=${h}$`, "m").test(m), key + " created");
+            assert(m.includes(`SetOverlayInputMethod handle=${h} method=1`), key + " takes the mouse");
+            assert(m.includes(`SetOverlayFlag handle=${h} flag=32768 on=1`), key + " can be used with the menu open");
+        }
+        assert(m.includes(`SetOverlayFlag handle=${WIN} flag=131072 on=1`), "smooth scroll");
+        eq(s.laser(), [], "the laser was not touched");
+        const p = s.pose(WIN);
+        [0, 1.5, -1.2].forEach((v, i) => near(p.p[i], v, 0.01, "place " + i));
+        assert(p.z[2] > 0.99, "faces the head");
+        eq(s.width(WIN), 1, "width");
+        await waitFor(() => texCount(s.mocklog(), WIN) >= 1, 1000, "texture");
+        assert(m.includes(`TEX handle=${WIN} n=1 1280x800`), "the page's image");
+        assert(s.shown(WBAR) && !s.shown(CORNER) && !s.shown(CHIP), "bar, but no corner and no wrist buttons");
+        const hello = s.msgs.find(x => x.t === "hello");
+        eq([hello.v, hello.window, hello.wrist, hello.bar], [2, 1, 1, 1], "hello");
+        await s.msg(x => x.t === "visible" && x.v === 1, "the app paints for the window");
+        eq(s.msgs.find(x => x.t === "surface"), { t: "surface", s: "win" }, "surface");
+        await waitFor(() => s.state(), 1000, "state report");
+        eq([s.state().open, s.state().pin, s.state().lock, s.state().block, s.state().w], [1, 0, 0, 0, 1], "state report");
+        eq(s.state().pose.split(",").length, 12, "with the place");
+        assert(!/SECRET|serial/i.test(s.out), "no serial number in the log");
+        assert(!/^SetOverlayRaw/m.test(m), "SetOverlayRaw is never called");
+        assert(/^UpdateActionState .*priority=0/m.test(m), "the actions take nothing from the game");
+        assert(/SetActionManifestPath readable=1 .*default_bindings=5/.test(m), "manifest with five controller types");
+    } finally { await s.close(); }
+});
+
+test("an old app that does not answer: the window opens by itself after about 1.5 s, the app paints as it always did", async () => {
+    const s = await world({ win: null, closed: true });
+    try {
+        await sleep(700);
+        assert(!s.shown(WIN), "it waits for the answer first");
+        await waitFor(() => s.shown(WIN), 3000, "window");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        const n = texCount(s.mocklog(), WIN);
+        s.frame(1);
+        await waitFor(() => texCount(s.mocklog(), WIN) > n, 2000, "a new frame reaches the window");
+    } finally { await s.close(); }
+});
+
+test("switched off: --no-window --no-wrist makes no overlay, reads no pose and no button; --window-hidden waits for the double press", async () => {
+    let s = await world({ args: ["--no-window", "--no-wrist"], closed: true });
+    try {
+        await sleep(1800);
+        assert(!/framecord\.(window|corner|wrist)|SetActionManifestPath|LASER \w+ framecord.w/.test(s.mocklog()), "nothing of it\n" + s.mocklog());
+        const hello = s.msgs.find(m => m.t === "hello");
+        eq([hello.window, hello.wrist], [0, 0], "hello");
+        assert(!s.msgs.some(m => m.t === "win" || m.t === "visible"), "nothing reported: " + JSON.stringify(s.msgs));
+        assert(!fs.existsSync(path.dirname(s.conf)), "no settings directory");
+    } finally { await s.close(); }
+    s = await world({ args: ["--window-hidden"], closed: true });
+    try {
+        await sleep(400);
+        assert(!s.shown(WIN), "closed at first");
+        await s.show();
+        await waitFor(() => s.shown(WIN), 2000, "double press opens it");
+    } finally { await s.close(); }
+});
+
+test("laser: on only after a hand rested on the window, off 0.3 s after it left; a sweep does not count; clicks and scrolls reach the page", async () => {
+    const s = await world();
+    try {
+        for (let i = 0; i <= 8; i++) { s.point("right", -0.6 + i * 0.15, 0); await sleep(35); }  // about 4 m/s
+        s.rest("right");
+        await sleep(300);
+        eq(s.laser(), [], "a sweep");
+        s.point("right", 0.25, 0.125);
+        const t0 = Date.now();
+        await s.lit();
+        assert(Date.now() - t0 >= 140, "rests first");
+        await sleep(80);
+        await s.click();
+        s.event("stick 0 1");
+        await s.msg(m => m.t === "scroll" && m.dy === 1, "scroll");
+        const down = s.msgs.find(m => m.k === "down"), up = s.msgs.find(m => m.k === "up");
+        near(down.x, 960, 8, "x of the click"), near(down.y, 240, 8, "y of the click"), eq([down.b, up.b], [1, 1], "button");
+        assert(s.msgs.findIndex(m => m.t === "surface") < s.msgs.indexOf(down), "the surface is known before the click");
+        s.rest("right");
+        const t1 = Date.now();
+        await s.lit(false);
+        assert(Date.now() - t1 >= 250, "stays on a moment");
+        eq(s.laser(), ["on", "off"], "once on, once off");
+        assert(!s.shown(CORNER), "the corner mark goes with it");
+    } finally { await s.close(); }
+});
+
+test("double press as SteamVR action: hides the window, the laser goes off first; the next one brings it back; long or slow presses do nothing", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0);
+        await s.lit();
+        await s.show();
+        await s.look("hidden");
+        assert(!s.shown(WIN) && !s.shown(WBAR) && !s.shown(CORNER), "all hidden");
+        const m = s.mocklog();
+        assert(m.lastIndexOf("LASER off framecord.window") < m.lastIndexOf(`HideOverlay handle=${WIN}`), "laser off before it hides");
+        await waitFor(() => s.msgs.filter(x => x.t === "visible").at(-1).v === 0, 2500, "the app stops painting");
+        await waitFor(() => s.state().open === 0, 1000, "reported");
+        for (const v of [1, 0]) { s.event(`btn left show ${v}`); await sleep(500); }
+        for (const v of [1, 0, 1, 0]) { s.event(`btn left show ${v}`); await sleep(v ? 80 : 600); }
+        assert(!s.shown(WIN), "one long press and two slow ones");
+        await s.show();
+        await waitFor(() => s.shown(WIN), 2000, "back");
+        assert(/buttons: the double press comes from a SteamVR action/.test(s.out), "said once which source works");
+    } finally { await s.close(); }
+});
+
+test("double press from the web socket: D-pad down of the left controller; one press seen by both sources stays one press", async () => {
+    const s = await world({ web: true });
+    try {
+        const dpad = v => s.web.send(`left /input/dpad_down/click ${v}`);
+        // the same single press, the action a moment later: together they would look like two
+        dpad(1); await sleep(90); dpad(0); s.event("btn left show 1"); await sleep(90); s.event("btn left show 0");
+        await sleep(600);
+        assert(s.shown(WIN), "one press");
+        await s.twice(v => { dpad(v); s.event(`btn left show ${v}`); });
+        await s.look("hidden");
+        await sleep(500);
+        assert(!s.shown(WIN), "one double press, not two");
+        await s.twice(dpad);
+        await waitFor(() => s.shown(WIN), 2000, "the web socket alone");
+        assert(/buttons: the double press comes from the web socket/.test(s.out), "said which source works");
+        eq((s.out.match(/buttons: the double press/g) ?? []).length, 1, "once");
+        assert(!s.out.includes("SECRET"), "no device path in the log");
+    } finally { await s.close(); }
+});
+
+test("web socket: strange messages and a lost connection do no harm; it connects again and works; the action helps out meanwhile", async () => {
+    const s = await world({ web: true });
+    try {
+        s.web.send("junk");
+        s.web.send("left /input/dpad_down/click 1");  // held when the connection breaks
+        await sleep(150);
+        s.web.send("drop");
+        await waitFor(() => s.out.includes("the connection ended"), 3000, "noticed\n" + s.out);
+        await s.show();
+        await s.look("hidden", "by action");
+        await waitFor(() => { s.web.send("left /input/thumbstick/x 0"); return (s.out.match(/the left controller answers/g) ?? []).length === 2; }, 8000, "connected again\n" + s.out);
+        await s.twice(v => s.web.send(`left /input/dpad_down/click ${v}`));
+        await waitFor(() => s.shown(WIN), 2000, "shown by the web socket");
+        // it breaks while the window is carried: the window stays there
+        s.point("right", 0, 0); s.web.send("right /input/thumbstick/x 0"); await s.lit();
+        await waitFor(() => { s.web.send("right /input/thumbstick/x 0"); return (s.out.match(/the right controller answers/g) ?? []).length === 2; }, 3000, "right hand");
+        s.web.send("right /input/grip/click 1"); await sleep(400);
+        s.point("right", 0.2, 0); await sleep(400);
+        const x = s.pose(WIN).p[0];
+        assert(x > 0.1, "carried");
+        s.web.send("drop"); await sleep(300);
+        s.point("right", 0.5, 0); await sleep(400);
+        near(s.pose(WIN).p[0], x, 0.03, "let go");
+    } finally { await s.close(); }
+});
+
+test("web socket connected but deaf for this button: after one press the action counts", async () => {
+    const s = await world({ web: true });
+    try {
+        s.event("btn left show 1"); await sleep(80); s.event("btn left show 0");
+        await sleep(700);
+        await s.show();
+        await s.look("hidden");
+        await s.show(); await waitFor(() => s.shown(WIN), 2000, "shown");
+        // deaf for grab as well, and no action for it: the edge still moves the window
+        s.event("actions 0"); s.point("right", 0.49, 0); await s.lit(); await sleep(150);
+        s.event("trigger right 1"); await sleep(500);
+        s.aim("right", s.at(WIN, 0.9, 0)); await sleep(700);
+        s.event("trigger right 0"); await sleep(150);
+        assert(s.pose(WIN).p[0] > 0.2, "moved by its edge");
+        // once a grab button has worked, the edge is Discord's
+        s.event("actions 1"); s.point("right", 0, 0); await sleep(300);
+        s.event("btn right grab 1"); await sleep(350); s.event("btn right grab 0"); await sleep(100);
+        s.point("right", 0.49, 0); await sleep(300);
+        const n = s.msgs.length;
+        s.event("trigger right 1"); await sleep(120);
+        assert(s.msgs.slice(n).some(m => m.k === "down"), "a press at the edge goes to the page at once");
+        s.event("trigger right 0");
+    } finally { await s.close(); }
+});
+
+test("grab button (web socket and action): the window follows the hand and faces the head, both hands can; it stays where it is put and is remembered", async () => {
+    for (const [web, hand] of [[true, "right"], [false, "left"]]) {
+        const s = await world({ web });
+        try {
+            const grip = v => web ? s.web.send(`${hand} /input/grip/click ${v}`) : s.event(`btn ${hand} grab ${v}`);
+            const before = s.pose(WIN).p;
+            grip(1); await sleep(200);           // held in the game before the laser is there
+            s.point(hand, 0.1, 0); await s.lit();
+            await sleep(300);
+            s.point(hand, 0.3, 0.1); await sleep(400);
+            assert(Math.hypot(...s.pose(WIN).p.map((v, i) => v - before[i])) < 0.001, "a button that was down already does not take it");
+            grip(0); s.rest(hand); await s.lit(false);
+            const mid = s.at(WIN, 0.1, 0);
+            for (let i = 0; i < 16; i++) {  // a hand that swings across the window, as in a game, and grabs something there
+                s.point(hand, i % 2 ? 0.25 : -0.25, 0); await sleep(35);
+                if (i === 6) grip(1);
+            }
+            s.at(WIN, 0.1, 0).forEach((v, i) => near(v, mid[i], 0.001, "a press before the laser is on does not take it either"));
+            grip(0); await sleep(150);
+            s.point(hand, 0.1, 0); await s.lit(); await sleep(150);
+            grip(1); await sleep(300);
+            const reports = s.msgs.filter(m => m.t === "win").length;
+            const to = s.at(WIN, 0.7, 0.2);
+            s.aim(hand, to); await sleep(900);
+            assert(s.on(), "the laser stays on while it is carried");
+            assert(!s.shown(CORNER), "no corner mark meanwhile");
+            eq(s.msgs.filter(m => m.t === "win").length, reports, "nothing is reported while it moves");
+            grip(0); await sleep(250);
+            const p = s.pose(WIN);
+            assert(p.p[0] - before[0] > 0.4, `${hand}: moved right: ${p.p}`);
+            const eye = [0 - p.p[0], 1.6 - p.p[1], 0 - p.p[2]], l = Math.hypot(...eye);
+            near(p.z.reduce((a, v, i) => a + v * eye[i] / l, 0), 1, 0.01, "faces the head");
+            near(p.x[1], 0, 0.005, "level");
+            await waitFor(() => Math.abs(Number(s.state().pose.split(",")[3]) - p.p[0]) < 0.002, 1000, "new place reported");
+            assert(/^distance = \d/m.test(fs.readFileSync(s.conf, "utf8")), "remembered");
+            s.rest(hand); await s.lit(false);
+            eq(s.msgs.filter(m => m.t === "mouse" && m.k !== "move"), [], "no click for the page");
+            const show = () => web ? s.twice(v => s.web.send(`left /input/dpad_down/click ${v}`)) : s.show();
+            await show(); await s.look("hidden"); await show();
+            await waitFor(() => s.shown(WIN), 2000, "shown again");
+            s.pose(WIN).p.forEach((v, i) => near(v, p.p[i], 0.001, "in the same place"));
+        } finally { await s.close(); }
+    }
+});
+
+test("grab and stick: forward pushes the window away, and the page does not scroll", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(150);
+        s.event("btn right grab 1"); await sleep(300);
+        const d0 = -s.pose(WIN).p[2];
+        for (let i = 0; i < 25; i++) { s.event("stick 0 0.1"); await sleep(20); }
+        const d1 = -s.pose(WIN).p[2];
+        assert(d1 - d0 > 0.15, `farther away: ${d0} -> ${d1}`);
+        for (let i = 0; i < 40; i++) { s.event("stick 0 -0.1"); await sleep(20); }
+        assert(-s.pose(WIN).p[2] < d1 - 0.2, "and closer");
+        s.event("btn right grab 0");
+        await sleep(100);
+        eq(s.msgs.filter(m => m.t === "scroll"), [], "no scroll");
+        // the open menu is in front of the window: the button belongs to what the laser is on
+        s.point("right", 0, 0); s.event("shown"); s.event("menu 1"); await sleep(300);
+        const p = s.pose(WIN).p;
+        s.event("btn right grab 1"); await sleep(250); s.point("right", 0.6, 0); await sleep(400); s.event("btn right grab 0");
+        eq(s.pose(WIN).p, p, "not through the menu");
+        s.event("menu 0"); s.point("right", 0, 0); await sleep(300);
+        s.event("btn right grab 1"); await sleep(250); s.point("right", 0.6, 0); await sleep(400); s.event("btn right grab 0");
+        assert(s.pose(WIN).p[0] - p[0] > 0.2, "with the menu elsewhere it can be moved");
+    } finally { await s.close(); }
+});
+
+test("no button source at all: holding the trigger on the edge of the picture moves the window, a short press there is a click", async () => {
+    const s = await world({ before: ["actions 0"] });
+    try {
+        s.point("right", 0.49, 0); await s.lit(); await sleep(150);
+        await s.click();
+        await s.msg(m => m.k === "up", "click on the edge");
+        near(s.msgs.find(m => m.k === "down").x, 1267, 8, "where it was pressed");
+        const n = s.msgs.length, x0 = s.pose(WIN).p[0];
+        s.event("trigger right 1"); await sleep(600);
+        s.aim("right", s.at(WIN, 0.9, 0)); await sleep(700);
+        s.event("trigger right 0"); await sleep(200);
+        assert(s.pose(WIN).p[0] - x0 > 0.25, "moved: " + s.pose(WIN).p);
+        assert(!s.msgs.slice(n).some(m => m.k === "down" || m.k === "up"), "no click for the page");
+        const p = s.pose(WIN).p;
+        await sleep(200);
+        s.point("right", 0, 0.2); await sleep(300);
+        eq(s.pose(WIN).p, p, "it stays after the release");
+        // dragging from the edge into the page is a drag in the page
+        s.point("right", 0.49, 0); await sleep(300);
+        s.event("trigger right 1"); await sleep(80);
+        s.point("right", 0.3, 0); await sleep(500);
+        s.event("trigger right 0");
+        await waitFor(() => s.msgs.slice(n).filter(m => m.k === "down" || m.k === "up").length === 2, 2000, "drag");
+        eq(s.pose(WIN).p, p, "a drag does not move it");
+        assert(/window: moved by its edge, no grab button has worked yet/.test(s.out), "logged");
+        // and there is a way to hide and show it: the button in the menu tab (640 px wide, Pop out is the last)
+        s.rest("right"); s.event("shown");
+        await waitFor(() => s.shown(4098), 2000, "call bar");
+        for (const [open, what] of [[false, "Put back"], [true, "Pop out"]]) {
+            s.event("bar move 576 48"); s.event("bar down 576 48"); s.event("bar up 576 48");
+            await waitFor(() => s.shown(WIN) === open, 2000, what);
+        }
+        assert(s.mocklog().includes("TEX handle=4098 n=1 640x96"), "the call bar has five buttons");
+    } finally { await s.close(); }
+});
+
+test("corner: the mark appears at the corner nearest to the laser; pulling it resizes with the opposite corner in place, between 0.5 and 2.6 m", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0.3, -0.2); await s.lit();
+        await waitFor(() => s.shown(CORNER), 1000, "mark");
+        const corner = (sx, sy) => s.at(WIN, sx * s.width(WIN) / 2, sy * s.width(WIN) * 0.3125);
+        const dist = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+        assert(dist(s.pose(CORNER).p, corner(1, -1)) < 0.05, "bottom right");
+        s.point("right", -0.3, 0.2);
+        await waitFor(() => dist(s.pose(CORNER).p, corner(-1, 1)) < 0.05, 1000, "top left");
+        const fixed = corner(1, -1);
+        s.point("right", -0.515, 0.327); await sleep(300);   // just outside the picture's corner
+        assert(s.on(), "the laser stays on out there");
+        const n = s.msgs.length;
+        s.event("trigger right 1"); await sleep(100);
+        s.point("right", -0.815, 0.515); await sleep(300);
+        near(s.width(WIN), 1.3, 0.03, "wider");
+        assert(dist(corner(1, -1), fixed) < 0.004, "the opposite corner stays: " + dist(corner(1, -1), fixed));
+        s.aim("right", s.at(WIN, 0.4, -0.2)); await sleep(300);
+        near(s.width(WIN), 0.5, 0.001, "not smaller than 0.5 m");
+        for (const f of [1, 1, 1]) { s.aim("right", s.at(WIN, -s.width(WIN) / 2 - f * 0.9, s.width(WIN) * 0.3125 + f * 0.55)); await sleep(200); }
+        near(s.width(WIN), 2.6, 0.001, "not larger than 2.6 m");
+        assert(s.on(), "laser still on");
+        s.event("trigger right 0"); await sleep(200);
+        assert(!s.msgs.slice(n).some(m => m.k === "down" || m.k === "up"), "no click for the page");
+        eq(/^width = (.*)$/m.exec(fs.readFileSync(s.conf, "utf8"))[1], "2.600", "remembered");
+        await waitFor(() => s.state().w === 2.6, 1000, "reported");
+        eq(texCount(s.mocklog(), CORNER) < 14, true, "the mark is drawn only when it changes");
+    } finally { await s.close(); }
+});
+
+test("pinned: a double press locks it, the picture takes clicks, but there is no bar, no corner and no moving; the next one unlocks it in place", async () => {
+    const s = await world();
+    try {
+        await s.clickBar(PIN);
+        await s.look("open, pinned");
+        await waitFor(() => s.ppm("windowbar").at(PIN, 10).join() === "255,153,51", 1000, "Pin is marked");
+        const p = s.pose(WIN).p;
+        s.point("right", 0, 0); await sleep(200);
+        await s.show();
+        await s.look("locked");
+        assert(s.shown(WIN) && !s.shown(WBAR) && !s.shown(CORNER), "only the picture");
+        await s.lit();
+        await sleep(100);
+        const n = s.msgs.length;
+        await s.click();
+        assert(s.msgs.slice(n).some(m => m.k === "down") && s.msgs.slice(n).some(m => m.k === "up"), "click goes to the page");
+        s.event("btn right grab 1"); await sleep(250); s.point("right", 0.6, 0); await sleep(400); s.event("btn right grab 0");
+        eq(s.pose(WIN).p, p, "cannot be moved");
+        s.point("right", 0.2, -0.36);
+        await s.lit(false);
+        await s.show();
+        await s.look("open, pinned", "again");
+        assert(s.shown(WBAR), "bar is back");
+        eq(s.pose(WIN).p, p, "same place");
+        eq([s.state().pin, s.state().lock], [1, 0], "reported");
+    } finally { await s.close(); }
+});
+
+test("pinned, locked and Block input: never a laser, whatever points at it, also with the menu open; unlocking gives everything back", async () => {
+    const s = await world();
+    try {
+        await s.clickBar(BLOCK);
+        await sleep(200);
+        eq(s.state().block, 0, "only a pinned window can block");
+        await s.clickBar(PIN);
+        await s.look("open, pinned");
+        await sleep(100);
+        await s.click();  // still on Pin: unpin and pin again
+        await s.look("open");
+        await s.click();
+        await s.look("open, pinned", "again");
+        await s.clickBar(BLOCK);
+        await s.look("open, pinned, will block input");
+        s.point("right", 0, 0); await sleep(300);
+        assert(s.on(), "until it is locked it takes clicks");
+        s.event("trigger right 1"); await sleep(150);  // locked in the middle of a press
+        await s.show();
+        await s.look("locked, input blocked");
+        await s.lit(false);
+        eq(s.msgs.filter(m => m.t === "mouse" && m.k !== "move").at(-1).k, "up", "the page got its release");
+        s.event("trigger right 0");
+        assert(s.mocklog().includes(`SetOverlayInputMethod handle=${WIN} method=0`), "takes no mouse");
+        const n = s.laser().length, m = s.msgs.filter(x => x.t === "mouse").length;
+        s.point("left", 0, 0); s.point("right", 0.1, 0); await sleep(700);
+        await s.click("left"); await s.click("right");
+        eq(s.laser().length, n, "no laser");
+        s.event("shown"); await sleep(200);
+        await s.click("right");
+        eq(s.msgs.filter(x => x.t === "mouse").length, m, "no click, also with the menu open");
+        s.event("hidden");
+        await s.show();
+        await s.look("open, pinned, will block input", "again");
+        await s.lit();
+        eq(s.mocklog().match(new RegExp(`SetOverlayInputMethod handle=${WIN} method=\\d`, "g")).at(-1), `SetOverlayInputMethod handle=${WIN} method=1`, "takes the mouse again");
+        // Pop out / Unlock in the menu is the other way out
+        await s.show(); await s.look("locked, input blocked", "again");
+        s.event("shown"); await waitFor(() => s.shown(4098), 2000, "call bar");
+        s.event("bar move 576 48"); s.event("bar down 576 48"); s.event("bar up 576 48");
+        await s.look("open, pinned, will block input", "by the menu button");
+    } finally { await s.close(); }
+});
+
+test("X: asks first; a double click answers nothing, No, ten seconds and a double press take the question away; the window stays", async () => {
+    const s = await world();
+    try {
+        const asking = () => s.width(WBAR) === 0.7;
+        await s.clickBar(CLOSE);
+        await waitFor(asking, 1000, "question");
+        s.button("right", YES, 896); await sleep(60);
+        await s.click();
+        assert(asking() && !s.msgs.some(m => m.t === "quit_app"), "too soon for Yes");
+        await sleep(500);
+        s.button("right", NO, 896); await sleep(150); await s.click();
+        await waitFor(() => !asking(), 1000, "No");
+        await sleep(100);
+        await s.clickBar(CLOSE); await waitFor(asking, 1000, "question 2");
+        await s.show();
+        await waitFor(() => !asking(), 1000, "double press");
+        assert(s.shown(WIN), "the window stays");
+        await s.clickBar(CLOSE); await waitFor(asking, 1000, "question 3");
+        const t0 = Date.now();
+        await waitFor(() => !asking(), 12000, "no answer");
+        near(Date.now() - t0, 10000, 700, "after ten seconds");
+        assert(s.shown(WIN) && !s.msgs.some(m => m.t === "quit_app"), "nothing closed");
+    } finally { await s.close(); }
+});
+
+test("X and Yes: everything goes away, the laser first, and the app is asked to quit; it answers and leaves", async () => {
+    const s = await world({ call: true });
+    try {
+        await s.clickBar(CLOSE);
+        await waitFor(() => s.width(WBAR) === 0.7, 1000, "question");
+        await sleep(550);
+        s.button("right", YES, 896); await sleep(150); await s.click();
+        await s.msg(m => m.t === "quit_app", "quit_app");
+        s.send({ t: "quit_ack" });
+        await waitFor(() => !s.shown(WIN) && !s.shown(WBAR) && !s.shown(CORNER) && !s.on(), 1000, "all gone");
+        await s.show(); await sleep(300);
+        assert(!s.shown(WIN), "cannot be opened any more");
+        await sleep(4900);
+        assert(!/ending the/.test(s.out) && s.proc.exitCode === null, "the app has answered: it gets time");
+        s.conn.destroy();
+        eq((await s.exited).code, 0, "ends with the app");
+    } finally { await s.close(); }
+});
+
+test("X and Yes with an app that hangs: after 5 s the launcher and the app are ended; a parent that is not the launcher is left alone", async () => {
+    // the app is a process of its own here: a small script that listens and never answers. The launcher starts it.
+    const run = async known => {
+        const dir = fs.mkdtempSync(path.join(work, "hang-"));
+        const f = n => path.join(dir, n);
+        fs.writeFileSync(f("app.mjs"), `import net from "node:net"; import fs from "node:fs";
+            process.on("SIGTERM", () => { fs.appendFileSync(${JSON.stringify(f("log"))}, "app TERM\\n"); setTimeout(() => process.exit(0), 300); });
+            net.createServer(c => { c.on("data", d => fs.appendFileSync(${JSON.stringify(f("lines"))}, d)); c.on("error", () => {});
+                process.on("SIGUSR1", () => c.write('{"t":"win","fresh":1}\\n' + fs.readFileSync(${JSON.stringify(f("frame"))}))); }).listen(${JSON.stringify(f("sock"))}, () => fs.writeFileSync(${JSON.stringify(f("pid"))}, String(process.pid)));`);
+        const launcher = f("frame-cord");
+        fs.writeFileSync(launcher, `#!/bin/bash\ntrap 'echo launcher TERM >> "${f("log")}"; exit 0' TERM\n"${process.execPath}" "${f("app.mjs")}" &\nwhile :; do wait $! && exit; sleep 0.1; done\n`, { mode: 0o755 });
+        const l = spawn("bash", [launcher], { stdio: "ignore" });
+        await waitFor(() => fs.existsSync(f("pid")) && fs.readFileSync(f("pid"), "utf8"), 5000, "app");
+        const app = Number(fs.readFileSync(f("pid"), "utf8"));
+        const end = { kill: () => { try { process.kill(app, "SIGKILL"); } catch {} } };
+        children.add(l), children.add(end);
+        const s = { events: f("events") };
+        const { createShm } = await import("./lib.mjs");
+        const shm = createShm(f("shm"));
+        fs.writeFileSync(f("frame"), shm.publish(0)), fs.writeFileSync(s.events, ""), fs.writeFileSync(f("lines"), ""), fs.writeFileSync(f("log"), "");
+        let out = "";
+        const p = spawn(bin, ["--socket", f("sock"), "--shm", f("shm"), "--launcher", known ? launcher : f("another")], {
+            env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: "", XDG_RUNTIME_DIR: dir, FC_VRSERVER_PORT: "1", OPENVR_MOCK_WORLD: "1", OPENVR_MOCK_EVENTS: s.events, OPENVR_MOCK_LOG: f("mock") } });
+        children.add(p);
+        p.stdout.on("data", d => (out += d));
+        const exited = new Promise(r => p.on("close", (code, sig) => r({ code, sig })));
+        const ev = l => fs.appendFileSync(s.events, l + "\n");
+        try {
+            await waitFor(() => fs.readFileSync(f("lines"), "utf8").includes("hello"), 5000, "hello\n" + out);
+            ev("head 0 1.6 0");
+            process.kill(app, "SIGUSR1");
+            await waitFor(() => /window: shown/.test(out), 4000, "window\n" + out);
+            for (const e of ["wbar move 448 48", "wbar down 448 48", "wbar up 448 48"]) ev(e);
+            await sleep(700);
+            for (const e of ["wbar move 704 48", "wbar down 704 48", "wbar up 704 48"]) ev(e);
+            await waitFor(() => fs.readFileSync(f("lines"), "utf8").includes("quit_app"), 2000, "quit_app\n" + out);
+            const t0 = Date.now();
+            await waitFor(() => fs.readFileSync(f("log"), "utf8").includes("app TERM"), 8000, "app ended\n" + out);
+            near(Date.now() - t0, 5000, 600, "after 5 s");
+            await sleep(300);
+            eq(fs.readFileSync(f("log"), "utf8").includes("launcher TERM"), known, "launcher ended");
+            assert(out.includes(known ? "ending the launcher and the app" : "ending the app"), "logged\n" + out);
+            eq((await exited).code, 0, "the helper leaves when the app is gone");
+        } finally { for (const x of [p, l, end]) { x.kill("SIGKILL"); children.delete(x); } shm.close(); }
+    };
+    await Promise.all([run(true), run(false)]);
+});
+
+test("wrist buttons: only in a call and while that wrist is held up; the other hand's laser clicks them; mute and full mute go to the app", async () => {
+    const s = await world({ args: ["--window-hidden"], closed: true });
+    try {
+        s.event("wrist left -0.05 1.5 -0.4"); await sleep(600);
+        assert(!s.shown(CHIP), "no call");
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 1 });
+        await waitFor(() => s.shown(CHIP), 2000, "shown in a call\n" + s.out);
+        const m = s.mocklog();
+        assert(m.lastIndexOf(`SetOverlayTransformAbsolute handle=${CHIP}`) < m.lastIndexOf(`SetOverlayTransformTrackedDeviceRelative handle=${CHIP} device=1`) && m.includes(`SetOverlayTransformAbsolute handle=${CHIP}`), "first a place in the room, then on the left wrist");
+        assert(m.lastIndexOf(`handle=${CHIP} device=1`) < m.lastIndexOf(`ShowOverlay handle=${CHIP}`), "placed before it shows");
+        const press = async x => {  // x: metres from the middle
+            const p = s.pose(CHIP);
+            s.aim("right", p.p.map((v, i) => v + p.x[i] * x)); await s.lit(true, "framecord.wrist"); await sleep(100); await s.click();
+        };
+        await press(-0.025);
+        await s.msg(x => x.t === "bar_click" && x.id === "mute", "mute\n" + s.out);
+        await press(0.025);
+        await s.msg(x => x.t === "bar_click" && x.id === "deafen", "full mute");
+        s.send({ t: "bar", muted: 1, deaf: 0, call: 1 });
+        await waitFor(() => s.ppm("wrist").at(64, 10).join() === "255,153,51", 1000, "muted is marked");
+        eq(s.laser(), [], "the window's laser was not used");
+        s.event("wrist left -0.05 1.0 -0.4");
+        await s.lit(false, "framecord.wrist");
+        await waitFor(() => !s.shown(CHIP), 1000, "hidden when lowered");
+        s.event("wrist left -0.05 1.5 -0.4"); await waitFor(() => s.shown(CHIP), 2000, "up again");
+        s.event("hand left lost"); await waitFor(() => !s.shown(CHIP), 1000, "hidden without tracking");
+        s.event("hand left back"); await waitFor(() => s.shown(CHIP), 1000, "back");
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 0 }); await waitFor(() => !s.shown(CHIP), 1000, "hidden after the call");
+    } finally { await s.close(); }
+    const r = await world({ args: ["--window-hidden", "--wrist", "right"], closed: true, call: true });
+    try {
+        r.event("wrist left -0.05 1.5 -0.4"); await sleep(500);
+        assert(!r.shown(CHIP), "not the left one");
+        r.event("wrist right 0.05 1.5 -0.4");
+        await waitFor(() => r.shown(CHIP), 1000, "--wrist right");
+        assert(r.mocklog().includes(`SetOverlayTransformTrackedDeviceRelative handle=${CHIP} device=2`), "on the right wrist");
+        r.event("chip down 64 48"); r.event("chip up 64 48"); await sleep(300);  // from the right hand's laser
+        assert(!r.msgs.some(m => m.t === "bar_click"), "the hand that wears them cannot press them");
+    } finally { await r.close(); }
+});
+
+test("tracking lost with the laser on: a hand that is gone gives it back, a held click is released, a lost head changes nothing", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(100);
+        s.event("hand right lost"); await s.lit(false);
+        s.event("hand right back"); await s.lit(); await sleep(100);
+        s.event("trigger right 1");
+        await s.msg(m => m.k === "down", "down");
+        s.event("hand right lost");
+        const t0 = Date.now();
+        await s.msg(m => m.k === "up", "the page gets a release");
+        near(Date.now() - t0, 1050, 300, "after a second");
+        await s.lit(false);
+        s.event("trigger right 0"); s.event("hand right gone"); await sleep(200);
+        s.event("hand right back"); await s.lit();
+        const vis = s.msgs.filter(m => m.t === "visible").length, p = s.pose(WIN).p;
+        s.event("head lost"); await sleep(1500);
+        assert(s.shown(WIN), "stays");
+        eq(s.msgs.filter(m => m.t === "visible").length, vis, "still painted");
+        eq(s.pose(WIN).p, p, "same place");
+        s.event("head back");
+        // a hand that is carrying the window and gets lost lets go of it
+        await sleep(100);
+        s.event("btn right grab 1"); await sleep(300); s.event("hand right lost"); await sleep(1300);
+        s.aim("right", [0.8, 1.5, -1.2]); s.event("hand right back"); await sleep(400);
+        s.pose(WIN).p.forEach((v, i) => near(v, p[i], 0.03, "not carried off"));
+    } finally { await s.close(); }
+    // the head is not there yet at the start: the window waits, it would open anywhere
+    const w = await world({ before: ["head lost"], closed: true });
+    try {
+        await sleep(600);
+        assert(!w.shown(WIN), "waits for the head");
+        w.event("head back"); await waitFor(() => w.shown(WIN), 1000, "opens");
+    } finally { await w.close(); }
+});
+
+test("a release that SteamVR did not deliver: the web socket's trigger ends the press, and the laser goes off again", async () => {
+    const s = await world({ web: true });
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(100);
+        s.event("win down 640 400"); s.web.send("right /input/index_pinch/click 1");
+        await s.msg(m => m.k === "down", "down");
+        await sleep(300);
+        s.web.send("right /input/index_pinch/click 0");  // and no "up" from SteamVR
+        await s.msg(m => m.k === "up", "release for the page", 1000);
+        s.rest("right"); await s.lit(false);
+    } finally { await s.close(); }
+});
+
+test("standby: the laser goes off, nothing is painted; everything is back after it", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0); await s.lit();
+        s.event("level 3");
+        await s.lit(false);
+        await waitFor(() => s.msgs.filter(m => m.t === "visible").at(-1).v === 0, 600, "painting stops at once");
+        await sleep(500);
+        assert(!s.on(), "stays off");
+        s.event("level 1");
+        await waitFor(() => s.msgs.filter(m => m.t === "visible").at(-1).v === 1, 1000, "painting again");
+        await s.lit();
+        s.event("level 0"); await sleep(400);
+        assert(s.on(), "sitting still is not standby");
+    } finally { await s.close(); }
+});
+
+test("nobody looks at it: painting stops after a second and comes back at once; the menu tab and the window share one picture", async () => {
+    const s = await world();
+    try {
+        const vis = () => s.msgs.filter(m => m.t === "visible").map(m => m.v);
+        await waitFor(() => vis().at(-1) === 1, 1000, "seen");
+        s.event("head 0 1.6 0 180");
+        await waitFor(() => vis().at(-1) === 0, 2500, "looking away");
+        assert(s.shown(WIN), "it stays where it is");
+        s.event("head 0 1.6 0");
+        await waitFor(() => vis().at(-1) === 1, 300, "looking back");
+        const n = vis().length, tab = texCount(s.mocklog(), DASH);
+        s.frame(1); await sleep(200);
+        eq(texCount(s.mocklog(), DASH), tab, "a closed tab gets no texture");
+        s.event("shown");
+        await waitFor(() => texCount(s.mocklog(), DASH) === tab + 1, 1000, "the opened tab gets the newest picture");
+        const win = texCount(s.mocklog(), WIN);
+        s.frame(0);
+        await waitFor(() => texCount(s.mocklog(), DASH) === tab + 2 && texCount(s.mocklog(), WIN) === win + 1, 1000, "both get the next one");
+        s.event("move 100 100"); s.event("down 100 100"); s.event("up 100 100");
+        await waitFor(() => s.msgs.filter(m => m.t === "surface").at(-1).s === "tab", 1000, "pressed in the tab");
+        s.event("down 100 100"); s.event("hidden");
+        await waitFor(() => s.msgs.filter(m => m.t === "mouse" && m.k !== "move").map(m => m.k).join() === "down,up,down,up", 1000, "a press is let go when the menu closes");
+        await waitFor(() => s.msgs.filter(m => m.t === "surface").at(-1).s === "win", 1000, "only the window is left");
+        eq(vis().length, n, "the app was not told to stop in between");
+    } finally { await s.close(); }
+});
+
+test("leaving with the laser on (SIGTERM, SteamVR quits, socket closed): the laser goes off before anything else, then hide, clear, destroy, disconnect", async () => {
+    for (const how of ["term", "quit", "socket"]) {
+        const s = await world();
+        try {
+            s.point("right", 0, 0); await s.lit(); await sleep(100);
+            s.event("trigger right 1"); await sleep(120);
+            if (how === "term") s.proc.kill("SIGTERM"); else if (how === "quit") s.event("quit"); else s.conn.destroy();
+            eq((await Promise.race([s.exited, sleep(5000).then(() => "timeout")])), { code: 0, sig: null }, how);
+            const m = s.mocklog();
+            const order = ["LASER off framecord.window", `HideOverlay handle=${WIN}`, `HideOverlay handle=${DASH}`, `ClearOverlayTexture handle=${DASH}`, `ClearOverlayTexture handle=${WIN}`, `DestroyOverlay handle=${WIN}`, `DestroyOverlay handle=${DASH}`, "\nVR_ShutdownInternal"].map(x => m.lastIndexOf(x));
+            assert(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), how + " order " + order);
+            for (const h of [WBAR, CORNER, CHIP]) assert(m.includes(`DestroyOverlay handle=${h}`), "destroyed " + h);
+            if (how === "quit") eq(s.msgs.filter(x => x.t === "visible").at(-1).v, 0, "painting stops");
+            if (how !== "socket") eq(s.msgs.filter(x => x.t === "mouse" && x.k !== "move").at(-1).k, "up", "the page gets its release");
+        } finally { await s.close(); }
+    }
+});
+
+test("helper killed with the laser on: the next one gets the state back and shows the window as it was, or keeps it locked and blocked", async () => {
+    const s = await world();
+    let state;
+    try {
+        s.point("right", 0.1, 0); await s.lit(); await sleep(150);
+        s.event("btn right grab 1"); await sleep(300); s.aim("right", s.at(WIN, 0.6, 0.1)); await sleep(700); s.event("btn right grab 0"); await sleep(200);
+        await s.clickBar(PIN); await s.look("open, pinned");
+        await sleep(100);
+        state = s.state();
+        s.point("right", 0, 0); await sleep(200); assert(s.on(), "laser on");
+        s.proc.kill("SIGKILL");
+        eq((await s.exited).sig, "SIGKILL", "killed");
+    } finally { await s.close(); }
+    const n = await world({ win: state });
+    try {
+        eq(n.state() ?? state, state, "the same state");
+        await n.look("open, pinned");
+        const want = state.pose.split(",").map(Number);
+        n.pose(WIN).p.forEach((v, i) => near(v, want[i * 4 + 3], 0.001, "same place"));
+        eq(n.laser(), [], "no laser by itself");
+    } finally { await n.close(); }
+    const l = await world({ win: { ...state, lock: 1, block: 1 } });
+    try {
+        await l.look("locked, input blocked");
+        l.point("right", 0, 0); await sleep(500);
+        eq(l.laser(), [], "a game keeps its controllers");
+        await l.show(); await l.look("open, pinned, will block input");
+    } finally { await l.close(); }
+    const c = await world({ win: { ...state, open: 0 }, closed: true });
+    try { await sleep(1800); assert(!c.shown(WIN), "a hidden window stays hidden"); } finally { await c.close(); }
+    const g = await world({ win: { open: 1, pin: 0, lock: 1, block: 1, w: 77, pose: "nan,1,2,3,4,5,6,7,8,9,1,2" } });
+    try {
+        await g.look("open");
+        eq(g.width(WIN), 2.6, "width within limits");
+        near(g.pose(WIN).p[2], -1.2, 0.05, "nonsense for a place: it opens in front");
+    } finally { await g.close(); }
+});
+
+test("watchdog: the loop hangs with the laser on: it goes off within a second, and works again afterwards", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(100);
+        const t0 = Date.now();
+        s.event("stall 2500");
+        await waitFor(() => s.mocklog().includes("STALL"), 1000, "stalled");
+        await s.lit(false, undefined, 1200);
+        assert(Date.now() - t0 < 1200 && !s.out.includes("laser off after"), "while the loop hangs");
+        assert(/the helper's loop does not answer/.test(s.out), "logged");
+        await waitFor(() => s.on(), 5000, "on again when the loop runs and the hand is still there");
+    } finally { await s.close(); }
+    const h = await world();
+    try {
+        h.point("right", 0, 0); await h.lit(); await sleep(100);
+        h.event("hang 30000"); h.event("stall 30000");
+        eq((await Promise.race([h.exited, sleep(8000).then(() => "timeout")])), { code: 8, sig: null }, "SteamVR does not answer at all: the process ends");
+    } finally { await h.close(); }
+});
+
+test("SteamVR moves its room: the window stays where it is in the real room", async () => {
+    const s = await world();
+    try {
+        const p = s.pose(WIN);
+        s.event("zero 0.5 0 -0.3 90");
+        await waitFor(() => /the room has a new origin/.test(s.out), 1500, "noticed\n" + s.out);
+        await sleep(100);
+        const q = s.pose(WIN), a = Math.PI / 2;
+        const want = [0.5 + p.p[0] * Math.cos(a) + p.p[2] * Math.sin(a), p.p[1], -0.3 - p.p[0] * Math.sin(a) + p.p[2] * Math.cos(a)];
+        q.p.forEach((v, i) => near(v, want[i], 0.003, "place " + i));
+        near(q.z[0], p.z[2], 0.01, "turned with it");
+        // walking and turning is not a new origin
+        const n = (s.out.match(/new origin/g) ?? []).length;
+        s.event("head 1 1.6 1 40"); await sleep(400);
+        eq((s.out.match(/new origin/g) ?? []).length, n, "walking");
+    } finally { await s.close(); }
+});
+
+test("aim: from SteamVR's pose action; without it from the render model; without both from the last known offset, which keeps the laser until the hand leaves", async () => {
+    const s = await world({ before: ["tips 0"] });
+    try {
+        s.point("right", 0, 0); await s.lit();
+        assert(/the right hand points with the render model/.test(s.out), "render model\n" + s.out);
+    } finally { await s.close(); }
+    const h = await world({ before: ["model 0"] });
+    try {
+        h.point("right", 0, 0); await h.lit();
+        assert(/the right hand points with the pose action/.test(h.out), "pose action\n" + h.out);
+        h.event("tips 0"); await sleep(600);
+        assert(h.on(), "still on");
+        assert(/the right hand points with the last known offset/.test(h.out), "offset\n" + h.out);
+        h.rest("right"); await h.lit(false);
+    } finally { await h.close(); }
+    const n = await world({ before: ["model 0", "tips 0"] });
+    try { n.point("right", 0, 0); await sleep(600); eq(n.laser(), [], "nothing known: no laser"); } finally { await n.close(); }
+});
+
+test("tracked hands: ring finger pinch twice for the window, a fist to move it", async () => {
+    const s = await world({ web: true, before: ["type left fht_hand", "type right fht_hand"] });
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(150);
+        s.web.send("right /input/grip/click 1"); await sleep(300);
+        const x = s.pose(WIN).p[0];
+        s.aim("right", s.at(WIN, 0.5, 0)); await sleep(700); s.web.send("right /input/grip/click 0"); await sleep(150);
+        assert(s.pose(WIN).p[0] - x > 0.3, "fist");
+        const b = JSON.parse(fs.readFileSync(path.join(s.dir, "frame-cord-overlay/bindings_fht_hand.json"), "utf8")).bindings["/actions/framecord"];
+        assert(b.sources.some(q => q.path === "/user/hand/left/input/ring_pinch" && q.inputs.click.output === "/actions/framecord/in/show_left"), "default binding");
+    } finally { await s.close(); }
+});
+
+test("settings: size, distance and the button come from the file; another button works", async () => {
+    const conf = path.join(work, "own.conf");
+    fs.writeFileSync(conf, "width = 1.5\ndistance = 0.9\nheight = 0.0\nbutton = dpad_up\n");
+    const s = await world({ web: true, args: ["--state", conf] });
+    try {
+        eq(s.width(WIN), 1.5, "width");
+        near(s.pose(WIN).p[2], -0.9, 0.01, "distance");
+        await s.twice(v => s.web.send(`left /input/dpad_down/click ${v}`)); await sleep(300);
+        assert(s.shown(WIN), "D-pad down is the game's now");
+        await s.twice(v => s.web.send(`left /input/dpad_up/click ${v}`));
+        await s.look("hidden");
+        const b = fs.readFileSync(path.join(s.dir, "frame-cord-overlay/bindings_frame_controller.json"), "utf8");
+        assert(b.includes("/input/dpad_up") && !b.includes("/input/dpad_down"), "in the default binding too");
+        assert(!fs.existsSync(s.conf), "--state: the usual file is not touched");
+    } finally { await s.close(); }
+});
+
+let failed = 0, ran = 0;
+const queue = results.filter(r => r[0].includes(only));
+// Several at a time: most of the time they wait. FC_JOBS=1 when the machine is too busy for that.
+await Promise.all(Array.from({ length: Number(process.env.FC_JOBS ?? 3) }, async () => {
+    for (let r; (r = queue.shift()); ran++) {
+        try { await r[1](); console.log("PASS  floating: " + r[0]); }
+        catch (e) { failed++; console.log("FAIL  floating: " + r[0] + "\n      " + String(e.message).split("\n").join("\n      ")); }
+    }
+}));
+console.log(`\nfloating: ${ran - failed}/${ran} passed`);
+process.exit(failed ? 1 : 0);

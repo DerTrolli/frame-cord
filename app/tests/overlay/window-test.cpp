@@ -1,6 +1,9 @@
-// Tests for the floating window's rules (app/fc-overlay/src/window.hpp) and its button strips (strips.hpp).
+// Tests for the floating window's rules (app/fc-overlay/src/window.hpp), its button strips (strips.hpp), where its buttons
+// are read from (buttons.hpp) and the reader for the web socket's messages (json.hpp).
 // No SteamVR, no Vulkan. Built and run by app/tests/overlay.sh (part "window").
 //   window-test [DIR]    DIR: also write every strip as a PAM picture there (previews)
+#include "../../fc-overlay/src/buttons.hpp"
+#include "../../fc-overlay/src/json.hpp"
 #include "../../fc-overlay/src/strips.hpp"
 #include "../../fc-overlay/src/window.hpp"
 
@@ -29,6 +32,8 @@ struct Noise {
         return {x, y, z};
     }
 };
+
+static Pose win_at(const Pose &head) { return facing(head.p + V3{0.3f, -0.1f, -1.2f}, head.p); }
 
 static void geometry() {
     const Pose win = facing({0, 1.5f, -1.2f}, {0, 1.6f, 0});
@@ -719,6 +724,160 @@ static void unlocking() {
     CHECK(o.window && !o.locked && o.controls() && o.clicks() && o.pinned);
 }
 
+// SteamVR gives its room a new origin: the window has to get new numbers for the same place, and only then.
+static void moving_room() {
+    const double dt = 1 / 90.0;
+    const Pose head{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0.4f, 1.6f, -0.7f}};
+    Pose shift = facing({0.8f, 0, -0.5f}, {3, 0, 2});  // turned and moved, level
+    const Pose zero = facing({0.1f, 0, 0.2f}, {1, 0, 0.3f});
+    for (int late = -5; late <= 20; late += 5) {  // the head's numbers may change some loops before or after the origin does
+        Room r;
+        int fixes = 0;
+        for (int i = 0; i < 200; i++) {
+            Pose h = head;
+            h.p.x += 0.01f * std::sin((float)i / 9);  // nobody holds still
+            const Pose *f = r.update(i < 100 ? zero : shift * zero, true, i < 100 + late ? h : shift * h, i * dt);
+            if (f) fixes++, CHECK(near((*f * win_at(head)).p, (shift * win_at(head)).p, 0.002f));
+        }
+        CHECK(fixes == 1);
+    }
+    Room same;  // a new raw origin while the room's numbers stay
+    for (int i = 0; i < 200; i++) CHECK(!same.update(i < 100 ? zero : shift * zero, true, head, i * dt));
+    Room walk;  // walking and turning
+    for (int i = 0; i < 500; i++) CHECK(!walk.update(zero, true, facing({(float)i * 0.02f, 1.6f, 0}, {std::sin(i * 0.05f) * 9, 1.6f, std::cos(i * 0.05f) * 9}), i * dt));
+    Room bad;  // no origin at all (all zeros)
+    for (int i = 0; i < 100; i++) CHECK(!bad.update(Pose{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, true, head, i * dt));
+    CHECK(near((inverse(shift) * shift).p, {0, 0, 0}) && near((shift * inverse(shift)).x, {1, 0, 0}));
+    CHECK(sane(shift) && !sane(Pose{{1, 0, 0}, {1, 0, 0}, {0, 0, 1}, {}}) && !sane(Pose{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {NAN, 0, 0}}) && !sane(Pose{{1, 0, 0}, {0, 1, 0}, {0, 0, -1}, {}}));
+}
+
+// One button, seen by the web socket, by an action, or by both
+static void two_sources() {
+    using btn::Button;
+    struct Ev {
+        double t;
+        bool web, down;
+    };
+    // How often a double press fires for these events; both: the web socket is connected
+    auto fires = [](std::initializer_list<Ev> evs, bool live) {
+        Button b;
+        DoublePress d;
+        int n = 0;
+        auto next = evs.begin();
+        bool act = false;
+        for (double t = 0; t < 4; t += 0.01) {
+            for (; next != evs.end() && next->t <= t; ++next) {
+                if (next->web) b.on_web(next->down, t), n += d.update(b.down(), t);
+                else act = next->down;
+            }
+            if (!live) b.web_gone();
+            b.on_action(act, live, t);
+            n += d.update(b.down(), t);
+        }
+        return n;
+    };
+    CHECK(fires({{1, true, true}, {1.1, true, false}, {1.2, true, true}, {1.3, true, false}}, true) == 1);
+    CHECK(fires({{1, false, true}, {1.1, false, false}, {1.2, false, true}, {1.3, false, false}}, false) == 1);
+    for (double lag = -0.12; lag <= 0.121; lag += 0.02) {  // the action earlier or later than the web socket
+        if (std::fabs(lag) < 0.001) continue;
+        const double a = 1 + std::max(0.0, -lag), b = a + lag;
+        if (b > a) {
+            CHECK(fires({{a, true, true}, {b, false, true}, {b + 0.13, true, false}, {b + 0.14, false, false}}, true) == 0);
+            CHECK(fires({{1, true, true}, {1.05, true, false}, {1.2, false, true}, {1.25, false, false}}, true) == 0);  // one press, one source late
+        } else {
+            CHECK(fires({{b, false, true}, {a, true, true}, {a + 0.13, false, false}, {a + 0.14, true, false}}, true) == 0);
+            CHECK(fires({{1, false, true}, {1.05, false, false}, {1.2, true, true}, {1.25, true, false}}, true) == 0);
+        }
+    }
+    // Connected, but it never reports this button: after the first press the action counts
+    CHECK(fires({{1, false, true}, {1.1, false, false}, {2, false, true}, {2.1, false, false}, {2.2, false, true}, {2.3, false, false}}, true) == 1);
+    Button b;
+    b.on_web(true, 1);
+    b.web_gone();
+    CHECK(!b.down());  // nothing stays pressed when the connection breaks
+    b.on_action(true, false, 2);
+    CHECK(b.down() && b.from == Button::ACTION);
+}
+
+static void button_names() {
+    CHECK(btn::input_name("frame_controller", 0, btn::SHOW, "dpad_down") == "dpad_down" && btn::input_name("frame_controller", 1, btn::SHOW, "dpad_down").empty());
+    CHECK(btn::input_name("fht_hand", 0, btn::SHOW, "dpad_up") == "ring_pinch");  // the setting is for the Frame's controller
+    CHECK(btn::input_name("fht_hand", 1, btn::GRAB, "") == "grip" && btn::input_name("ft_pointer", 1, btn::GRAB, "").empty() && btn::input_name("gamepad", 0, btn::GRAB, "").empty());
+    char dir[] = "/tmp/fc-manifest-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string path = btn::write_manifest(dir, "dpad_up");
+    auto parse = [](const std::string &file) {
+        json::Value v;
+        std::string text;
+        if (FILE *f = fopen(file.c_str(), "r")) {
+            char b[4096];
+            for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) text.append(b, n);
+            fclose(f);
+        }
+        CHECK(json::parse(text, v));
+        return v;
+    };
+    const json::Value m = parse(path);
+    const json::Value *list = m.get("default_bindings"), *actions = m.get("actions");
+    CHECK(list && list->items.size() == 5 && actions && actions->items.size() == 5);
+    if (!list || !actions) return;
+    for (const json::Value &d : list->items) {
+        const json::Value b = parse(std::string(dir) + "/" + d.text("binding_url"));
+        CHECK(b.text("controller_type") == d.text("controller_type"));
+        const json::Value *all = b.get("bindings"), *set = all ? all->get("/actions/framecord") : nullptr, *src = set ? set->get("sources") : nullptr, *poses = set ? set->get("poses") : nullptr;
+        CHECK(src && poses && poses->items.size() == 2 && src->items.size() == (d.text("controller_type") == "ft_pointer" ? 0u : 3u));
+        for (const json::Value *l : {src, poses})  // every output is an action of the manifest
+            for (size_t i = 0; l && i < l->items.size(); i++) {
+                const json::Value *in = l->items[i].get("inputs"), *click = in ? in->get("click") : nullptr;
+                const std::string out = click ? click->text("output") : l->items[i].text("output");
+                bool found = false;
+                for (const json::Value &a : actions->items) found |= a.text("name") == out;
+                CHECK(found);
+            }
+        remove((std::string(dir) + "/" + d.text("binding_url")).c_str());
+    }
+    remove(path.c_str()), rmdir(dir);
+    CHECK(btn::write_manifest("/nonexistent", "dpad_down").empty());
+    const std::string file = std::string("/tmp/fc-settings-") + std::to_string(getpid());
+    for (const auto &c : {std::pair<const char *, const char *>{"dpad_up", "dpad_up"}, {"x\"},{", "dpad_down"}, {"", "dpad_down"}}) {
+        if (FILE *f = fopen(file.c_str(), "w")) fprintf(f, "width = 1.2\nbutton = %s\n", c.first), fclose(f);
+        Settings s;
+        s.load(file);
+        CHECK(s.button == c.second && near(s.width, 1.2f));
+        CHECK(s.save(file));
+        Settings again;
+        again.load(file);
+        CHECK(again.button == s.button);
+    }
+    remove(file.c_str());
+}
+
+static void reading_json() {
+    json::Value v;
+    CHECK(json::parse(R"( {"type":"update_component_states","device":"/user/hand/left","components":{"/input/a/click":true,"/input/x/value":0.5,"n":-1e2},"l":[1,"two",null,{}]} )", v));
+    CHECK(v.text("device") == "/user/hand/left" && v.get("components")->get("/input/a/click")->num == 1 && near((float)v.get("components")->get("/input/x/value")->num, 0.5f));
+    CHECK(v.get("components")->get("n")->num == -100 && v.get("l")->items.size() == 4 && v.get("l")->items[1].str == "two" && !v.get("nothing"));
+    json::Value q;
+    CHECK(json::parse(R"("a\"b\\c\u00e9\n")", q) && q.str == "a\"b\\c?\n");
+    for (const char *bad : {"", "{", "}", "[1,", "{\"a\"}", "{\"a\":}", "{a:1}", "\"x", "\"\\", "\"\\u12", "tru", "1 2", "[1]]", "-", "+1", "nul"}) {
+        json::Value b;
+        CHECK(!json::parse(bad, b));
+    }
+    json::Value deep;
+    CHECK(!json::parse(std::string(100000, '['), deep) && !json::parse(std::string(100000, '{'), deep));
+    // whatever comes: no crash (run with -fsanitize=address,undefined it says more)
+    std::mt19937 r(7);
+    const std::string good = R"({"a":[1,2.5e3,"x\u0041y",{"b":true}],"c":null,"d":{"e":"f"}})";
+    for (int i = 0; i < 20000; i++) {
+        std::string t = good;
+        for (int k = 0; k < 1 + i % 4; k++) t[r() % t.size()] = (char)(r() % 256);
+        t.resize(r() % (t.size() + 1));
+        json::Value any;
+        json::parse(t, any);
+    }
+    CHECK(true);
+}
+
 static void drawing(const char *dir) {
     struct { const char *name; strips::Layout l; int w; } all[] = {
         {"tab", strips::tab_layout(true), 640}, {"window", strips::window_layout(), 512}, {"wrist", strips::wrist_layout(), 256}, {"confirm", strips::confirm_layout(), 896}};
@@ -788,6 +947,10 @@ int main(int argc, char **argv) {
     opening_and_closing();
     quitting();
     unlocking();
+    moving_room();
+    two_sources();
+    button_names();
+    reading_json();
     drawing(argc > 1 ? argv[1] : nullptr);
     printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);
     return failed ? 1 : 0;

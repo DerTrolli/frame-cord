@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes stubs_system.inc, stubs_overlay.inc, stubs_compositor.inc, stubs_input.inc and stubs_applications.inc:
-default-returning overrides for every pure virtual method of vr::IVRSystem, vr::IVROverlay, vr::IVRCompositor, vr::IVRInput
-and vr::IVRApplications in the pinned openvr.h, except the ones the mock implements itself (SKIP). Usage: gen_stubs.py openvr.h outdir"""
+"""Writes stubs_system.inc, stubs_overlay.inc, stubs_compositor.inc, stubs_input.inc, stubs_applications.inc and
+stubs_models.inc: default-returning overrides for every pure virtual method of vr::IVRSystem, vr::IVROverlay, vr::IVRCompositor,
+vr::IVRInput, vr::IVRApplications and vr::IVRRenderModels in the pinned openvr.h, except the ones the mock implements itself (SKIP). Usage: gen_stubs.py openvr.h outdir"""
 import re
 import sys
 
@@ -9,18 +9,20 @@ SKIP = {
     "IVRSystem": {"GetDeviceToAbsoluteTrackingPose", "PollNextEvent", "AcknowledgeQuit_Exiting",
                   "SetSDKVersion", "GetRuntimeVersion", "GetOutputDevice", "GetTrackedDeviceClass",
                   "GetStringTrackedDeviceProperty", "GetInt32TrackedDeviceProperty", "GetControllerState",
-                  "GetControllerRoleForTrackedDeviceIndex", "IsTrackedDeviceConnected", "IsInputAvailable"},
+                  "GetControllerRoleForTrackedDeviceIndex", "IsTrackedDeviceConnected", "IsInputAvailable",
+                  "GetTrackedDeviceActivityLevel", "GetRawZeroPoseToStandingAbsoluteTrackingPose"},
     "IVROverlay": {"CreateOverlay", "CreateDashboardOverlay", "DestroyOverlay", "SetOverlayFlag",
                    "SetOverlayWidthInMeters", "SetOverlayInputMethod", "SetOverlayMouseScale",
                    "SetOverlayRaw", "SetOverlayTexture", "ClearOverlayTexture", "SetOverlayTransformAbsolute",
                    "SetOverlayTransformTrackedDeviceRelative", "GetTransformForOverlayCoordinates", "ShowOverlay", "PollNextOverlayEvent",
                    "ShowKeyboardForOverlay", "HideKeyboard", "HideOverlay", "IsOverlayVisible",
-                   "IsDashboardVisible", "ComputeOverlayIntersection"},
+                   "IsDashboardVisible", "ComputeOverlayIntersection", "IsHoverTargetOverlay"},
     "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired"},
     "IVRInput": {"SetActionManifestPath", "GetActionSetHandle", "GetActionHandle", "UpdateActionState",
                  "GetSkeletalSummaryData", "GetSkeletalTrackingLevel", "GetDigitalActionData",
                  "GetPoseActionDataRelativeToNow"},
     "IVRApplications": {"GetCurrentSceneProcessId"},
+    "IVRRenderModels": {"GetComponentState"},
 }
 
 
@@ -43,7 +45,7 @@ def main():
     text = re.sub(r"^\s*#.*$", "", text, flags=re.M)
     for cls, out in (("IVRSystem", "stubs_system.inc"), ("IVROverlay", "stubs_overlay.inc"),
                      ("IVRCompositor", "stubs_compositor.inc"), ("IVRInput", "stubs_input.inc"),
-                     ("IVRApplications", "stubs_applications.inc")):
+                     ("IVRApplications", "stubs_applications.inc"), ("IVRRenderModels", "stubs_models.inc")):
         body = class_body(text, cls)
         lines = []
         n = 0

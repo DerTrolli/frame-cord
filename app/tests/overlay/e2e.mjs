@@ -38,7 +38,9 @@ fs.writeFileSync(path.join(work, "events"), "");
 const cfg = {
     bundle: path.join(work, "overlay.cjs"), page: path.join(here, "page.html"), helper: path.join(binDir, "fc-overlay"),
     preload: path.join(work, "preload.cjs"), renderer: path.join(work, "renderer.js"), fakeLauncher, marker, ppm: path.join(work, "bar.ppm"),
-    socket: path.join(work, "overlay.sock"), shm: path.join(work, "overlay-shm"), mockLog: path.join(work, "mock.log"), events: path.join(work, "events")
+    socket: path.join(work, "overlay.sock"), shm: path.join(work, "overlay-shm"), mockLog: path.join(work, "mock.log"),
+    // the helper writes settings and action files: into this directory, never into the real home
+    home: { HOME: work, XDG_CONFIG_HOME: "", XDG_RUNTIME_DIR: work, FC_VRSERVER_PORT: "1" }, events: path.join(work, "events")
 };
 const env = { ...process.env, OVERLAY_E2E: JSON.stringify(cfg), ELECTRON_DISABLE_SECURITY_WARNINGS: "1" };
 delete env.NODE_OPTIONS; delete env.ELECTRON_RUN_AS_NODE;

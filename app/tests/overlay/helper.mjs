@@ -2,10 +2,9 @@
 // Usage: node helper.mjs <dir with fc-overlay + mock libopenvr_api.so>
 import fs from "node:fs";
 import os from "node:os";
-import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { W, H, sleep, createShm, readLog, texCount, waitFor } from "./lib.mjs";
+import { W, H, sleep, readPpm, startSession, texCount, waitFor } from "./lib.mjs";
 
 const bin = path.join(path.resolve(process.argv[2]), "fc-overlay");
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "fc-ov-helper-"));
@@ -14,36 +13,8 @@ const test = (name, fn) => results.push([name, fn]);
 const assert = (c, m) => { if (!c) throw new Error("assertion failed: " + m); };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
 
-/** A listening socket (the Electron side) + a spawned helper. */
-async function session(name, { env = {}, args = [], noServer = false, shm = true } = {}) {
-    const dir = path.join(work, name);
-    fs.mkdirSync(dir);
-    const s = { dir, sock: path.join(dir, "s.sock"), shmPath: path.join(dir, "shm"), mock: path.join(dir, "mock.log"), events: path.join(dir, "events"),
-        log: path.join(dir, "helper.log"), msgs: [], conn: null, out: "" };
-    fs.writeFileSync(s.events, "");
-    s.shm = shm ? createShm(s.shmPath) : null;
-    if (!noServer) {
-        s.server = net.createServer(c => {
-            s.conn = c;
-            let buf = "";
-            c.on("data", d => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { s.msgs.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } });
-            c.on("error", () => {});
-        });
-        await new Promise(r => s.server.listen(s.sock, r));
-    }
-    s.proc = spawn(bin, ["--socket", s.sock, "--shm", s.shmPath, "--log", s.log, ...args], {
-        env: { ...process.env, OPENVR_MOCK_LOG: s.mock, OPENVR_MOCK_EVENTS: s.events, OPENVR_MOCK_TEXLOG: "1", FC_OVERLAY_DEBUG: "1", ...env }
-    });
-    s.proc.stdout.on("data", d => (s.out += d));
-    s.proc.stderr.on("data", d => (s.out += d));
-    s.exited = new Promise(r => s.proc.on("close", (code, sig) => r({ code, sig })));
-    s.send = o => s.conn.write(typeof o === "string" ? o : JSON.stringify(o) + "\n");
-    s.event = line => fs.appendFileSync(s.events, line + "\n");
-    s.msg = async (pred, what, ms = 5000) => waitFor(() => s.msgs.find(pred), ms, what);
-    s.mocklog = () => readLog(s.mock);
-    s.close = async () => { try { s.conn?.destroy(); } catch {} try { s.proc.kill("SIGKILL"); } catch {} s.server?.close(); s.shm?.close(); };
-    return s;
-}
+// The menu tab alone, as with the window and the wrist buttons switched off. With them: floating.mjs
+const session = (name, o = {}) => startSession(bin, work, name, { ...o, args: ["--no-window", "--no-wrist", ...(o.args ?? [])] });
 const DASH = 4096;  // first handle of the mock's dashboard overlay is 0x1000, its thumbnail 0x1001
 
 test("startup: OpenVR overlay app, dashboard overlay 'Frame Cord', size, input method, thumbnail, hello", async () => {
@@ -274,7 +245,7 @@ test("failure paths: VR_Init fails (3), no Vulkan (5), no socket (7), bad option
     } finally { await s.close(); }
     s = await session("nosock", { noServer: true });
     try { eq((await s.exited).code, 7, "no socket exit code"); } finally { await s.close(); }
-    for (const a of [["--bogus"], ["--size", "10x10"], []]) {
+    for (const a of [["--bogus"], ["--size", "10x10"], ["--wrist", "foot"], []]) {
         const p = spawn(bin, a);
         const code = await new Promise(r => p.on("close", r));
         eq(code, 2, "bad options " + a.join(" "));
@@ -312,12 +283,6 @@ test("bad shared memory header: logged, no upload, no crash", async () => {
 const BAR = 4098;  // the call bar is created right after the dashboard overlay (4096) and its thumbnail (4097)
 const BTN_X = { mute: 64, deafen: 192, leave: 320, restart: 448 };  // button centres, image pixels (y 48 of 96, flipped: also 48)
 const rgb = c => [(c >> 16) & 255, (c >> 8) & 255, c & 255];
-function readPpm(p) {
-    const b = fs.readFileSync(p);
-    const m = /^P6\n(\d+) (\d+)\n255\n/.exec(b.toString("latin1", 0, 30));
-    const off = m[0].length;
-    return { w: +m[1], h: +m[2], at: (x, y) => [...b.subarray(off + (y * +m[1] + x) * 3, off + (y * +m[1] + x) * 3 + 3)] };
-}
 const ppmWait = async (s, pred, what) => waitFor(() => { try { const i = readPpm(s.ppm); return pred(i) ? i : null; } catch { return null; } }, 5000, what);
 const clickBar = (s, name, x = BTN_X[name], y = 48) => { s.event(`bar move ${x} ${y}`); s.event(`bar down ${x} ${y}`); s.event(`bar up ${x} ${y}`); };
 const dashSession = async (name, o = {}) => {
@@ -449,15 +414,17 @@ test("call bar: --no-bar creates no second overlay", async () => {
     } finally { await s.close(); }
 });
 
-test("call bar: buttons and states are drawn (muted/deafened red, hover, dim Leave), uploads only when something changed", async () => {
+test("call bar: buttons and states are drawn (muted/deafened marked, hover, dim Leave), uploads only when something changed", async () => {
     const s = await dashSession("barstate");
     try {
         await s.msg(m => m.t === "hello", "hello");
         const px = (i, x, y) => i.at(x, y);
-        // initial: all idle grey (0x383A40), Leave dimmed (0x2B2D31); y 10 is inside the button, above the icon
+        // the colours of strips.hpp: a button, one that is off, under the laser; ACCENT is the frame of one that is on
+        const CARD = 0x2E323C, PANEL = 0x22252D, LINE = 0x464B58, ACCENT = 0xFF9933;
+        // y 10 is inside the button, in that frame; y 16 is above the icon
         let img = await ppmWait(s, i => i.w === 512 && i.h === 96, "bar image");
-        eq([0, 1, 2, 3].map(b => px(img, BTN_X[["mute", "deafen", "leave", "restart"][b]], 10)), [rgb(0x383A40), rgb(0x383A40), rgb(0x2B2D31), rgb(0x383A40)], "idle colours");
-        eq(px(img, 3, 3), rgb(0x1E1F22), "background outside the buttons");
+        eq([0, 1, 2, 3].map(b => px(img, BTN_X[["mute", "deafen", "leave", "restart"][b]], 10)), [CARD, CARD, PANEL, CARD].map(rgb), "idle colours");
+        eq(px(img, 256, 4), rgb(0x16181E), "background outside the buttons");
         assert(Array.from({ length: 40 }, (_, i) => px(img, 40 + i, 64)).some(v => v.every(c => c > 200)), "the MUTE label is drawn in white under the icon");
         s.event("shown");  // a hidden bar is not redrawn (power): it catches up when the dashboard shows
         await s.msg(m => m.t === "visible" && m.v === 1, "visible");
@@ -467,22 +434,22 @@ test("call bar: buttons and states are drawn (muted/deafened red, hover, dim Lea
         await sleep(300);
         eq(ups(), n0, "same state: no new texture");
         s.send({ t: "bar", muted: 1, deaf: 0, call: 1 });
-        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(0xDA373C).join(), "muted button red");
-        eq([px(img, 192, 10), px(img, 320, 10)], [rgb(0x383A40), rgb(0xDA373C)], "deafen idle, leave red while in a call");
-        // the slash over the muted microphone: white pixels on the diagonal (button centre is x 64, icon centre y 38)
-        assert(px(img, 64, 38).every(v => v > 240), "slash drawn across the muted mic: " + px(img, 64, 38));
+        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(ACCENT).join(), "muted button marked");
+        eq([px(img, 192, 10), px(img, 320, 10)], [CARD, ACCENT].map(rgb), "deafen idle, leave marked while in a call");
+        // the slash over the muted microphone (button centre is x 64, icon centre y 34)
+        eq(px(img, 64, 34), rgb(ACCENT), "slash drawn across the muted mic");
         s.send({ t: "bar", muted: 1, deaf: 1, call: 1 });
-        img = await ppmWait(s, i => i.at(192, 10).join() === rgb(0xDA373C).join(), "deafened button red");
+        img = await ppmWait(s, i => i.at(192, 10).join() === rgb(ACCENT).join(), "deafened button marked");
         assert(ups() >= n0 + 2, "uploads for the two changes");
         // hover only changes the colour of that button
         s.event("bar move 448 48");
-        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x4E5058).join(), "hovered button lighter");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(LINE).join(), "hovered button lighter");
         s.event("bar down 448 48");
-        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x2B2D31).join(), "pressed button darker");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(PANEL).join(), "pressed button darker");
         s.event("bar up 448 48");
-        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(0x4E5058).join(), "released: hover colour again");
+        img = await ppmWait(s, i => i.at(448, 10).join() === rgb(LINE).join(), "released: hover colour again");
         s.send({ t: "bar", muted: 0, deaf: 0, call: 0 });
-        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(0x383A40).join() && i.at(320, 10).join() === rgb(0x2B2D31).join(), "back to idle");
+        img = await ppmWait(s, i => i.at(64, 10).join() === rgb(CARD).join() && i.at(320, 10).join() === rgb(PANEL).join(), "back to idle");
     } finally { await s.close(); }
 });
 

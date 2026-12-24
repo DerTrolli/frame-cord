@@ -7,26 +7,31 @@
 //
 //   fc-overlay --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug]
 //              [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE]
+//              [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]
 //
-// Phase 2 adds, next to the dashboard overlay:
+// Next to the tab in SteamVR's menu there are:
 //   keyboard   Electron says an editable element has focus -> ShowKeyboardForOverlay (not modal, so the
 //              panel stays usable); KeyboardCharInput / Done / Closed go back as JSON lines. The overlay
 //              also has the control bar keyboard button (VROverlayFlags_EnableControlBarKeyboard).
-//   call bar   a second overlay (512x96, bar.hpp) with Mute, Deafen, Leave call and Restart buttons,
-//              placed under the dashboard overlay while it is visible. State comes from Electron,
-//              clicks go back to it. Restart: Electron should answer "restart_ack" within the timeout
-//              (default 5 s); if it does not (hung renderer or main), the helper itself starts the
-//              launcher (--launcher, default ~/.local/bin/frame-cord) detached, which replaces the instance.
+//   call bar   buttons under the tab (640x96, strip.hpp): Mute, Deafen, Leave call, Restart, Pop out.
+//              State comes from Electron, clicks go back to it. Restart: Electron should answer "restart_ack"
+//              within the timeout (default 5 s); if it does not (hung renderer or main), the helper itself
+//              starts the launcher (--launcher, default ~/.local/bin/frame-cord) detached, which replaces the instance.
+//   window     Discord as a window in the room, also during a game, with its own bar, and the wrist
+//              buttons (floating.hpp, docs/OVERLAY-WINDOW.md). --state is where size and distance are kept
+//              (default ~/.config/frame-cord/overlay-window.conf).
 //
 // Protocol: Electron listens on the Unix socket PATH, this helper connects. Both directions are
-// JSON lines (see docs/ARCHITECTURE.md). The shared memory file layout is fixed (see HDR_* below
-// and src/main/frameOverlayCore.ts). The helper exits when the socket closes.
+// JSON lines (docs/ARCHITECTURE.md, docs/OVERLAY-WINDOW.md "Protocol"). The shared memory file layout is fixed (see
+// HDR_* below and src/main/frameOverlayCore.ts). The helper exits when the socket closes.
 // Exit codes: 0 ok (socket closed, SIGTERM, "quit", or SteamVR quit), 2 bad option, 3 VR_Init
 // failed (SteamVR not running; the helper never starts it), 4 overlay creation failed, 5 no usable Vulkan, 6 uploads stopped
-// after 10 consecutive SetOverlayTexture errors, 7 cannot connect to the socket.
+// after 10 consecutive SetOverlayTexture errors, 7 cannot connect to the socket, 8 the laser could not be switched off (laser.hpp).
 #include "../../vr-probe/src/vrconnect.hpp"
-#include "bar.hpp"
+#include "floating.hpp"
+#include "strip.hpp"
 #include "vkup.hpp"
+#include "window.hpp"
 
 #include <poll.h>
 #include <sys/mman.h>
@@ -100,6 +105,15 @@ bool jint(const std::string &s, const char *key, long &out) {
     if (end == s.c_str() + p + k.size()) return false;
     out = v;
     return true;
+}
+
+bool jfloat(const std::string &s, const char *key, float &out) {
+    const std::string k = std::string("\"") + key + "\":";
+    const size_t p = s.find(k);
+    if (p == std::string::npos) return false;
+    char *end = nullptr;
+    const float v = strtof(s.c_str() + p + k.size(), &end);
+    return end != s.c_str() + p + k.size() && (out = v, true);
 }
 
 bool jstr(const std::string &s, const char *key, std::string &out) {
@@ -329,16 +343,70 @@ bool run_launcher(const std::string &path) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-void dump_ppm(const std::string &path, const bar::Canvas &cv) {
-    FILE *f = fopen(path.c_str(), "wb");
-    if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", bar::W, bar::H);
-    for (int i = 0; i < bar::W * bar::H; i++) {
-        const uint8_t *p = &cv.px[(size_t)i * 4];
-        uint8_t rgb[3] = {p[2], p[1], p[0]};
-        fwrite(rgb, 1, 3, f);
-    }
+// ---- ending the whole program ---------------------------------------------------------------------------
+// The X on the window means all of Frame Cord. Normally the app quits itself; this is for an app that hangs.
+
+// The word after the closing bracket of /proc/PID/stat: state, parent, ...
+int parent_of(int pid) {
+    char path[64], b[512] = {};
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    const size_t n = fread(b, 1, sizeof b - 1, f);
     fclose(f);
+    const char *p = n ? strrchr(b, ')') : nullptr;
+    int parent = 0;
+    char state;
+    return p && sscanf(p + 1, " %c %d", &state, &parent) == 2 ? parent : 0;
+}
+// Is this process the launcher script? Its command line is "bash <path>" or "<path>".
+bool is_launcher(int pid, const std::string &launcher) {
+    char path[64], b[1024] = {};
+    snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+    FILE *f = pid > 1 && !launcher.empty() ? fopen(path, "r") : nullptr;
+    if (!f) return false;
+    const size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    const std::string first(b), second = first.size() + 1 < n ? std::string(b + first.size() + 1) : "";
+    return first == launcher || second == launcher;
+}
+
+struct Ending {
+    static constexpr double ANSWER = 5, LEAVE = 10, KILL = 10;  // seconds: to say quit_ack, then to be gone, then after TERM
+    bool on = false, acked = false;
+    double t0 = 0, term_t = -1;
+    void start(double t) { on = true, t0 = t; }
+    void update(double t, int app, const std::string &launcher) {
+        if (!on || app <= 1) return;
+        if (term_t < 0) {
+            if (t - t0 < (acked ? LEAVE : ANSWER)) return;
+            term_t = t;
+            const int l = parent_of(app);  // it would start the app again if only that one ended
+            const bool known = is_launcher(l, launcher);
+            logf("Frame Cord does not close by itself: ending %s", known ? "the launcher and the app" : "the app");
+            if (known) kill(l, SIGTERM);
+            kill(app, SIGTERM);
+        } else if (t - term_t > KILL) {
+            logf("the app does not react: killing it");
+            kill(app, SIGKILL);
+            term_t = t;
+        }
+    }
+};
+
+// Where SteamVR finds our action files: a directory that only this user can write to
+std::string private_dir() {
+    if (const char *r = getenv("XDG_RUNTIME_DIR"); r && *r) {
+        const std::string d = std::string(r) + "/frame-cord-overlay";
+        struct stat st;
+        if ((mkdir(d.c_str(), 0700) == 0 || errno == EEXIST) && lstat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid()) return d;
+    }
+    char t[] = "/tmp/frame-cord-overlay-XXXXXX";
+    const char *d = mkdtemp(t);
+    return d ? d : "";
+}
+void make_dirs(const std::string &file) {
+    for (size_t p = file.find('/', 1); p != std::string::npos; p = file.find('/', p + 1)) mkdir(file.substr(0, p).c_str(), 0755);
 }
 
 // ---- placing the call bar under the dashboard overlay -------------------------------------------------
@@ -346,31 +414,15 @@ void dump_ppm(const std::string &path, const bar::Canvas &cv) {
 // from four points of the dashboard overlay (GetTransformForOverlayCoordinates, tracking space). Only
 // the translations of those samples are used (their rotation convention is irrelevant): bottom centre,
 // top centre, left and right centre give "up" and "right"; the normal is right x up (toward the viewer).
-struct V3 {
-    float x, y, z;
-};
-V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
-float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-float len(V3 a) { return std::sqrt(dot(a, a)); }
-
-// Pose of the bar in tracking space; false if the four samples do not look like the dashboard plane
-// (wrong size, not perpendicular), so that a wrong coordinate convention cannot put the bar somewhere silly.
-bool bar_pose(const V3 &bottom, const V3 &top, const V3 &left, const V3 &right, float width_m, float height_m, float bar_w_m, float bar_h_m, float gap_m,
-              vr::HmdMatrix34_t &out) {
-    V3 up_v = top - bottom, right_v = right - left;
-    float hu = len(up_v), hr = len(right_v);
+// Returns false if the four samples do not look like the dashboard plane (wrong size, not perpendicular), so
+// that a wrong coordinate convention cannot put the bar somewhere silly.
+bool bar_pose(fw::V3 bottom, fw::V3 top, fw::V3 left, fw::V3 right, float width_m, float height_m, float bar_h_m, float gap_m, fw::Pose &out) {
+    const fw::V3 up = top - bottom, side = right - left;
+    const float hu = fw::len(up), hr = fw::len(side);
     if (hu < 1e-4f || hr < 1e-4f || std::fabs(hu - height_m) > 0.2f * height_m || std::fabs(hr - width_m) > 0.2f * width_m) return false;
-    V3 u = up_v * (1.0f / hu), r = right_v * (1.0f / hr);
-    if (std::fabs(dot(u, r)) > 0.1f) return false;
-    V3 n = cross(r, u);
-    V3 c = bottom - u * (gap_m + bar_h_m / 2) + n * 0.004f;
-    (void)bar_w_m;
-    const float col[3][4] = {{r.x, u.x, n.x, c.x}, {r.y, u.y, n.y, c.y}, {r.z, u.z, n.z, c.z}};
-    memcpy(out.m, col, sizeof col);
-    return true;
+    out.y = up * (1.0f / hu), out.x = side * (1.0f / hr), out.z = fw::cross(out.x, out.y);
+    out.p = bottom - out.y * (gap_m + bar_h_m / 2) + out.z * 0.004f;
+    return std::fabs(fw::dot(out.x, out.y)) <= 0.1f;
 }
 
 // ---- state ------------------------------------------------------------------------------------------
@@ -388,12 +440,16 @@ int main(int argc, char **argv) {
     std::string sock_path, shm_path, logpath;
     uint32_t W = 1280, H = 800;
     float width_m = 1.4f;
-    std::string launcher, bar_dump;
+    std::string launcher;
+    Floating::Options win;
     long restart_timeout_ms = 5000;
     float bar_gap_m = 0.14f;  // below the dashboard's own control bar
     bool want_bar = true;
     uint32_t kbd_flags = 0;  // EKeyboardFlags; Modal stays off so the panel remains usable
-    if (const char *h = getenv("HOME")) launcher = std::string(h) + "/.local/bin/frame-cord";
+    const char *home = getenv("HOME"), *config = getenv("XDG_CONFIG_HOME");
+    if (home) launcher = std::string(home) + "/.local/bin/frame-cord";
+    if ((config && *config) || home) win.state = (config && *config ? config : std::string(home) + "/.config") + "/frame-cord/overlay-window.conf";
+    if (const char *port = getenv("FC_VRSERVER_PORT")) win.port = atoi(port);  // tests
     if (const char *kf = getenv("FC_OVERLAY_KBD_FLAGS")) kbd_flags = (uint32_t)strtoul(kf, nullptr, 0);
     char def_shm[64];
     snprintf(def_shm, sizeof def_shm, "/dev/shm/frame-cord-overlay-%u", (unsigned)getuid());
@@ -409,8 +465,13 @@ int main(int argc, char **argv) {
         else if (a == "--launcher" && i + 1 < argc) launcher = argv[++i];
         else if (a == "--restart-timeout" && i + 1 < argc) restart_timeout_ms = std::max(0L, atol(argv[++i]));
         else if (a == "--bar-gap" && i + 1 < argc) bar_gap_m = (float)atof(argv[++i]);
-        else if (a == "--bar-dump" && i + 1 < argc) bar_dump = argv[++i];
+        else if (a == "--bar-dump" && i + 1 < argc) win.dump = argv[++i];
         else if (a == "--no-bar") want_bar = false;
+        else if (a == "--no-window") win.window = false;
+        else if (a == "--no-wrist") win.wrist = false;
+        else if (a == "--window-hidden") win.hidden = true;
+        else if (a == "--state" && i + 1 < argc) win.state = argv[++i];
+        else if (a == "--wrist" && i + 1 < argc && (!strcmp(argv[i + 1], "left") || !strcmp(argv[i + 1], "right"))) win.wrist_side = !strcmp(argv[++i], "right");
         else if (a == "--size" && i + 1 < argc) {
             unsigned w = 0, h = 0;
             if (sscanf(argv[++i], "%ux%u", &w, &h) != 2 || w < 64 || h < 64 || w > 4096 || h > 4096) {
@@ -420,7 +481,7 @@ int main(int argc, char **argv) {
             W = w;
             H = h;
         } else {
-            fprintf(stderr, "usage: %s --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug] [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE]\n", argv[0]);
+            fprintf(stderr, "usage: %s --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug] [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE] [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]\n", argv[0]);
             return a == "-h" || a == "--help" ? 0 : 2;
         }
     }
@@ -464,16 +525,23 @@ int main(int argc, char **argv) {
         vr::VR_Shutdown();
         return 3;
     }
-    vku::Gpu gpu;  // destroyed on every return path, i.e. after VR_Shutdown
+    win.debug = g_debug;
+    if (win.window || win.wrist) win.manifest_dir = private_dir();
+    if (win.window) make_dirs(win.state);
+    vku::Upload main_up, thumb_up;
+    Strip bar;
+    Page page([&](const char *line) { sock.send_line("%s", line); });
+    Floating floating(win, W, H);
+    vku::Gpu gpu;  // destroyed on every return path: after VR_Shutdown, and before the uploads above that it owns
     gpu.log = logf;
-    vku::Upload main_up, thumb_up, bar_up;
-    if (!vku::init_device(gpu, sys, vrcomp) || !vku::init_upload(gpu, main_up, W, H) || !vku::init_upload(gpu, thumb_up, THUMB, THUMB) ||
-        (want_bar && !vku::init_upload(gpu, bar_up, bar::W, bar::H))) {
+    auto no_vulkan = [&] {
         logf("No usable Vulkan device; cannot submit overlay textures (exit 5)");
         sock.send_line("{\"t\":\"error\",\"code\":5,\"msg\":\"no Vulkan\"}");
+        floating.stop_threads();
         vr::VR_Shutdown();
         return 5;
-    }
+    };
+    if (!vku::init_device(gpu, sys, vrcomp) || !vku::init_upload(gpu, main_up, W, H) || !vku::init_upload(gpu, thumb_up, THUMB, THUMB)) return no_vulkan();
 
     vr::VROverlayHandle_t dash = vr::k_ulOverlayHandleInvalid, thumb = vr::k_ulOverlayHandleInvalid;
     vr::EVROverlayError ce = ov->CreateDashboardOverlay("framecord.dashboard", "Frame Cord", &dash, &thumb);
@@ -503,33 +571,17 @@ int main(int argc, char **argv) {
     }
 
     // The call bar: a second, plain overlay. Failing to make it is not fatal.
-    vr::VROverlayHandle_t barh = vr::k_ulOverlayHandleInvalid;
-    bool bar_ok = false;
-    const float bar_w_m = width_m * bar::W / (float)W, bar_h_m = bar_w_m * bar::H / bar::W;
-    bool bar_made = false;  // the overlay exists and must be hidden and destroyed, even when bar_ok is false
-    if (want_bar) {
-        vr::EVROverlayError be = ov->CreateOverlay("framecord.callbar", "Frame Cord Call bar", &barh);
-        logf("call bar overlay create=%d handle=%llu", (int)be, (unsigned long long)barh);
-        if (be == vr::VROverlayError_None) {
-            bar_up.overlay = barh;
-            const vr::HmdVector2_t bscale = {{(float)bar::W, (float)bar::H}};
-            ov->SetOverlayWidthInMeters(barh, bar_w_m);
-            ov->SetOverlayInputMethod(barh, vr::VROverlayInputMethod_Mouse);
-            ov->SetOverlayMouseScale(barh, &bscale);
-            ov->SetOverlayFlag(barh, vr::VROverlayFlags_VisibleInDashboard, true);
-            ov->SetOverlayFlag(barh, vr::VROverlayFlags_MakeOverlaysInteractiveIfVisible, true);
-            ov->SetOverlayFlag(barh, vr::VROverlayFlags_EnableClickStabilization, true);
-            bar_ok = bar_made = true;
-        }
-    }
     const float dash_h_m = width_m * (float)H / (float)W;
-    bar::State bstate;
-    bar::Canvas canvas;
-    int bar_hover = -1, bar_pressed = -1;
-    bool bar_dirty = true, bar_shown = false, bar_pose_warned = false;
-    long bar_uploads = 0;
-    float bar_last_pose[12] = {};
-    bool bar_have_pose = false;
+    if (want_bar) {
+        if (!bar.create(ov, gpu, "framecord.callbar", "Frame Cord Call bar", "call bar", {strips::tab_layout(win.window), strips::tab_layout(false)}, width_m / (float)W)) return no_vulkan();
+        // Only this one may have the laser all the time: it is up only while the menu is
+        if (bar.made) ov->SetOverlayFlag(bar.handle, vr::VROverlayFlags_MakeOverlaysInteractiveIfVisible, true);
+        bar.dump = win.dump;
+    }
+    if (!floating.create(sys, ov, gpu, main_up, page, [&](const char *line) { sock.send_line("%s", line); }, since_start)) return no_vulkan();
+    if (win.window && !floating.has_window()) bar.set_layout(ov, 1);  // no Pop out without a window
+    bool bar_pose_warned = false, bar_have_pose = false;
+    fw::Pose bar_last;
     auto last_pose_check = Clock::now();
     bool kbd_open = false;
     bool restart_pending = false;
@@ -538,7 +590,15 @@ int main(int argc, char **argv) {
     Shm shm;
     Pending pend;
     bool need_full = true;  // the staging buffer does not hold a complete frame yet
-    bool visible = false;
+    bool tab = false;                             // the tab is what the menu shows now
+    bool visible = false;                         // somebody can see Discord's page: in the tab, or in the window
+    bool tab_stale = false;                       // the image is newer than what SteamVR has for the tab
+    Ending ending;
+    const auto app_pid = [&] {
+        ucred c = {};
+        socklen_t n = sizeof c;
+        return getsockopt(sock.fd, SOL_SOCKET, SO_PEERCRED, &c, &n) == 0 ? (int)c.pid : 0;
+    };
     bool gave_up = false, shm_warned = false, server_lost = false;
     int consec_errors = 0;
     long uploads = 0, torn = 0, notices = 0, last_n = 0;
@@ -546,126 +606,70 @@ int main(int argc, char **argv) {
     std::vector<double> set_ms, up_ms;
     auto last_visible_check = Clock::now();
 
-    sock.send_line("{\"t\":\"hello\",\"pid\":%d,\"w\":%u,\"h\":%u,\"dashboard\":%llu,\"bar\":%d}", (int)getpid(), W, H, (unsigned long long)dash, bar_ok ? 1 : 0);
+    sock.send_line("{\"t\":\"hello\",\"pid\":%d,\"w\":%u,\"h\":%u,\"dashboard\":%llu,\"bar\":%d,\"v\":2,\"window\":%d,\"wrist\":%d}", (int)getpid(), W, H, (unsigned long long)dash,
+                   bar.ok ? 1 : 0, floating.has_window() ? 1 : 0, floating.has_wrist() ? 1 : 0);
 
-    // ---- call bar: render + upload, pose, visibility
-    auto render_bar = [&]() {
-        bar_dirty = false;
-        bar::render(canvas, bstate, bar_hover, bar_pressed);
-        vku::write_rect(gpu, bar_up, canvas.px.data(), (size_t)bar::W * 4, 0, 0, bar::W, bar::H);
-        if (!vku::copy_rect(gpu, bar_up, 0, 0, bar::W, bar::H)) {
-            logf("call bar upload failed, no more call bar");
-            bar_ok = false;
-            if (bar_shown) ov->HideOverlay(barh);  // or it stays up, with the laser on, after the dashboard closes
-            bar_shown = false;
-            return;
-        }
-        vr::EVROverlayError err = vku::submit(ov, gpu, bar_up);
-        bar_uploads++;
-        if (err != vr::VROverlayError_None) logf("call bar SetOverlayTexture failed: %d", (int)err);
-        if (!bar_dump.empty()) dump_ppm(bar_dump, canvas);
-        if (g_debug) {
-            auto px = [&](int b) {
-                float cx, cy;
-                bar::center(b, cx, cy);
-                uint32_t v;
-                memcpy(&v, &canvas.px[((size_t)(bar::PAD + 2) * bar::W + (size_t)cx) * 4], 4);  // top edge band of the button: its background
-                return v;
-            };
-            logf("bar n=%ld muted=%d deafened=%d call=%d hover=%d pressed=%d bg=%08x,%08x,%08x,%08x", bar_uploads, bstate.muted, bstate.deafened, bstate.in_call, bar_hover,
-                 bar_pressed, px(0), px(1), px(2), px(3));
-        }
-    };
     // Returns false when the bar can't sit under the dashboard; then it stays hidden. It must
     // never be head-locked (user: stuck in peripheral vision, useless when the menu closes).
     auto place_bar = [&]() -> bool {
-        if (!bar_ok) return false;
-        auto sample = [&](float x, float y, V3 &o) {
+        auto sample = [&](float x, float y, fw::V3 &o) {
             vr::HmdVector2_t c = {{x, y}};
             vr::HmdMatrix34_t t;
             if (ov->GetTransformForOverlayCoordinates(dash, vr::TrackingUniverseStanding, c, &t) != vr::VROverlayError_None) return false;
-            o = {t.m[0][3], t.m[1][3], t.m[2][3]};
+            o = fw::from_vr(t).p;
             return true;
         };
-        V3 b, t, l, r;
-        vr::HmdMatrix34_t m;
+        fw::V3 b, t, l, r;
+        fw::Pose p;
         if (sample(W / 2.0f, 0, b) && sample(W / 2.0f, (float)H, t) && sample(0, H / 2.0f, l) && sample((float)W, H / 2.0f, r) &&
-            bar_pose(b, t, l, r, width_m, dash_h_m, bar_w_m, bar_h_m, bar_gap_m, m)) {
-            float flat[12];
-            for (int i = 0; i < 12; i++) flat[i] = m.m[i / 4][i % 4];
-            bool same = bar_have_pose;
-            for (int i = 0; i < 12 && same; i++) same = std::fabs(flat[i] - bar_last_pose[i]) < 5e-4f;
-            if (same) return true;
-            memcpy(bar_last_pose, flat, sizeof flat);
-            bar_have_pose = true;
-            ov->SetOverlayTransformAbsolute(barh, vr::TrackingUniverseStanding, &m);
+            bar_pose(b, t, l, r, width_m, dash_h_m, bar.height_m(), bar_gap_m, p)) {
+            if (bar_have_pose && fw::len(p.p - bar_last.p) + fw::len(p.x - bar_last.x) + fw::len(p.y - bar_last.y) < 5e-4f) return true;
+            bar_last = p, bar_have_pose = true;
+            const vr::HmdMatrix34_t m = fw::to_vr(p);
+            ov->SetOverlayTransformAbsolute(bar.handle, vr::TrackingUniverseStanding, &m);
             return true;
         }
-        if (!bar_pose_warned) {
-            bar_pose_warned = true;
-            logf("call bar: cannot derive the dashboard pose, bar stays hidden");
-        }
+        if (!bar_pose_warned) logf("call bar: cannot derive the dashboard pose, bar stays hidden");
+        bar_pose_warned = true;
         return false;
     };
     auto show_bar = [&](bool on) {
-        if (!bar_ok || on == bar_shown) return;
-        bar_shown = on;
-        if (on) {
-            if (!place_bar()) {
-                bar_shown = false;
-                return;
-            }
-            if (bar_dirty || !bar_up.has_texture) render_bar();
-            ov->ShowOverlay(barh);
-        } else {
-            ov->HideOverlay(barh);
-            if (bar_hover >= 0 || bar_pressed >= 0) bar_hover = bar_pressed = -1, bar_dirty = true;
-        }
+        if (bar.ok) bar.show(ov, gpu, on && place_bar(), g_debug);
     };
 
-    auto set_visible = [&](bool v, const char *why) {
-        if (v == visible) return;
-        visible = v;
+    // What the app paints for. Both can be true, or one after the other: the app must not notice a change from one to
+    // the other, so nothing is sent then, and SteamVR gets the newest image from here.
+    auto update_visible = [&]() {
+        const bool now = tab || floating.seen();
+        if (now == visible) return;
+        visible = now;
+        sock.send_line("{\"t\":\"visible\",\"v\":%d}", visible ? 1 : 0);
+    };
+    auto set_tab = [&](bool v, const char *why) {
+        if (v == tab) return;
+        tab = v;
         logf("dashboard overlay %s (%s)", v ? "visible" : "hidden", why);
-        sock.send_line("{\"t\":\"visible\",\"v\":%d}", v ? 1 : 0);
+        if (!v) page.release(Page::TAB);
+        update_visible();
         show_bar(v);
     };
-    if (bar_ok) render_bar();  // the overlay has a texture before it is ever shown
-
-    // A pending mouse move is sent just before the next other event or at the end of a poll batch
-    bool move_pending = false;
-    float move_x = 0, move_y = 0;
-    auto flush_move = [&]() {
-        if (!move_pending) return;
-        move_pending = false;
-        sock.send_line("{\"t\":\"mouse\",\"k\":\"move\",\"x\":%.1f,\"y\":%.1f,\"b\":0}", move_x, move_y);
-    };
+    if (bar.ok) bar.draw(ov, gpu, g_debug);  // the overlay has a texture before it is ever shown
 
     bool quit = false;
     auto handle_event = [&](const vr::VREvent_t &e) {
         switch (e.eventType) {
-            case vr::VREvent_MouseMove: {
-                move_pending = true;
-                move_x = e.data.mouse.x;
-                move_y = (float)H - e.data.mouse.y;  // OpenVR has the origin at the bottom left
-                break;
-            }
+            // OpenVR has the origin at the bottom left
+            case vr::VREvent_MouseMove: page.move(e.data.mouse.x, (float)H - e.data.mouse.y); break;
             case vr::VREvent_MouseButtonDown:
-            case vr::VREvent_MouseButtonUp: {
-                flush_move();
-                sock.send_line("{\"t\":\"mouse\",\"k\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"b\":%u}", e.eventType == vr::VREvent_MouseButtonDown ? "down" : "up",
-                               e.data.mouse.x, (float)H - e.data.mouse.y, e.data.mouse.button);
+            case vr::VREvent_MouseButtonUp:
+                page.button(Page::TAB, e.eventType == vr::VREvent_MouseButtonDown, e.data.mouse.x, (float)H - e.data.mouse.y, e.data.mouse.button);
                 break;
-            }
-            case vr::VREvent_ScrollSmooth:
-                flush_move();
-                sock.send_line("{\"t\":\"scroll\",\"dx\":%.3f,\"dy\":%.3f}", e.data.scroll.xdelta, e.data.scroll.ydelta);
-                break;
+            case vr::VREvent_ScrollSmooth: page.scroll(e.data.scroll.xdelta, e.data.scroll.ydelta); break;
             case vr::VREvent_OverlayShown:
-                set_visible(true, "OverlayShown");
+                set_tab(true, "OverlayShown");
                 break;
             case vr::VREvent_OverlayHidden:
-                set_visible(false, "OverlayHidden");
+                set_tab(false, "OverlayHidden");
                 break;
             case vr::VREvent_ImageFailed:
                 logf("ImageFailed");
@@ -695,43 +699,12 @@ int main(int argc, char **argv) {
     };
 
     auto bar_click = [&](int b) {
-        logf("call bar: %s clicked", bar::id_name(b));
-        sock.send_line("{\"t\":\"bar_click\",\"id\":\"%s\"}", bar::id_name(b));
-        if (b == bar::RESTART) {  // Electron must acknowledge, or we replace the instance ourselves
+        logf("call bar: %s clicked", strips::id_name(b));
+        if (b == strips::POP) return floating.menu_button();
+        sock.send_line("{\"t\":\"bar_click\",\"id\":\"%s\"}", strips::id_name(b));
+        if (b == strips::RESTART) {  // Electron must acknowledge, or we replace the instance ourselves
             restart_pending = true;
             restart_at = Clock::now();
-        }
-    };
-    auto handle_bar_event = [&](const vr::VREvent_t &e) {
-        auto set_hover = [&](int h) {
-            if (h != bar_hover) bar_hover = h, bar_dirty = true;
-        };
-        switch (e.eventType) {
-            case vr::VREvent_MouseMove:
-                set_hover(bar::hit(e.data.mouse.x, (float)bar::H - e.data.mouse.y));
-                break;
-            case vr::VREvent_MouseButtonDown:
-                if (e.data.mouse.button == vr::VRMouseButton_Left) {
-                    int h = bar::hit(e.data.mouse.x, (float)bar::H - e.data.mouse.y);
-                    set_hover(h);
-                    if (h != bar_pressed) bar_pressed = h, bar_dirty = true;
-                }
-                break;
-            case vr::VREvent_MouseButtonUp:
-                if (e.data.mouse.button == vr::VRMouseButton_Left) {
-                    int h = bar::hit(e.data.mouse.x, (float)bar::H - e.data.mouse.y);
-                    int was = bar_pressed;
-                    bar_pressed = -1;
-                    bar_dirty = true;
-                    if (was >= 0 && h == was) bar_click(h);
-                }
-                break;
-            case vr::VREvent_OverlayHidden:
-                bar_hover = bar_pressed = -1;
-                bar_dirty = true;
-                break;
-            default:
-                break;
         }
     };
 
@@ -774,7 +747,7 @@ int main(int argc, char **argv) {
                 logf("keyboard hidden");
                 return;
             }
-            if (!visible) {  // the page can focus a text box by itself, also while a game runs
+            if (!tab) {  // the page can focus a text box by itself, also while a game runs
                 logf("keyboard not shown: the dashboard tab is hidden");
                 sock.send_line("{\"t\":\"kbd_closed\"}");
                 return;
@@ -795,14 +768,20 @@ int main(int argc, char **argv) {
             jint(line, "muted", m);
             jint(line, "deaf", d);
             jint(line, "call", c);
-            bar::State ns;
-            ns.muted = m != 0;
-            ns.deafened = d != 0;
-            ns.in_call = c != 0;
-            if (!(ns == bstate)) {
-                bstate = ns;
-                bar_dirty = true;
-            }
+            strips::State ns = bar.state;
+            ns.muted = m != 0, ns.deafened = d != 0, ns.in_call = c != 0;
+            bar.set_state(ns);
+            floating.set_call(ns.muted, ns.deafened, ns.in_call);
+        } else if (t == "win") {  // what we told the app before we were started again
+            long fresh = 0, open = 0, pin = 0, lock = 0, block = 0;
+            float w = 0;
+            std::string pose;
+            jint(line, "fresh", fresh), jint(line, "open", open), jint(line, "pin", pin), jint(line, "lock", lock), jint(line, "block", block);
+            jfloat(line, "w", w), jstr(line, "pose", pose);
+            floating.restore(fresh != 0, open != 0, pin != 0, lock != 0, block != 0, w, pose);
+        } else if (t == "quit_ack") {
+            if (ending.on && !ending.acked) logf("the app is closing");
+            ending.acked = true;
         } else if (t == "restart_ack") {
             if (restart_pending) logf("restart acknowledged by Electron");
             restart_pending = false;
@@ -838,7 +817,10 @@ int main(int argc, char **argv) {
         need_full = false;
         up_ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         auto a = Clock::now();
-        vr::EVROverlayError err = vku::submit(ov, gpu, main_up);
+        // At the start neither shows it yet: the tab gets a texture before it is ever opened
+        vr::EVROverlayError err = tab || !floating.showing() ? vku::submit(ov, gpu, main_up) : vr::VROverlayError_None;
+        tab_stale = !tab && floating.showing();
+        if (floating.showing() && err == vr::VROverlayError_None) err = floating.submit();
         set_ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - a).count());
         uploads++;
         last_n = pend.n;
@@ -862,8 +844,8 @@ int main(int argc, char **argv) {
 
     auto run_t0 = Clock::now();
     while (!g_stop && !quit && !sock.closed && !gave_up) {
-        pollfd pfd = {sock.fd, (short)(sock.out.empty() ? POLLIN : POLLIN | POLLOUT), 0};
-        poll(&pfd, 1, visible ? 11 : 100);
+        pollfd pfd[2] = {{sock.fd, (short)(sock.out.empty() ? POLLIN : POLLIN | POLLOUT), 0}, {floating.wake_fd(), POLLIN, 0}};
+        poll(pfd, 2, std::min(tab ? 11 : 100, floating.wait_ms()));
         sock.flush_out();
         for (const std::string &l : sock.read_lines()) handle_line(l);
 
@@ -873,17 +855,35 @@ int main(int argc, char **argv) {
                 logf("Quit event received (SteamVR is shutting down)");
                 quit = true;
                 sys->AcknowledgeQuit_Exiting();
-            } else if (e.eventType == vr::VREvent_KeyboardClosed_Global && e.data.keyboard.overlayHandle == dash) {
+            } else if (floating.any()) floating.vr_event(e);
+            if (e.eventType == vr::VREvent_KeyboardClosed_Global && e.data.keyboard.overlayHandle == dash) {
                 kbd_open = false;
                 logf("KeyboardClosed (global)");
                 sock.send_line("{\"t\":\"kbd_closed\"}");
             }
         }
         while (ov->PollNextOverlayEvent(dash, &e, sizeof e)) handle_event(e);
-        if (bar_ok)
-            while (ov->PollNextOverlayEvent(barh, &e, sizeof e)) handle_bar_event(e);
-        flush_move();
+        if (bar.ok)
+            while (ov->PollNextOverlayEvent(bar.handle, &e, sizeof e))
+                if (const int b = bar.event(e); b != strips::NONE) bar_click(b);
+        floating.events();
+        page.flush();
         if (quit) break;
+        floating.step();
+        // The page is in use where it can be seen; with both in sight, where it was pressed last
+        if (tab != floating.showing()) page.on(tab ? Page::TAB : Page::WINDOW);
+        update_visible();
+        if (main_up.has_texture && tab && tab_stale) tab_stale = false, vku::submit(ov, gpu, main_up);
+        strips::State bs = bar.state;
+        bs.window_open = floating.state().window, bs.locked = floating.state().locked;
+        bar.set_state(bs);
+        if (floating.closing() && !ending.on) {
+            logf("closing Frame Cord");
+            restart_pending = false;
+            ending.start(since_start());
+            sock.send_line("{\"t\":\"quit_app\"}");
+        }
+        ending.update(since_start(), app_pid(), launcher);
 
         auto now = Clock::now();
         if (now - last_visible_check > std::chrono::milliseconds(500)) {  // reconcile in case an event was missed
@@ -893,14 +893,14 @@ int main(int argc, char **argv) {
                 server_lost = true;
                 break;
             }
-            set_visible(ov->IsOverlayVisible(dash), "poll");
+            set_tab(ov->IsOverlayVisible(dash), "poll");
         }
-        if (bar_ok && visible && now - last_pose_check > std::chrono::milliseconds(200)) {  // the user may move the dashboard
+        if (bar.ok && tab && now - last_pose_check > std::chrono::milliseconds(200)) {  // the user may move the dashboard
             last_pose_check = now;
-            if (bar_shown) place_bar();
+            if (bar.shown) place_bar();
             else show_bar(true);  // the pose was not known yet when the tab opened
         }
-        if (bar_ok && bar_dirty && (bar_shown || !bar_up.has_texture)) render_bar();
+        if (bar.ok && bar.shown && bar.dirty) bar.draw(ov, gpu, g_debug);
         if (restart_pending && now - restart_at > std::chrono::milliseconds(restart_timeout_ms)) {
             restart_pending = false;
             logf("Electron did not answer the restart request within %ld ms: starting the launcher %s", restart_timeout_ms, launcher.c_str());
@@ -922,13 +922,20 @@ int main(int argc, char **argv) {
         if (n) logf("SUMMARY %s ms: avg=%.3f p95=%.3f max=%.3f (%zu calls)", label, sum / n, v[std::min(n - 1, (size_t)(0.95 * n))], v[n - 1], n);
         else logf("SUMMARY %s ms: no calls", label);
     };
-    logf("SUMMARY call bar: %ld texture uploads", bar_uploads);
+    if (server_lost) floating.server_lost();
+    else floating.hide_all();  // first of all: the controllers go back to the game
+    floating.stop_threads();
+    logf("SUMMARY call bar: %ld texture uploads", bar.uploads);
+    floating.summary();
     logf("SUMMARY run %.1f s, %ld frame notices, %ld texture uploads, %ld torn copies dropped, last frame %ld (%ux%u, Vulkan %s)", wall, notices, uploads, torn, last_n,
          W, H, gpu.device_name.c_str());
     stats("SetOverlayTexture", set_ms);
     stats("GPU upload (rows + copy + fence)", up_ms);
     for (const auto &kv : err_counts) logf("SUMMARY SetOverlayTexture error %d (%s): %ld times", kv.first, ov->GetOverlayErrorNameFromEnum((vr::EVROverlayError)kv.first), kv.second);
-    if (quit) set_visible(false, "SteamVR quits");  // Electron stops painting while this waits below
+    if (quit) {  // Electron stops painting while this waits below
+        set_tab(false, "SteamVR quits");
+        if (visible) sock.send_line("{\"t\":\"visible\",\"v\":0}");
+    }
     sock.send_line("{\"t\":\"bye\"}");
 
     // Shutdown order matters (on the Frame, vrcompositor crashed reading a client's overlay
@@ -945,13 +952,14 @@ int main(int argc, char **argv) {
     }
     if (kbd_open) ov->HideKeyboard();
     ov->HideOverlay(dash);
-    if (bar_made) ov->HideOverlay(barh);
+    if (bar.made) ov->HideOverlay(bar.handle);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     ov->ClearOverlayTexture(dash);
     ov->ClearOverlayTexture(thumb);
-    if (bar_made) {
-        ov->ClearOverlayTexture(barh);
-        ov->DestroyOverlay(barh);
+    floating.destroy_all();
+    if (bar.made) {
+        ov->ClearOverlayTexture(bar.handle);
+        ov->DestroyOverlay(bar.handle);
     }
     ov->DestroyOverlay(dash);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));

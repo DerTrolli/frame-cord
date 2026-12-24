@@ -55,11 +55,11 @@ if(VR_PROBE_MOCK)
   set(GEN "${CMAKE_BINARY_DIR}/gen")
   file(MAKE_DIRECTORY "${GEN}")
   add_custom_command(
-    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc" "${GEN}/stubs_applications.inc"
+    OUTPUT "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc" "${GEN}/stubs_applications.inc" "${GEN}/stubs_models.inc"
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py"
             "${VR_PROBE_OPENVR_DIR}/openvr.h" "${GEN}"
     DEPENDS "${CMAKE_SOURCE_DIR}/mock/gen_stubs.py" "${VR_PROBE_OPENVR_DIR}/openvr.h")
-  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc" "${GEN}/stubs_applications.inc")
+  add_library(openvr_api SHARED mock/mock_openvr.cpp "${GEN}/stubs_system.inc" "${GEN}/stubs_overlay.inc" "${GEN}/stubs_compositor.inc" "${GEN}/stubs_input.inc" "${GEN}/stubs_applications.inc" "${GEN}/stubs_models.inc")
   target_include_directories(openvr_api SYSTEM PRIVATE "${VR_PROBE_OPENVR_DIR}")
   target_include_directories(openvr_api PRIVATE "${GEN}")
   set_target_properties(openvr_api PROPERTIES CXX_VISIBILITY_PRESET default)
