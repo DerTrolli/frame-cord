@@ -84,6 +84,21 @@ test("streamConstraints: pure shape", () => {
     eq(hv.streamConstraints("abc", { resolution: 0, frameRate: 60 }),
         { deviceId: { exact: "abc" }, frameRate: { ideal: 60, max: 60 } }, "0");
 });
+test("on the Frame a stream without the hardware encoder is said, once; off the Frame nothing is said", async () => {
+    const saved = window.VesktopNative, toasts = [];
+    window.Vencord = { Webpack: { Common: { showToast: t => toasts.push(t) } } };
+    try {
+        __pickerImpl = pick(HEAD);
+        await hv.getHeadsetDisplayMedia(q(720, 30));
+        eq(toasts.length, 0, "off the Frame");
+        window.VesktopNative = { ...saved, frame: { isGamescope: true } }; // no frameEncoder: probe says no
+        await hv.getHeadsetDisplayMedia(q(720, 30));
+        eq(toasts, [{ text: "Streaming without the hardware encoder. Games may stutter." }], "one toast");
+        __pickerImpl = pick(DESK);
+        await hv.getHeadsetDisplayMedia(q(720, 30));
+        eq(toasts.length, 1, "not for desktop capture");
+    } finally { window.VesktopNative = saved; delete window.Vencord; }
+});
 test("contentHint from picker is honoured", async () => {
     __pickerImpl = pick(HEAD, { contentHint: "detail" });
     const ms = await hv.getHeadsetDisplayMedia(q(480, 30));
@@ -292,10 +307,15 @@ test("installStreamStats: the timer runs only while a connection is active, and 
     b.connectionState = "closed"; await timers[2].f();
 });
 
-test("Go Live options: only 480/720 and 30/60, default 720p 30", () => {
+test("Go Live options: 480/720 and 30/60, default 720p 30; 1080p only at 30 fps", () => {
     eq([...src.FRAME_RESOLUTIONS], ["480", "720"], "resolutions");
     eq([...src.FRAME_FPS], ["30", "60"], "fps");
     eq({ ...src.DEFAULT_QUALITY }, { resolution: "720", frameRate: "30" }, "default");
+    eq([...src.streamResolutions(true, true)], ["480", "720", "1080"], "with 1080p");
+    eq(src.streamResolutionLabels(true, true), ["480p", "720p", "1080p (test)"], "labelled as a test");
+    eq(src.streamResolutionLabels(true), ["480p", "720p"], "labels without 1080p");
+    eq([...src.streamFps(true, "1080")], ["30"], "no 60 fps at 1080p");
+    eq([...src.streamFps(true, "720")], ["30", "60"], "60 fps stays a choice at 720p");
 });
 
 test("clampQuality maps every old or Discord option onto the Frame's options", () => {
@@ -308,6 +328,39 @@ test("clampQuality maps every old or Discord option onto the Frame's options", (
     eq(c(360, 15), { resolution: 480, frameRate: 30 }, "15 fps -> 30");
     eq(c(720, 5), { resolution: 720, frameRate: 30 }, "5 fps -> 30");
     eq(c(NaN, NaN), { resolution: 720, frameRate: 30 }, "garbage -> safe values");
+    const hd = (r, f) => src.clampQuality(r, f, true, true);
+    eq(hd(1080, 30), { resolution: 1080, frameRate: 30 }, "1080p30 kept where allowed");
+    eq(hd(1080, 60), { resolution: 1080, frameRate: 30 }, "1080p60 -> 1080p30");
+    eq(hd(1440, 60), { resolution: 1080, frameRate: 30 }, "more -> 1080p30");
+    eq(hd(720, 60), { resolution: 720, frameRate: 60 }, "720p60 unchanged");
+    eq(hd(0, 30), { resolution: 720, frameRate: 30 }, "source -> 720, not 1080");
+});
+
+test("1080p: only with Nitro, a hardware encoder and no failure in this run; anything unknown says no", () => {
+    const saved = window.Vencord;
+    const account = premiumType => (window.Vencord = { Webpack: { Common: { UserStore: { getCurrentUser: () => ({ premiumType }) } } } });
+    try {
+        Object.assign(src.hd, { hardware: true, failed: false, live: false });
+        for (const [type, allowed] of [[undefined, false], [null, false], [0, false], [1, true], [2, true], [3, false], [4, false], ["2", false]]) {
+            account(type);
+            eq(src.offers1080(true), allowed, "premiumType " + JSON.stringify(type));
+        }
+        account(2);
+        eq(src.offers1080(false), false, "not off the Frame (Vesktop's own options there)");
+        src.hd.hardware = false;
+        eq(src.offers1080(true), false, "no hardware encoder");
+        src.hd.hardware = true; src.hd.failed = true;
+        eq(src.offers1080(true), false, "failed once in this run");
+        src.hd.failed = false;
+        for (const broken of [undefined, {}, { Webpack: { Common: { UserStore: { getCurrentUser: () => null } } } },
+            { Webpack: { Common: { UserStore: { getCurrentUser: () => { throw new Error("not ready"); } } } } }]) {
+            window.Vencord = broken;
+            eq(src.offers1080(true), false, "store not there or throwing");
+        }
+    } finally {
+        window.Vencord = saved;
+        Object.assign(src.hd, { hardware: false, failed: false, live: false });
+    }
 });
 
 test("off the Frame: Vesktop's options, default and no clamping", () => {
@@ -318,26 +371,31 @@ test("off the Frame: Vesktop's options, default and no clamping", () => {
     eq([...src.streamResolutions(false)], ["480", "720", "1080", "1440", "2160", "0"], "resolution options");
     eq(src.streamResolutionLabels(false), ["480", "720", "1080", "1440", "2160", "Source"], "labels");
     eq([...src.streamFps(false)], ["15", "30", "60"], "fps options");
+    eq([...src.streamFps(false, "1080")], ["15", "30", "60"], "fps options at 1080p");
     eq({ ...src.defaultQuality(false) }, { resolution: "720", frameRate: "30" }, "default 720p30");
     eq([...src.streamResolutions(true)], ["480", "720"], "Frame options");
     eq([...src.streamFps(true)], ["30", "60"], "Frame fps");
     eq({ ...src.defaultQuality(true) }, { resolution: "720", frameRate: "30" }, "Frame default");
 });
-test("the old 480p30 default moves to 720p once; later or hand-made choices stay", () => {
-    const run = (q, frame = true, state = q ? { screenshareQuality: q } : {}) => { src.moveOldDefault(state, frame); return state; };
-    const s = run({ resolution: "480", frameRate: "30" });
-    eq({ ...s.screenshareQuality }, { resolution: "720", frameRate: "30" }, "480p30 moves");
-    s.screenshareQuality = { resolution: "480", frameRate: "30" };
-    src.moveOldDefault(s, true);
-    eq(s.screenshareQuality, { resolution: "480", frameRate: "30" }, "picked again afterwards: stays");
-    eq(run({ resolution: "480", frameRate: "60" }).screenshareQuality, { resolution: "480", frameRate: "60" }, "480p60 was chosen by hand");
-    eq(run({ resolution: "720", frameRate: "60" }).screenshareQuality, { resolution: "720", frameRate: "60" }, "720p60 stays");
-    const fresh = run(undefined);
-    eq(fresh.screenshareQuality, undefined, "nothing stored: nothing added");
-    fresh.screenshareQuality = { resolution: "480", frameRate: "30" };
-    src.moveOldDefault(fresh, true);
-    eq(fresh.screenshareQuality.resolution, "480", "a new user's own 480p stays");
-    eq(run({ resolution: "480", frameRate: "30" }, false), { screenshareQuality: { resolution: "480", frameRate: "30" } }, "off the Frame nothing changes");
+test("everybody starts from 720p30 once; what is picked afterwards stays", () => {
+    const q = (resolution, frameRate) => ({ resolution, frameRate });
+    for (const stored of [q("720", "60"), q("480", "30"), q("480", "60"), q("1080", "30"), q("0", "15"), undefined]) {
+        const before = { screenshareQuality: stored, other: 1 };
+        const copy = JSON.stringify(before);
+        const next = src.resetQualityOnce(before, true);
+        eq({ ...next.screenshareQuality }, q("720", "30"), "reset from " + JSON.stringify(stored));
+        eq([next.frameQuality720p30, next.frameDefault720, next.other], [true, true, 1], "both marks, the rest kept");
+        eq(JSON.stringify(before), copy, "the old state is not changed: one write, after");
+        eq(src.resetQualityOnce(next, true), null, "only once");
+        next.screenshareQuality = q("720", "60");
+        eq(src.resetQualityOnce(next, true), null, "a later choice stays");
+    }
+    eq({ ...src.resetQualityOnce({ frameDefault720: true, screenshareQuality: q("720", "60") }, true).screenshareQuality },
+        q("720", "30"), "frame.25's mark does not stand for this one");
+    eq(src.resetQualityOnce({ screenshareQuality: q("720", "60") }, false), null, "off the Frame nothing changes");
+    const next = src.resetQualityOnce({}, true);
+    next.screenshareQuality.frameRate = "60";
+    eq(src.DEFAULT_QUALITY.frameRate, "30", "the stored object is a copy of the default");
 });
 test("isFrame() follows VesktopNative.frame.isGamescope; clampQuality's default uses it", () => {
     const saved = window.VesktopNative;

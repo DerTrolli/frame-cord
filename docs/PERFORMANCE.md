@@ -109,6 +109,10 @@ ffmpeg also marks that picture as full range. Whether the Frame's encoder writes
 - framecorder records 1920x1080 on the same encoder by asking for the real size and setting a crop (`src/encoder.rs`, `set_crop`), so the hardware can do it.
 - Discord's [caps page](https://support.discord.com/hc/en-us/articles/33694251638295-Discord-Account-Caps-Server-Caps-and-More) lists 720p30 for free accounts in Go Live, 1080p60 for Nitro Basic and source quality for Nitro. (The Nitro Basic value could not be confirmed a second time on Dec 23.) Vesktop offers higher sizes to everyone. Whether Discord's servers reject them is not verified. We should offer 1080p only as far as the account allows it.
 
+**Built for 0.26.0 as "1080p (test)", not verified on a headset.** 30 fps only, Nitro and Nitro Classic only (Nitro Basic is left out because the sources disagree; one constant, `PREMIUM_TYPES_WITH_1080`). ffmpeg gets 5.0 Mbit/s (the same 0.08 bits per pixel and frame), WebRTC may send up to 6.0. The picture is padded to 1920x1088, cropped to 1080 in the H.264 header and marked level 4.0. Without a picture within 10 s the stream runs at 720p on the hardware encoder instead.
+
+To check on the headset: `tools/stream-cost.py encoder` (padded 1080p), then one stream with a viewer: picture, sharpness, game frame times, and the upload.
+
 ### Quality at the same bitrate
 
 - We send a full keyframe every second, so that new viewers and viewers who lost data recover quickly. Discord's [encoder article](https://discord.com/blog/from-blocky-to-brilliant-improving-video-quality-on-discord-go-live-on-amd-gpus) aims for one a minute and says a keyframe is 6 to 10 times as big as a normal frame. Fewer keyframes would give a visibly better picture for the same data (**expected**).
@@ -243,7 +247,7 @@ Ranked by expected benefit against effort and risk.
 
 | # | What | Benefit | Effort, risk | State |
 | --- | --- | --- | --- | --- |
-| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-frame25) | In frame.25 |
+| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-0260) | In frame.25 |
 | 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | In frame.25 |
 | 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done, the cap never shipped |
 | 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | In frame.25 |

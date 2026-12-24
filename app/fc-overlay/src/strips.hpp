@@ -1,5 +1,3 @@
-// NOT WIRED IN YET: replaces bar.hpp when the floating window is built (docs/OVERLAY-WINDOW.md, step 1).
-//
 // The button strips Frame Cord draws itself: the call bar under the dashboard tab, Pin, Block input and X at the bottom right
 // of the floating window, and the wrist buttons. All are rows of 128x96 cells drawn by software into a BGRA buffer, so they keep
 // working when Electron hangs. No OpenVR in here: shapes come from signed distance functions, the labels from
@@ -11,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace strips {
@@ -137,7 +136,7 @@ struct Canvas {
     // A label from labels.hpp, centred on cx, top at y
     void text(const char *s, float cx, int y, uint32_t c) {
         for (const labels::Label &l : labels::ALL) {
-            if (strcmp(l.text, s) != 0) continue;
+            if (std::string_view(l.text) != s) continue;
             int x0 = (int)std::lround(cx - l.w / 2.0f);
             for (int r = 0; r < labels::H; r++)
                 for (int k = 0; k < l.w; k++) {
@@ -213,7 +212,7 @@ inline const char *label(int b, const State &s) {
         case YES: return "Yes";
         case NO: return "No";
         case PIN: return s.pinned ? "Pinned" : "Pin";
-        case BLOCK: return "Block input";
+        case BLOCK: return s.blocked && s.pinned ? "Input blocked" : "Block input";
         case CLOSE: return "";  // the cross says it
     }
     return "";

@@ -1,0 +1,1985 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 02:12:08 +0000
+Subject: [PATCH] Frame Cord: floating SteamVR window, app side
+
+The setting "SteamVR window" (beta, off by default) starts the overlay
+helper for the normal flat window: its frames are copied only while the
+menu tab or the floating window can be seen. In the floating window a
+keyboard inside the page types (English and German), the menu tab keeps
+SteamVR's. After the window's X the call is left before the app quits.
+The window's state is handed to a restarted helper, and after a run that
+did not end well it stays off until switched on again. Tested against a
+mock of SteamVR, not tried in a headset.
+---
+ src/main/frame.ts                             |  24 --
+ src/main/frameOverlay.ts                      | 361 ++++++++++++++----
+ src/main/frameOverlayCore.ts                  | 155 +++++++-
+ src/main/frameOverlayGuard.ts                 | 110 ++++++
+ src/main/frameRestart.ts                      |   8 +-
+ src/main/frameWindow.ts                       | 131 +++++++
+ src/main/main.ts                              |   4 +-
+ src/main/mainWindow.ts                        |  16 +-
+ src/preload/VesktopNative.ts                  |  14 +
+ src/preload/frameOverlay.ts                   |  13 +-
+ .../components/settings/FrameWindow.tsx       | 108 ++++++
+ src/renderer/components/settings/Settings.tsx |  59 ++-
+ src/renderer/frame/overlayKeyboard.ts         |  38 +-
+ src/renderer/frame/overlayScreenKeyboard.ts   | 257 +++++++++++++
+ src/renderer/frame/settingsPage.tsx           |   5 +
+ src/renderer/frame/windowNotice.ts            |  26 ++
+ src/renderer/index.ts                         |   2 +
+ src/shared/IpcEvents.ts                       |   6 +
+ src/shared/settings.d.ts                      |   6 +
+ 19 files changed, 1187 insertions(+), 156 deletions(-)
+ create mode 100644 src/main/frameOverlayGuard.ts
+ create mode 100644 src/main/frameWindow.ts
+ create mode 100644 src/renderer/components/settings/FrameWindow.tsx
+ create mode 100644 src/renderer/frame/overlayScreenKeyboard.ts
+ create mode 100644 src/renderer/frame/windowNotice.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index dd86e9c..d92b03f 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -6,13 +6,10 @@
+ 
+ // Frame Cord main process bits that differ from upstream Vesktop.
+ 
+-import { accessSync, constants as fsConstants } from "fs";
+-
+ import { app } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { describeChildGone, summarizeGpuInfo } from "./frameLogCore";
+-import { overlayEnabled, overlayHelperPath } from "./frameOverlayCore";
+ import { handleSync } from "./utils/ipcWrappers";
+ 
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+@@ -24,26 +21,6 @@ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURR
+  */
+ export const LEAN = process.env.FRAME_CORD_LEAN ? process.env.FRAME_CORD_LEAN !== "0" : IS_GAMESCOPE;
+ 
+-/**
+- * SteamVR overlay (phase 1, opt-in): Discord is rendered offscreen into a dashboard overlay by the
+- * fc-overlay helper. Needs gamescope, FRAME_CORD_OVERLAY=1 and the helper next to the app binary
+- * (FRAME_CORD_OVERLAY_BIN overrides the path). Without those nothing changes.
+- */
+-export const OVERLAY = overlayEnabled(
+-    IS_GAMESCOPE,
+-    process.env,
+-    isExecutable(overlayHelperPath(process.env, process.execPath))
+-);
+-
+-function isExecutable(path: string) {
+-    try {
+-        accessSync(path, fsConstants.X_OK);
+-        return true;
+-    } catch {
+-        return false;
+-    }
+-}
+-
+ export const LEAN_DISABLED_FEATURES = [
+     // keeps an idle renderer process around for faster navigation (~40-80 MB)
+     "SpareRendererForSitePerProcess",
+@@ -59,7 +36,6 @@ export const LEAN_DISABLED_FEATURES = [
+ /** The renderer asks (from the preload, synchronously) whether it runs on the Frame, to keep Vesktop's behaviour elsewhere. */
+ export function registerFrameInfo() {
+     handleSync(IpcEvents.FRAME_IS_GAMESCOPE, () => IS_GAMESCOPE);
+-    handleSync(IpcEvents.FRAME_OVERLAY_IS, () => OVERLAY);
+ }
+ 
+ /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index 30d03c1..0b7d719 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -4,21 +4,21 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// SteamVR overlay (phases 1 and 2), the Electron side. Discord runs in an offscreen window; every paint is
+-// copied into a shared memory file and announced over a Unix socket to the fc-overlay helper
+-// (app/fc-overlay), which uploads it as the texture of a dashboard overlay and sends back the
+-// overlay's mouse/scroll/visibility events. Opt-in: gamescope + FRAME_CORD_OVERLAY=1 + helper present.
+-// Phase 2: the page reports focus in editable elements (the helper shows the SteamVR keyboard and sends
+-// the typed characters back), the call state (drawn on the call bar overlay), and the bar's button
+-// presses come back as mute/deafen/leave actions for the page or as a restart of the whole app.
+-// This file has no dependency on the rest of the app, so the end-to-end test loads it on its own.
++// SteamVR overlay, the Electron side. Every picture of Discord's window is copied into a shared memory file and
++// announced over a Unix socket to the fc-overlay helper (app/fc-overlay), which shows it in a tab of the SteamVR
++// menu and in a floating window, and sends back their mouse/scroll/visibility events. The window stays the normal
++// flat window (frame subscription); an offscreen one works too (paint events). The page reports focus in editable
++// elements (SteamVR's keyboard in the tab, a keyboard inside the page for the floating window) and the call state
++// (drawn on the buttons), whose presses come back as mute/deafen/leave actions or as a restart of the whole app.
++// When it is on and how it is wired into the app is in frameWindow.ts. This file has no dependency on the rest of
++// the app, so the end-to-end test loads it on its own.
+ 
+ import { ChildProcess, spawn } from "child_process";
+ import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeSync } from "fs";
+ import { createServer, Server, Socket } from "net";
+ import { homedir } from "os";
+ 
+-import { app, BrowserWindow, ipcMain, NativeImage, WebContents } from "electron";
++import { BrowserWindow, ipcMain, NativeImage, WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import {
+@@ -26,32 +26,53 @@ import {
+     barLine,
+     CallState,
+     decodeKeyHex,
+-    EditReport,
+     encodeFrameHeader,
+     encodeShmHeader,
++    Fit,
++    fitInto,
+     FRAME_HEADER_OFFSET,
+     frameLine,
++    fromOverlay,
+     HEALTHY_RUN_MS,
+     HelperMessage,
+     InputMapper,
+     isCallAction,
++    isLayout,
+     isPermanentFailure,
+-    KeyboardState,
++    KeyboardLayout,
++    KeyboardRouter,
+     keyOps,
+     LineParser,
++    MAX_KEY_TEXT,
+     OVERLAY_FPS,
+     OVERLAY_HEIGHT,
+     OVERLAY_WIDTH,
+-    overlayHelperPath,
+     overlayLauncherPath,
+-    overlayPaths,
++    PageEdit,
++    QUIT_ACK_LINE,
+     QUIT_LINE,
++    Rect,
+     RESTART_ACK_LINE,
+     shmSize,
+-    slotOffset
++    slotOffset,
++    WIN_FRESH_LINE
+ } from "./frameOverlayCore";
++import { CompositorWatch } from "./frameOverlayGuard";
+ import { runLauncher } from "./frameRestart";
+ 
++/** This many crashes of the helper without a run of HEALTHY_RUN_MS in between, and it is not started again. */
++export const MAX_CRASHES = 3;
++/** Exit codes that mean something broke: overlays could not be made, uploads stopped, the laser got stuck. */
++const CRASH_CODES = new Set([4, 6, 8]);
++/** After Yes on the window: this long for Discord to leave the call, then this long for the goodbye to go out. */
++const LEAVE_MS = 2000;
++const LINGER_MS = 500;
++/** The helper ends the launcher and the app 10 s after our answer: be gone well before. */
++const FORCE_EXIT_MS = 5000;
++const STALL_MS = 2000;
++/** A field that gets the focus this soon after a press of the laser was opened by it (a search, a dialog). */
++const LASER_MS = 1500;
++
+ // How the overlay learns that the page has handled a key, see pressKey()
+ const KEY_WAIT_MS = 500;
+ const KEY_WORLD = 1077; // any number that nobody else uses; 999 is Electron's own for preload scripts
+@@ -80,6 +101,18 @@ export interface FrameOverlayOptions {
+     /** What "Restart Frame Cord" runs (default ~/.local/bin/frame-cord, FRAME_CORD_LAUNCHER). */
+     launcher?: string;
+     log?: (msg: string) => void;
++    /** The language of the keyboard inside the page, and where a change made there is kept. */
++    layout?: () => KeyboardLayout;
++    saveLayout?: (layout: KeyboardLayout) => void;
++    /** Yes after the window's X: quit like File > Quit does. forceExit runs when that does not happen. */
++    quit?: () => void;
++    forceExit?: () => void;
++    forceExitMs?: number;
++    /** The helper crashes over and over, or SteamVR's compositor is gone: it is off now and should stay off. */
++    onTrouble?: (trouble: "helper" | "compositor") => void;
++    /** How often the compositor is looked for, and where processes are listed (tests). */
++    watchMs?: number;
++    procDir?: string;
+ }
+ 
+ export interface OverlayStatus {
+@@ -93,6 +126,9 @@ export interface OverlayStatus {
+     gaveUp: boolean;
+     keyboardOpen: boolean;
+     restarts: number;
++    surface: "tab" | "win";
++    /** The keyboard inside the page is open. */
++    panel: boolean;
+ }
+ 
+ export class FrameOverlay {
+@@ -112,22 +148,51 @@ export class FrameOverlay {
+     private counter = 0;
+     private connected = false; // got "hello" from the current helper
+     private visible = false;
+-    private painting = true; // OSR windows start out painting
++    private painting: boolean;
++    private readonly offscreen: boolean;
+     private firstFrameSent = false;
++    private fit: Fit | null = null;
++    private canvas: Buffer | null = null;
++    private lastFrameAt = 0;
++    private held: { dirty: Rect; image: NativeImage } | null = null;
++    private heldTimer: NodeJS.Timeout | null = null;
++    private stallTimer: NodeJS.Timeout | null = null;
++    private stallWarned = false;
++    private loaded = false; // before the first page is there, no picture is no fault
++    private laserAt = -Infinity; // the laser's last press or release
++    private winLine: string | null = null; // the helper's last word about the window, for the next helper
++    private crashes = 0;
++    private watchTimer: NodeJS.Timeout | null = null;
++    private readonly compositor: CompositorWatch;
++    private quitting = false;
++    private panelSent = false;
+     private sizeWarned = false;
+     private repaintTimers: NodeJS.Timeout[] = [];
+     private starts = 0;
+     private framesSent = 0;
+     private framesSkipped = 0;
+     private gaveUp = false;
+-    private readonly keyboard = new KeyboardState();
++    private readonly keyboard = new KeyboardRouter();
+     private callState: CallState = { muted: false, deafened: false, inCall: false };
+     private restarts = 0;
+     private typing: Promise<void> = Promise.resolve();
+     private ipcOn = false;
+-    private readonly onEdit = (e: Electron.IpcMainEvent, r: EditReport) => {
++    private readonly onEdit = (e: Electron.IpcMainEvent, r: PageEdit) => {
+         if (!this.fromPage(e) || !r || typeof r !== "object") return;
+-        this.send(this.keyboard.report({ editing: !!r.editing, multi: !!r.multi, max: r.max, desc: r.desc }));
++        const { max, desc } = r;
++        const report = { editing: !!r.editing, multi: !!r.multi, max, desc, press: !!r.press };
++        this.send(this.keyboard.report(report, Date.now() - this.laserAt < LASER_MS));
++        this.syncPanel(true);
++    };
++    private readonly onPanel = (e: Electron.IpcMainEvent, a: { k?: unknown; v?: unknown }) => {
++        if (!this.fromPage(e) || !a || typeof a !== "object") return;
++        const { k, v } = a;
++        if (k === "type") {
++            if (this.keyboard.panel && typeof v === "string" && v && v.length <= MAX_KEY_TEXT) this.typeText(v);
++        } else if (k === "hide") {
++            this.keyboard.panel = false;
++            this.syncPanel();
++        } else if (k === "layout" && isLayout(v)) this.o.saveLayout?.(v);
+     };
+     private readonly onCallState = (e: Electron.IpcMainEvent, s: CallState) => {
+         if (!this.fromPage(e) || !s || typeof s !== "object") return;
+@@ -137,6 +202,13 @@ export class FrameOverlay {
+         this.send(barLine(next));
+     };
+     private readonly onPaint = (_e: unknown, dirty: Electron.Rectangle, image: NativeImage) => this.paint(dirty, image);
++    // a new document has no keyboard open, and a new renderer process would not be watched any more
++    private readonly onLoaded = () => {
++        this.panelSent = false;
++        this.keyboard.panel = false;
++        this.loaded = true;
++        if (!this.offscreen && this.painting) this.resubscribe();
++    };
+ 
+     constructor(
+         private readonly wc: WebContents,
+@@ -147,6 +219,9 @@ export class FrameOverlay {
+         this.fps = o.fps ?? OVERLAY_FPS;
+         this.log = o.log ?? (m => console.log("[FrameCord] overlay:", m));
+         this.input = new InputMapper(Date.now, o.scrollPx);
++        this.offscreen = wc.isOffscreen();
++        this.painting = this.offscreen; // offscreen windows start out painting, a frame subscription does not exist yet
++        this.compositor = new CompositorWatch(o.procDir);
+     }
+ 
+     status(): OverlayStatus {
+@@ -160,7 +235,9 @@ export class FrameOverlay {
+             starts: this.starts,
+             gaveUp: this.gaveUp,
+             keyboardOpen: this.keyboard.isOpen(),
+-            restarts: this.restarts
++            restarts: this.restarts,
++            surface: this.keyboard.getSurface(),
++            panel: this.keyboard.panel
+         };
+     }
+ 
+@@ -182,9 +259,15 @@ export class FrameOverlay {
+         } catch {}
+ 
+         this.registerIpc();
+-        this.wc.on("paint", this.onPaint as any);
+-        this.wc.setFrameRate(this.fps);
++        this.loaded = !!this.wc.getURL() && !this.wc.isLoadingMainFrame();
++        this.wc.on("did-finish-load", this.onLoaded);
++        if (this.offscreen) {
++            this.wc.on("paint", this.onPaint as any);
++            this.wc.setFrameRate(this.fps);
++        }
+         this.setPainting(false); // nobody to show it to until the helper says hello
++        this.watchTimer = setInterval(() => this.watchCompositor(), this.o.watchMs ?? 5000);
++        this.watchTimer.unref?.();
+         this.spawnHelper();
+     }
+ 
+@@ -197,8 +280,14 @@ export class FrameOverlay {
+         if (this.restartTimer) clearTimeout(this.restartTimer);
+         this.restartTimer = null;
+         for (const t of this.repaintTimers) clearTimeout(t);
++        if (this.watchTimer) clearInterval(this.watchTimer);
++        this.watchTimer = null;
+         try {
+             this.wc.removeListener("paint", this.onPaint as any);
++            this.wc.removeListener("did-finish-load", this.onLoaded);
++            if (!this.offscreen) this.setPainting(false);
++            this.keyboard.panel = false;
++            this.syncPanel();
+         } catch {}
+         this.unregisterIpc();
+         try {
+@@ -238,7 +327,7 @@ export class FrameOverlay {
+             this.conn?.destroy();
+         } catch {}
+         // leave the page painting normally in case the window outlives us
+-        this.setPainting(true);
++        if (this.offscreen) this.setPainting(true);
+     }
+ 
+     // ---- page <-> overlay (keyboard, call bar) -----------------------------------------------
+@@ -252,6 +341,7 @@ export class FrameOverlay {
+         this.ipcOn = true;
+         ipcMain.on(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
+         ipcMain.on(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
++        ipcMain.on(IpcEvents.FRAME_OVERLAY_PANEL_ACTION, this.onPanel);
+     }
+ 
+     private unregisterIpc() {
+@@ -259,6 +349,20 @@ export class FrameOverlay {
+         this.ipcOn = false;
+         ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_EDIT, this.onEdit);
+         ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_CALL_STATE, this.onCallState);
++        ipcMain.removeListener(IpcEvents.FRAME_OVERLAY_PANEL_ACTION, this.onPanel);
++    }
++
++    /** Opens or closes the keyboard inside the page. again: also when we think the page knows already. */
++    private syncPanel(again = false) {
++        const open = this.keyboard.panel;
++        if (open === this.panelSent && !(again && open)) return;
++        if (open !== this.panelSent) this.log(`keyboard in the page ${open ? "opened" : "closed"}`);
++        this.panelSent = open;
++        try {
++            this.wc.send(IpcEvents.FRAME_OVERLAY_PANEL, { open, layout: this.o.layout?.() ?? "en" });
++        } catch (e) {
++            this.log(`keyboard: cannot reach the page: ${String(e)}`);
++        }
+     }
+ 
+     /** A line to the helper, if there is one connected. */
+@@ -410,10 +514,29 @@ export class FrameOverlay {
+             this.log(`helper exited (code ${code}, signal ${signal})`);
+             this.child = null;
+             this.helperGone();
+-            if (!this.stopping) this.scheduleRestart(code);
++            if (this.stopping) return;
++            if (Date.now() - this.startedAt > HEALTHY_RUN_MS) this.crashes = 0;
++            if ((code === null || CRASH_CODES.has(code)) && ++this.crashes >= MAX_CRASHES && !this.gaveUp) {
++                this.gaveUp = true;
++                this.log(`not restarting the helper (it failed ${this.crashes} times in a row)`);
++                this.o.onTrouble?.("helper");
++                return;
++            }
++            this.scheduleRestart(code);
+         });
+     }
+ 
++    private watchCompositor() {
++        if (this.gaveUp || this.stopping) return;
++        if (!this.compositor.gone()) return;
++        this.gaveUp = true;
++        this.log("SteamVR's compositor is gone while SteamVR runs: the window is switched off");
++        try {
++            this.conn?.write(QUIT_LINE);
++        } catch {}
++        this.o.onTrouble?.("compositor");
++    }
++
+     private scheduleRestart(code: number | null) {
+         if (this.stopping) return;
+         if (isPermanentFailure(code)) {
+@@ -437,6 +560,8 @@ export class FrameOverlay {
+         this.connected = false;
+         this.visible = false;
+         this.keyboard.closed();
++        this.keyboard.panel = false;
++        this.syncPanel();
+         try {
+             this.conn?.destroy();
+         } catch {}
+@@ -451,7 +576,7 @@ export class FrameOverlay {
+             } catch {}
+         }
+         this.conn = c;
+-        const parser = new LineParser(m => this.onMessage(m));
++        const parser = new LineParser((m, line) => this.onMessage(m, line));
+         c.on("data", d => parser.push(d));
+         c.on("error", () => {});
+         c.on("close", () => {
+@@ -467,26 +592,45 @@ export class FrameOverlay {
+ 
+     // ---- messages from the helper ------------------------------------------------------------
+ 
+-    private onMessage(m: HelperMessage) {
++    private onMessage(m: HelperMessage, line: string) {
+         switch (m.t) {
+             case "hello":
+                 this.connected = true;
+                 this.visible = false;
+                 this.firstFrameSent = false;
++                this.stallWarned = false;
+                 this.log(`helper ready (pid ${m.pid}, ${m.w}x${m.h})`);
++                if (m.v)
++                    this.log(`floating window: ${m.window ? "yes" : "no"}, wrist buttons: ${m.wrist ? "yes" : "no"}`);
++                this.compositor.connected();
++                // the window as the last helper left it, before anything can be shown
++                this.send(this.winLine ?? WIN_FRESH_LINE);
+                 // paint until the first frame is out so that the overlay has a texture, then wait for "visible"
+                 this.setPainting(true);
+                 this.fullRepaint();
+                 // a new helper knows nothing yet: the call state, and the keyboard if an element still has focus
+                 this.send(barLine(this.callState));
+                 this.send(this.keyboard.reset());
++                this.syncPanel();
++                break;
++            case "surface":
++                this.send(this.keyboard.setSurface(m.s === "win" ? "win" : "tab"));
++                break;
++            case "win":
++                this.winLine = line + "\n";
++                break;
++            case "bye":
++                if (m.quit) this.compositor.forget();
++                break;
++            case "quit_app":
++                this.quitApp();
+                 break;
+             case "visible":
+                 this.visible = !!m.v;
+-                this.log(`dashboard ${this.visible ? "shown" : "hidden"}`);
++                this.log(`overlay ${this.visible ? "shown" : "hidden"}`);
+                 this.setPainting(this.visible || !this.firstFrameSent);
+                 if (this.visible) {
+-                    this.focusPage();
++                    if (this.offscreen) this.focusPage(); // a flat window is focused only by presses, not in a game
+                     this.fullRepaint();
+                 }
+                 break;
+@@ -514,26 +658,58 @@ export class FrameOverlay {
+         }
+     }
+ 
++    /**
++     * Yes on the window's question: leave the call (which also ends a stream), then quit the normal way. The exit
++     * status is then 0, so the launcher does not start us again.
++     */
++    private async quitApp() {
++        if (this.quitting) return;
++        this.quitting = true;
++        this.send(QUIT_ACK_LINE); // at once: without it the helper ends us after 5 s
++        this.log("closing Frame Cord from the window");
++        const force = setTimeout(() => this.o.forceExit?.(), this.o.forceExitMs ?? FORCE_EXIT_MS);
++        force.unref?.();
++        const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
++        try {
++            const { inCall } = this.callState;
++            this.wc.send(IpcEvents.FRAME_OVERLAY_CALL_ACTION, "leave");
++            const until = Date.now() + LEAVE_MS;
++            while (this.callState.inCall && Date.now() < until) await wait(50);
++            if (this.callState.inCall) this.log("still in the call after 2 s, closing anyway");
++            if (inCall) await wait(LINGER_MS);
++        } catch (e) {
++            this.log(`leaving the call failed: ${String(e)}`);
++        }
++        this.o.quit?.();
++    }
++
+     /**
+      * After painting was stopped, Chromium's software bitmap can still be blank in the parts that
+      * did not change, so ask for complete frames a few times (now, and once the page has settled).
+      */
+     private fullRepaint() {
+         for (const t of this.repaintTimers) clearTimeout(t);
+-        this.repaintTimers = [150, 600].map(ms =>
++        // A new frame subscription starts with a complete picture, invalidate() alone brings none
++        const again = () => (this.offscreen ? this.wc.invalidate() : this.resubscribe());
++        this.repaintTimers = (this.offscreen ? [150, 600] : [600]).map(ms =>
+             setTimeout(() => {
+-                if (this.painting) this.wc.invalidate();
++                if (this.painting) again();
+             }, ms)
+         );
+         for (const t of this.repaintTimers) t.unref?.();
+-        this.wc.invalidate();
++        if (this.offscreen) this.wc.invalidate();
+     }
+ 
+     private sendInput(m: HelperMessage) {
+         try {
+             const events = this.input.map(m);
++            // the release counts too: a field that gets the focus late reports its press only then
++            if (events.length && m.t === "mouse" && m.k !== "move") this.laserAt = Date.now();
+             if (events.length && m.t === "mouse" && m.k === "down") this.focusPage();
+-            for (const e of events) this.wc.sendInputEvent(e as any);
++            for (const e of events) {
++                const at = this.fit ? fromOverlay(this.fit, e.x, e.y) : e;
++                this.wc.sendInputEvent({ ...e, x: Math.round(at.x), y: Math.round(at.y) } as any);
++            }
+         } catch (e) {
+             this.log(`input failed: ${String(e)}`);
+         }
+@@ -543,7 +719,10 @@ export class FrameOverlay {
+         if (this.painting === on) return;
+         this.painting = on;
+         try {
+-            if (on) {
++            if (!this.offscreen) {
++                if (on) this.subscribe();
++                else this.unsubscribe();
++            } else if (on) {
+                 this.wc.startPainting();
+                 this.wc.setFrameRate(this.fps);
+             } else this.wc.stopPainting();
+@@ -552,6 +731,71 @@ export class FrameOverlay {
+         }
+     }
+ 
++    // ---- frames of the flat window -----------------------------------------------------------
++
++    private subscribe() {
++        const before = this.framesSent;
++        this.wc.beginFrameSubscription(false, (image, dirty) => this.onFrame(dirty, image));
++        if (this.stallTimer) clearTimeout(this.stallTimer);
++        this.stallTimer = null;
++        if (!this.loaded) return; // onLoaded subscribes again
++        this.stallTimer = setTimeout(() => {
++            if (!this.painting || !this.connected || this.framesSent > before || this.stallWarned) return;
++            this.stallWarned = true;
++            this.log("the window delivers no frames (FRAME_CORD_OVERLAY_OFFSCREEN=1 paints it off screen instead)");
++        }, STALL_MS);
++        this.stallTimer.unref?.();
++    }
++
++    private unsubscribe() {
++        if (this.stallTimer) clearTimeout(this.stallTimer);
++        if (this.heldTimer) clearTimeout(this.heldTimer);
++        this.stallTimer = this.heldTimer = null;
++        this.held = null;
++        this.wc.endFrameSubscription();
++    }
++
++    private resubscribe() {
++        this.unsubscribe();
++        this.subscribe();
++    }
++
++    /** The screen may refresh faster than we want to copy: keep the newest picture until its turn comes. */
++    private onFrame(dirty: Electron.Rectangle, image: NativeImage) {
++        if (this.held) {
++            const a = this.held.dirty;
++            const x = Math.min(a.x, dirty.x);
++            const y = Math.min(a.y, dirty.y);
++            this.held = {
++                image,
++                dirty: {
++                    x,
++                    y,
++                    w: Math.max(a.x + a.w, dirty.x + dirty.width) - x,
++                    h: Math.max(a.y + a.h, dirty.y + dirty.height) - y
++                }
++            };
++            return;
++        }
++        const wait = this.lastFrameAt + Math.floor(1000 / this.fps) - 4 - Date.now();
++        if (wait <= 0) return this.deliver(dirty, image);
++        this.held = { image, dirty: { x: dirty.x, y: dirty.y, w: dirty.width, h: dirty.height } };
++        this.heldTimer = setTimeout(() => {
++            this.heldTimer = null;
++            const { held } = this;
++            this.held = null;
++            if (held) {
++                const { x, y, w, h } = held.dirty;
++                this.deliver({ x, y, width: w, height: h }, held.image);
++            }
++        }, wait);
++    }
++
++    private deliver(dirty: Electron.Rectangle, image: NativeImage) {
++        this.lastFrameAt = Date.now();
++        this.paint(dirty, image);
++    }
++
+     // ---- frames ------------------------------------------------------------------------------
+ 
+     private paint(dirty: Electron.Rectangle, image: NativeImage) {
+@@ -559,14 +803,27 @@ export class FrameOverlay {
+             this.framesSkipped++;
+             return;
+         }
+-        const size = image.getSize();
+-        const bitmap = image.toBitmap(); // BGRA, size.width * size.height * 4
++        let size = image.getSize();
++        if (!size.width || !size.height) return;
++        // a window that the screen made bigger or smaller is shown as a whole, with bars
++        this.fit = this.offscreen ? null : fitInto(size.width, size.height, this.w, this.h);
+         if ((size.width !== this.w || size.height !== this.h) && !this.sizeWarned) {
+             this.sizeWarned = true;
+-            this.log(
+-                `page paints ${size.width}x${size.height}, overlay is ${this.w}x${this.h}: copying the overlapping part`
+-            );
++            const how = this.fit ? "scaling it to fit" : "copying the overlapping part";
++            this.log(`page paints ${size.width}x${size.height}, overlay is ${this.w}x${this.h}: ${how}`);
+         }
++        let bitmap: Buffer; // BGRA, size.width * size.height * 4
++        if (this.fit) {
++            const { x, y, w, h } = this.fit;
++            const scaled = image.resize({ width: w, height: h, quality: "good" }).toBitmap();
++            this.canvas ??= Buffer.alloc(this.w * this.h * 4);
++            this.canvas.fill(Buffer.from([0, 0, 0, 255]));
++            for (let row = 0; row < h; row++)
++                scaled.copy(this.canvas, ((y + row) * this.w + x) * 4, row * w * 4, (row + 1) * w * 4);
++            bitmap = this.canvas;
++            size = { width: this.w, height: this.h };
++            dirty = { x: 0, y: 0, width: this.w, height: this.h };
++        } else bitmap = image.toBitmap();
+         const slot = (this.counter + 1) & 1; // the slot the helper is not reading
+         const base = slotOffset(slot, this.w, this.h);
+         try {
+@@ -596,33 +853,9 @@ export class FrameOverlay {
+         }
+         if (!this.firstFrameSent) {
+             this.firstFrameSent = true;
+-            this.setPainting(this.visible);
++            // not from inside the frame subscription's own callback
++            if (this.offscreen) this.setPainting(this.visible);
++            else setImmediate(() => !this.stopping && this.connected && this.setPainting(this.visible));
+         }
+     }
+ }
+-
+-// ---- wiring for the real app ----------------------------------------------------------------
+-
+-let instance: FrameOverlay | null = null;
+-
+-/** Starts the overlay for the main window (once). Never throws. */
+-export function startFrameOverlay(wc: WebContents) {
+-    if (instance) return;
+-    try {
+-        const paths = overlayPaths(process.env, process.getuid?.() ?? 0);
+-        const scroll = Number(process.env.FRAME_CORD_OVERLAY_SCROLL);
+-        const gap = process.env.FRAME_CORD_OVERLAY_BAR_GAP ? Number(process.env.FRAME_CORD_OVERLAY_BAR_GAP) : NaN; // metres below the dashboard
+-        const overlay = (instance = new FrameOverlay(wc, {
+-            helper: overlayHelperPath(process.env, process.execPath),
+-            socketPath: paths.socket,
+-            shmPath: paths.shm,
+-            scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined,
+-            helperArgs: Number.isFinite(gap) && gap >= 0 ? ["--bar-gap", String(gap)] : undefined
+-        }));
+-        overlay.start().catch(e => console.error("[FrameCord] overlay: start failed", e));
+-        // let the helper leave SteamVR cleanly; it finishes that on its own if we are gone first
+-        app.on("will-quit", () => overlay.stopNow());
+-    } catch (e) {
+-        console.error("[FrameCord] overlay: setup failed", e);
+-    }
+-}
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index 6a49fab..1db7647 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -4,10 +4,10 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// SteamVR overlay (phases 1 and 2), pure parts: when it is on, the shared memory layout shared with the
+-// fc-overlay helper (app/fc-overlay/src/fc-overlay.cpp, HDR_*), the JSON line protocol, the
+-// restart backoff and the mapping from overlay input to webContents.sendInputEvent. No Electron
+-// imports, so everything here is unit tested in plain Node.
++// SteamVR overlay (the menu tab and the floating window), pure parts: when it is on, the helper's options,
++// which keyboard is used, the shared memory layout shared with the fc-overlay helper (app/fc-overlay/src/fc-overlay.cpp,
++// HDR_*), the JSON line protocol, the restart backoff and the mapping from overlay input to
++// webContents.sendInputEvent. No Electron imports, so everything here is unit tested in plain Node.
+ 
+ import { join } from "path";
+ 
+@@ -15,9 +15,35 @@ export const OVERLAY_WIDTH = 1280;
+ export const OVERLAY_HEIGHT = 800;
+ export const OVERLAY_FPS = 30;
+ 
+-/** Opt-in for this phase: only in gamescope, only with FRAME_CORD_OVERLAY=1 and when the helper binary exists. */
+-export function overlayEnabled(isGamescope: boolean, env: NodeJS.ProcessEnv, helperExists: boolean) {
+-    return isGamescope && env.FRAME_CORD_OVERLAY === "1" && helperExists;
++/**
++ * Off by default. Only in gamescope and when the helper binary exists. FRAME_CORD_OVERLAY decides when it is set
++ * (1 on, anything else off); without it the setting does, unless the last run with the window ended badly
++ * (blocked, see frameOverlayGuard.ts).
++ */
++export function overlayEnabled(
++    isGamescope: boolean,
++    env: NodeJS.ProcessEnv,
++    helperExists: boolean,
++    setting = false,
++    blocked = false
++) {
++    if (!isGamescope || !helperExists) return false;
++    return env.FRAME_CORD_OVERLAY ? env.FRAME_CORD_OVERLAY === "1" : setting && !blocked;
++}
++
++export type Wrist = "left" | "right" | "off";
++const isWrist = (v: unknown): v is Wrist => v === "left" || v === "right" || v === "off";
++
++/** The helper's options for the window and the wrist buttons. The environment wins over the setting. */
++export function helperWindowArgs(env: NodeJS.ProcessEnv, wristSetting?: unknown) {
++    const args: string[] = [];
++    const wrist = [env.FRAME_CORD_OVERLAY_WRIST, wristSetting].find(isWrist);
++    if (wrist === "off") args.push("--no-wrist");
++    else if (wrist) args.push("--wrist", wrist);
++    if (env.FRAME_CORD_OVERLAY_WINDOW === "0") args.push("--window-hidden");
++    const gap = env.FRAME_CORD_OVERLAY_BAR_GAP ? Number(env.FRAME_CORD_OVERLAY_BAR_GAP) : NaN; // metres
++    if (Number.isFinite(gap) && gap >= 0) args.push("--bar-gap", String(gap));
++    return args;
+ }
+ 
+ /** fc-overlay sits next to the app binary (see app/fc-overlay/add-to-tarball.sh). */
+@@ -33,19 +59,52 @@ export function overlayPaths(env: NodeJS.ProcessEnv, uid: number) {
+     };
+ }
+ 
+-/** The window is a fixed 1280x800 offscreen page that the overlay shows (no flat window in gamescope). */
++/**
++ * With the overlay on, the window's content is exactly 1280x800, the size of the overlay's texture. It stays the
++ * normal flat window, so Frame Cord can be used as ever. offscreen (FRAME_CORD_OVERLAY_OFFSCREEN=1) is the way
++ * of the first version: no flat window, the page is painted off screen.
++ */
+ export function applyOverlayWindowOptions<
+     T extends { webPreferences?: any; width?: number; height?: number; x?: number; y?: number }
+->(options: T): T {
+-    options.webPreferences = { ...options.webPreferences, offscreen: true };
++>(options: T, offscreen: boolean): T {
+     options.width = OVERLAY_WIDTH;
+     options.height = OVERLAY_HEIGHT;
+     delete options.x;
+     delete options.y;
+-    Object.assign(options, { show: false, frame: false, resizable: false, useContentSize: true, transparent: false });
++    Object.assign(options, { frame: false, resizable: false, useContentSize: true, transparent: false });
++    if (offscreen) {
++        options.webPreferences = { ...options.webPreferences, offscreen: true };
++        Object.assign(options, { show: false });
++    }
+     return options;
+ }
+ 
++export interface Fit {
++    x: number;
++    y: number;
++    w: number;
++    h: number;
++    scale: number;
++}
++
++/**
++ * Where a page picture of another size goes in the overlay's texture: scaled as a whole, centred, with black bars.
++ * null when it can be copied as it is (the same size, or a pixel or two off).
++ */
++export function fitInto(srcW: number, srcH: number, dstW: number, dstH: number): Fit | null {
++    if (srcW <= 0 || srcH <= 0 || (Math.abs(srcW - dstW) <= 2 && Math.abs(srcH - dstH) <= 2)) return null;
++    const scale = Math.min(dstW / srcW, dstH / srcH);
++    const w = Math.max(1, Math.round(srcW * scale));
++    const h = Math.max(1, Math.round(srcH * scale));
++    return { x: Math.floor((dstW - w) / 2), y: Math.floor((dstH - h) / 2), w, h, scale };
++}
++
++/** A point of the overlay's texture as a point of the page. */
++export function fromOverlay(fit: Fit, x: number, y: number) {
++    const clamp = (v: number, size: number) => Math.min(Math.max(v / fit.scale, 0), size / fit.scale - 1);
++    return { x: clamp(x - fit.x, fit.w), y: clamp(y - fit.y, fit.h) };
++}
++
+ // ---- shared memory layout (little endian) ---------------------------------------------------------
+ 
+ export const SHM_MAGIC = "FCOV";
+@@ -99,9 +158,18 @@ export function frameLine(n: number, slot: number, r: Rect) {
+ }
+ export const QUIT_LINE = `{"t":"quit"}\n`;
+ export const RESTART_ACK_LINE = `{"t":"restart_ack"}\n`;
++export const QUIT_ACK_LINE = `{"t":"quit_ack"}\n`;
++/** The answer to "hello" when no earlier helper of this run told us about the window: open it as after a start. */
++export const WIN_FRESH_LINE = `{"t":"win","fresh":1}\n`;
++
++/** Where the page is used: the tab in the SteamVR menu, or the floating window. */
++export type Surface = "tab" | "win";
+ 
+ export type HelperMessage =
+-    | { t: "hello"; pid: number; w: number; h: number; bar?: 0 | 1 }
++    | { t: "hello"; pid: number; w: number; h: number; bar?: 0 | 1; v?: number; window?: 0 | 1; wrist?: 0 | 1 }
++    | { t: "surface"; s: Surface }
++    | { t: "win" } // the window's state: kept and sent back as it is, see FrameOverlay
++    | { t: "quit_app" }
+     | { t: "key"; h: string }
+     | { t: "kbd_done" }
+     | { t: "kbd_closed" }
+@@ -110,12 +178,12 @@ export type HelperMessage =
+     | { t: "mouse"; k: "move" | "down" | "up"; x: number; y: number; b: number }
+     | { t: "scroll"; dx: number; dy: number }
+     | { t: "error"; code: number; msg: string }
+-    | { t: "bye" };
++    | { t: "bye"; quit?: number };
+ 
+ /** Splits a byte stream into lines and parses them; bad lines are dropped. */
+ export class LineParser {
+     private buf = "";
+-    constructor(private readonly onMessage: (m: HelperMessage) => void) {}
++    constructor(private readonly onMessage: (m: HelperMessage, line: string) => void) {}
+     push(chunk: Buffer | string) {
+         this.buf += chunk.toString();
+         if (this.buf.length > 1 << 20) this.buf = ""; // a peer that never ends a line
+@@ -125,7 +193,7 @@ export class LineParser {
+             this.buf = this.buf.slice(i + 1);
+             try {
+                 const m = JSON.parse(line);
+-                if (m && typeof m.t === "string") this.onMessage(m);
++                if (m && typeof m.t === "string") this.onMessage(m, line);
+             } catch {
+                 // ignore garbage
+             }
+@@ -311,6 +379,63 @@ export class KeyboardState {
+     }
+ }
+ 
++/** An EditReport with press: the user pressed into the field (not only: the page put the focus there). */
++export type PageEdit = EditReport & { press?: boolean };
++
++/**
++ * Which keyboard serves the focused field. In the menu tab it is SteamVR's (KeyboardState). SteamVR does not draw
++ * that one while the menu is closed, so the floating window gets the keyboard inside the page: for a single line
++ * field as soon as it has the focus, for the message box only when it is pressed, because Discord focuses that by
++ * itself in every channel. Only the laser opens it: the flat window shows the same page and has Steam's keyboard.
++ * "panel" is that keyboard; report() and setSurface() return the line for the helper.
++ */
++export class KeyboardRouter {
++    private readonly sdl = new KeyboardState();
++    private surface: Surface = "tab";
++    panel = false;
++
++    /** laser: a press of the laser on the window came right before this. */
++    report(r: PageEdit, laser: boolean): string | null {
++        const { press, ...edit } = r;
++        if (edit.editing && this.surface === "win") {
++            if (laser && (press || !edit.multi)) this.panel = true;
++            return this.sdl.report({ editing: false });
++        }
++        this.panel = false;
++        return this.sdl.report(edit);
++    }
++    /** A press says where the page is used now; an open keyboard stays until the field reports again. */
++    setSurface(s: Surface): string | null {
++        if (s === this.surface) return null;
++        this.surface = s;
++        return s === "win" ? this.sdl.report({ editing: false }) : null;
++    }
++    getSurface() {
++        return this.surface;
++    }
++    /** The user closed SteamVR's keyboard, or it could not be shown. */
++    closed() {
++        this.sdl.closed();
++    }
++    /** A new helper knows nothing: it starts with the tab, and is asked again for a focused field. */
++    reset() {
++        this.surface = "tab";
++        this.panel = false;
++        return this.sdl.reset();
++    }
++    isOpen() {
++        return this.panel || this.sdl.isOpen();
++    }
++}
++
++export type KeyboardLayout = "en" | "de";
++export const isLayout = (v: unknown): v is KeyboardLayout => v === "en" || v === "de";
++/** The layout that was chosen, else German for a German system and English for every other. */
++export const keyboardLayout = (chosen: unknown, locale: string): KeyboardLayout =>
++    isLayout(chosen) ? chosen : /^de\b/i.test(locale) ? "de" : "en";
++/** The most characters one key of the page keyboard can send (an arrow is an escape sequence). */
++export const MAX_KEY_TEXT = 8;
++
+ export type KeyOp =
+     | { kind: "text"; text: string }
+     | { kind: "key"; key: "Backspace" | "Enter" | "Tab" | "Left" | "Right" | "Up" | "Down" | "Delete" };
+diff --git a/src/main/frameOverlayGuard.ts b/src/main/frameOverlayGuard.ts
+new file mode 100644
+index 0000000..8f148c0
+--- /dev/null
++++ b/src/main/frameOverlayGuard.ts
+@@ -0,0 +1,110 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Protection for the floating SteamVR window. While the helper runs, a marker file says so, and a normal quit
++// removes it. If it is still there at the next start, or a run ended with the helper crashing over and over or
++// with SteamVR's compositor gone, the window stays off until the user switches it on again. The flat window is
++// not affected, and FRAME_CORD_OVERLAY=1 starts the window all the same. No Electron imports: unit tested.
++
++import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
++import { dirname } from "path";
++
++/** unclean: no normal quit; helper: it crashed repeatedly; compositor: SteamVR's compositor was gone. */
++export type Trouble = "unclean" | "helper" | "compositor";
++
++function write(file: string, content: object) {
++    mkdirSync(dirname(file), { recursive: true });
++    writeFileSync(file + ".tmp", JSON.stringify(content) + "\n");
++    renameSync(file + ".tmp", file);
++}
++
++/** Why the window should stay off, or null. A marker that cannot be read counts as an unclean end. */
++export function readGuard(file: string): Trouble | null {
++    let content: string;
++    try {
++        content = readFileSync(file, "utf8");
++    } catch (e) {
++        return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : "unclean";
++    }
++    try {
++        const { state, reason } = JSON.parse(content);
++        if (state === "off" && (reason === "helper" || reason === "compositor")) return reason;
++    } catch {}
++    return "unclean";
++}
++
++/** The window starts: from here on, only disarmGuard() makes the run count as ended well. */
++export const armGuard = (file: string) => write(file, { state: "running" });
++/** A normal quit. A marker that says why the window is off stays. */
++export function disarmGuard(file: string) {
++    if (readGuard(file) === "unclean") rmSync(file, { force: true });
++}
++export const tripGuard = (file: string, reason: "helper" | "compositor") => write(file, { state: "off", reason });
++export const clearGuard = (file: string) => rmSync(file, { force: true });
++
++// ---- is SteamVR's compositor still there? -----------------------------------------------------------
++
++function runsAs(proc: string, pid: number, comm: string) {
++    try {
++        // "123 (name) S ..."; a zombie has crashed and is only not collected yet
++        const m = /^\d+ \((.*)\) (\S)/.exec(readFileSync(`${proc}/${pid}/stat`, "latin1"));
++        return !!m && m[1] === comm && m[2] !== "Z" && m[2] !== "X";
++    } catch {
++        return false;
++    }
++}
++
++function findProcess(proc: string, comm: string) {
++    try {
++        for (const d of readdirSync(proc)) if (/^\d+$/.test(d) && runsAs(proc, +d, comm)) return +d;
++    } catch {}
++    return 0;
++}
++
++export class CompositorWatch {
++    private compositor = 0;
++    private server = 0;
++    private misses = 0;
++    private ended = false; // SteamVR said goodbye: nothing to miss until a helper is connected again
++
++    constructor(private readonly proc = "/proc") {}
++
++    /** Remembers the compositor and the server that run now. Without both, what was known before stays. */
++    look() {
++        const compositor = findProcess(this.proc, "vrcompositor");
++        const server = findProcess(this.proc, "vrserver");
++        if (!compositor || !server) return;
++        this.compositor = compositor;
++        this.server = server;
++        this.misses = 0;
++    }
++
++    /** A helper is connected, so SteamVR runs (again). Its compositor may still be on the way. */
++    connected() {
++        this.ended = false;
++        this.look();
++    }
++
++    /** SteamVR told the helper that it quits. Its compositor may be gone well before its server. */
++    forget() {
++        this.compositor = this.server = this.misses = 0;
++        this.ended = true;
++    }
++
++    /**
++     * True when the compositor has been gone for two calls while its server lives on. A normal end of SteamVR
++     * takes both, so that does not count.
++     */
++    gone() {
++        if (!this.compositor) {
++            if (!this.ended) this.look(); // the helper can be connected before the compositor runs
++            return false;
++        }
++        const lost = !runsAs(this.proc, this.compositor, "vrcompositor") && runsAs(this.proc, this.server, "vrserver");
++        this.misses = lost ? this.misses + 1 : 0;
++        return this.misses >= 2;
++    }
++}
+diff --git a/src/main/frameRestart.ts b/src/main/frameRestart.ts
+index b50d0e8..9fac59f 100644
+--- a/src/main/frameRestart.ts
++++ b/src/main/frameRestart.ts
+@@ -4,10 +4,10 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// Restart through the launcher, for the overlay's Restart button and after an update. The launcher stops the
+-// running instance (TERM, which runs our normal quit: camera feed, ffmpeg, overlay helper) and starts the
+-// installed version. Not app.relaunch + exit(0): the launcher treats exit status 0 as "the user quit" and would
+-// not start the app again.
++// Restart through the launcher, for the Restart buttons (SteamVR window, settings) and after an update. The
++// launcher stops the running instance (TERM, which runs our normal quit: camera feed, ffmpeg, overlay helper) and
++// starts the installed version. Not app.relaunch + exit(0): the launcher treats exit status 0 as "the user quit"
++// and would not start the app again.
+ 
+ import { spawn } from "child_process";
+ 
+diff --git a/src/main/frameWindow.ts b/src/main/frameWindow.ts
+new file mode 100644
+index 0000000..fee448d
+--- /dev/null
++++ b/src/main/frameWindow.ts
+@@ -0,0 +1,131 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// The SteamVR window (beta) in the app: whether it is on, starting it for the main window, its protection after
++// a bad run, and what the settings page shows and can do. Off unless the user switched it on in the settings or
++// set FRAME_CORD_OVERLAY=1. The work itself is in frameOverlay.ts.
++
++import { accessSync, constants as fsConstants } from "fs";
++import { homedir } from "os";
++import { join } from "path";
++
++import { app, WebContents } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { DATA_DIR } from "./constants";
++import { IS_GAMESCOPE } from "./frame";
++import { FrameOverlay } from "./frameOverlay";
++import {
++    helperWindowArgs,
++    isLayout,
++    keyboardLayout,
++    overlayEnabled,
++    overlayHelperPath,
++    overlayLauncherPath,
++    overlayPaths
++} from "./frameOverlayCore";
++import { armGuard, clearGuard, disarmGuard, readGuard, tripGuard } from "./frameOverlayGuard";
++import { runLauncher } from "./frameRestart";
++import { Settings, State } from "./settings";
++import { handle, handleSync } from "./utils/ipcWrappers";
++
++const GUARD_FILE = join(DATA_DIR, "overlay-run.json");
++const helper = overlayHelperPath(process.env, process.execPath);
++const helperExists = isExecutable(helper);
++let trouble = readGuard(GUARD_FILE);
++
++/** The overlay runs in this session. Decided once: a change in the settings takes effect at the next start. */
++export const OVERLAY = overlayEnabled(
++    IS_GAMESCOPE,
++    process.env,
++    helperExists,
++    Settings.store.frameWindow === true,
++    trouble !== null
++);
++/** The way of the first version: no flat window, the page is painted off screen. */
++export const OVERLAY_OFFSCREEN = OVERLAY && process.env.FRAME_CORD_OVERLAY_OFFSCREEN === "1";
++if (OVERLAY) trouble = null;
++
++function isExecutable(path: string) {
++    try {
++        accessSync(path, fsConstants.X_OK);
++        return true;
++    } catch {
++        return false;
++    }
++}
++
++const layout = () => keyboardLayout(State.store.frameKeyboardLayout, app.getLocale());
++const log = (m: string) => console.log("[FrameCord] overlay:", m);
++
++export function registerFrameWindow() {
++    handleSync(IpcEvents.FRAME_OVERLAY_IS, () => OVERLAY);
++    handle(IpcEvents.FRAME_WINDOW_GET, () => ({
++        available: IS_GAMESCOPE && helperExists,
++        running: OVERLAY,
++        env: process.env.FRAME_CORD_OVERLAY ? (process.env.FRAME_CORD_OVERLAY === "1" ? "on" : "off") : null,
++        trouble,
++        layout: layout()
++    }));
++    handle(IpcEvents.FRAME_WINDOW_SET_LAYOUT, (_e, v: unknown) => {
++        if (isLayout(v)) State.store.frameKeyboardLayout = v;
++    });
++    handle(IpcEvents.FRAME_WINDOW_RESET, () => {
++        clearGuard(GUARD_FILE);
++        trouble = null;
++    });
++    handle(IpcEvents.FRAME_WINDOW_RESTART, () => {
++        const launcher = overlayLauncherPath(process.env, homedir());
++        log(`restart requested: running ${launcher}`);
++        runLauncher(launcher).catch(e => log(`restart: cannot run ${launcher}: ${String(e)}`));
++    });
++    if (trouble && Settings.store.frameWindow)
++        log(`off: the last run with the window did not end well (${trouble}). Switch it on again in the settings`);
++}
++
++let started = false;
++
++/** Starts the overlay for the main window (once), if it is on. Never throws. */
++export function startFrameWindow(wc: WebContents) {
++    if (!OVERLAY || started) return;
++    started = true;
++    try {
++        const paths = overlayPaths(process.env, process.getuid?.() ?? 0);
++        const scroll = Number(process.env.FRAME_CORD_OVERLAY_SCROLL);
++        const overlay = new FrameOverlay(wc, {
++            helper,
++            socketPath: paths.socket,
++            shmPath: paths.shm,
++            scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined,
++            helperArgs: helperWindowArgs(process.env, Settings.store.frameWrist),
++            log,
++            layout,
++            saveLayout: l => (State.store.frameKeyboardLayout = l),
++            quit: () => app.quit(),
++            forceExit: () => {
++                disarmGuard(GUARD_FILE);
++                app.exit(0);
++            },
++            onTrouble: t => {
++                trouble = t;
++                tripGuard(GUARD_FILE, t);
++            }
++        });
++        // before anything of SteamVR is touched: a run that does not end with disarmGuard() counts as bad
++        armGuard(GUARD_FILE);
++        overlay.start().catch(e => {
++            console.error("[FrameCord] overlay: start failed", e);
++            disarmGuard(GUARD_FILE);
++        });
++        // let the helper leave SteamVR cleanly; it finishes that on its own if we are gone first
++        app.on("will-quit", () => {
++            overlay.stopNow();
++            disarmGuard(GUARD_FILE);
++        });
++    } catch (e) {
++        console.error("[FrameCord] overlay: setup failed", e);
++    }
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 4cadfb2..f32ee8b 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -18,13 +18,14 @@ import { VESKTOP_VERSION } from "shared/vesktopVersion";
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import { LEAN, LEAN_DISABLED_FEATURES, OVERLAY, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { refreshLauncher } from "./frameLauncher";
+ import { startFrameLog } from "./frameLog";
+ import { registerFramePower } from "./framePower";
+ import { registerFrameUpdate } from "./frameUpdate";
++import { OVERLAY, registerFrameWindow } from "./frameWindow";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+ import { createWindows, isMainWindowSender, mainWin, openDeepLink } from "./mainWindow";
+@@ -37,6 +38,7 @@ import { isDeckGameMode } from "./utils/steamOS";
+ 
+ console.log(`Frame Cord v${app.getVersion()} (based on Vesktop ${VESKTOP_VERSION})`);
+ registerFrameInfo();
++registerFrameWindow();
+ 
+ // Make the Vencord files use our DATA_DIR
+ process.env.VENCORD_USER_DATA_DIR = DATA_DIR;
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 6d4d913..9d67154 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -33,11 +33,11 @@ import { createAboutWindow } from "./about";
+ import { CommandLine } from "./cli";
+ import { BrowserUserAgent, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH } from "./constants";
+ import { AppEvents } from "./events";
+-import { IS_GAMESCOPE, LEAN, OVERLAY } from "./frame";
+-import { startFrameOverlay } from "./frameOverlay";
++import { IS_GAMESCOPE, LEAN } from "./frame";
+ import { applyOverlayWindowOptions } from "./frameOverlayCore";
+ import { DISCORD_IS_THERE, FRAME_CORD_BG, revealWhen } from "./frameRevealCore";
+ import { FRAME_CORD_TITLE, frameWindowTitle } from "./frameTitle";
++import { OVERLAY, OVERLAY_OFFSCREEN, startFrameWindow } from "./frameWindow";
+ import { sendRendererCommand } from "./ipcCommands";
+ import { darwinURL } from "./main";
+ import { Settings, State, VencordSettings } from "./settings";
+@@ -405,8 +405,8 @@ function buildBrowserWindowOptions(): BrowserWindowConstructorOptions {
+ 
+     options.title = FRAME_CORD_TITLE;
+ 
+-    // Frame Cord: the SteamVR overlay shows the page, there is no flat window
+-    if (OVERLAY) applyOverlayWindowOptions(options);
++    // Frame Cord: with the SteamVR window on, our window has exactly its size
++    if (OVERLAY) applyOverlayWindowOptions(options, OVERLAY_OFFSCREEN);
+ 
+     if (process.platform === "darwin") {
+         if (!nativeTitleBar) {
+@@ -462,7 +462,7 @@ function createMainWindow() {
+     win.webContents.session.setUserAgent(BrowserUserAgent);
+     win.webContents.setUserAgent(BrowserUserAgent);
+ 
+-    if (OVERLAY) startFrameOverlay(win.webContents);
++    startFrameWindow(win.webContents);
+ 
+     // if the open-url event is fired (in index.ts) while starting up, darwinURL will be set. If not fall back to checking the process args (which Windows and Linux use for URI calling.)
+     // win.webContents.session.clearCache().then(() => {
+@@ -557,7 +557,7 @@ export async function createWindows() {
+     const startMinimized = CommandLine.values["start-minimized"];
+ 
+     let splash: BrowserWindow | undefined;
+-    if (Settings.store.enableSplashScreen && !OVERLAY) {
++    if (Settings.store.enableSplashScreen && !OVERLAY_OFFSCREEN) {
+         splash = createSplashWindow(startMinimized);
+ 
+         // SteamOS letterboxes and scales it terribly, so just full screen it
+@@ -586,8 +586,8 @@ export async function createWindows() {
+         }
+ 
+         if (isDeckGameMode) {
+-            // always use entire display
+-            mainWin!.setFullScreen(true);
++            // always use entire display (the SteamVR window needs its own size, gamescope scales it)
++            if (!OVERLAY) mainWin!.setFullScreen(true);
+ 
+             askToApplySteamLayout(mainWin);
+         }
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index a48fd8e..4aba788 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -117,6 +117,20 @@ export const VesktopNative = {
+     },
+     /** Frame Cord: the SteamVR overlay's keyboard and call bar (only active in overlay mode). */
+     frameOverlay: frameOverlayNative,
++    /** Frame Cord: the settings of the SteamVR window (beta). */
++    frameWindow: {
++        get: () =>
++            invoke<{
++                available: boolean;
++                running: boolean;
++                env: "on" | "off" | null;
++                trouble: "unclean" | "helper" | "compositor" | null;
++                layout: "en" | "de";
++            }>(IpcEvents.FRAME_WINDOW_GET),
++        setLayout: (layout: "en" | "de") => invoke<void>(IpcEvents.FRAME_WINDOW_SET_LAYOUT, layout),
++        reset: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESET),
++        restart: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESTART)
++    },
+     /** Frame Cord: power-aware Full/Lite profile (Steam Frame only). */
+     framePower: {
+         get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
+diff --git a/src/preload/frameOverlay.ts b/src/preload/frameOverlay.ts
+index ab6b7cb..62181a3 100644
+--- a/src/preload/frameOverlay.ts
++++ b/src/preload/frameOverlay.ts
+@@ -12,14 +12,23 @@ import { ipcRenderer } from "electron/renderer";
+ 
+ import { IpcEvents } from "../shared/IpcEvents";
+ 
+-export type OverlayEditReport = { editing: boolean; multi?: boolean; max?: number; desc?: string };
++export type OverlayEditReport = { editing: boolean; multi?: boolean; max?: number; desc?: string; press?: boolean };
++export type OverlayKeyboard = { open: boolean; layout: "en" | "de" };
+ export type OverlayCallState = { muted: boolean; deafened: boolean; inCall: boolean };
+ 
+ export const frameOverlayNative = {
+-    /** Whether the SteamVR overlay is on (the main process decides; false everywhere but the Frame with FRAME_CORD_OVERLAY=1). */
++    /** Whether the SteamVR overlay is on (the main process decides; false unless it was switched on, on the Frame). */
+     active: ipcRenderer.sendSync(IpcEvents.FRAME_OVERLAY_IS) === true,
+     reportEdit: (r: OverlayEditReport) => ipcRenderer.send(IpcEvents.FRAME_OVERLAY_EDIT, r),
+     reportCall: (s: OverlayCallState) => ipcRenderer.send(IpcEvents.FRAME_OVERLAY_CALL_STATE, s),
++    /** The keyboard inside the page: the main process says when it is open, the page types through it. */
++    onKeyboard: (cb: (s: OverlayKeyboard) => void) => {
++        const l = (_: unknown, s: OverlayKeyboard) => cb(s);
++        ipcRenderer.on(IpcEvents.FRAME_OVERLAY_PANEL, l);
++        return () => void ipcRenderer.off(IpcEvents.FRAME_OVERLAY_PANEL, l);
++    },
++    keyboard: (k: "type" | "hide" | "layout", v?: string) =>
++        ipcRenderer.send(IpcEvents.FRAME_OVERLAY_PANEL_ACTION, { k, v }),
+     onCallAction: (cb: (action: string) => void) => {
+         const l = (_: unknown, action: string) => cb(action);
+         ipcRenderer.on(IpcEvents.FRAME_OVERLAY_CALL_ACTION, l);
+diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
+new file mode 100644
+index 0000000..448d4f3
+--- /dev/null
++++ b/src/renderer/components/settings/FrameWindow.tsx
+@@ -0,0 +1,108 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { Button, Text } from "@vencord/types/components";
++import { Select, useEffect, useState } from "@vencord/types/webpack/common";
++
++import { SimpleErrorBoundary } from "../SimpleErrorBoundary";
++import { SettingsComponent } from "./Settings";
++import { VesktopSettingsSwitch } from "./VesktopSettingsSwitch";
++
++type Status = Awaited<ReturnType<typeof VesktopNative.frameWindow.get>>;
++
++const WHY = {
++    unclean: "The window is off because the last run with it did not end cleanly.",
++    helper: "The window is off because its helper kept crashing.",
++    compositor: "The window is off because SteamVR's compositor stopped while it was running."
++};
++
++export const FrameWindowSection: SettingsComponent = ({ settings }) => {
++    const [status, setStatus] = useState<Status | null>(null);
++    const read = () => VesktopNative.frameWindow.get().then(setStatus, () => {});
++    useEffect(() => void read(), []);
++
++    const on = settings.frameWindow === true;
++    // switching it on again also ends the pause after a bad run
++    const switchOn = async () => {
++        await VesktopNative.frameWindow.reset();
++        settings.frameWindow = true;
++        read();
++    };
++
++    if (status && !status.available) return <Text size="sm">This version of Frame Cord has no SteamVR window.</Text>;
++
++    return (
++        <SimpleErrorBoundary>
++            <VesktopSettingsSwitch
++                title="SteamVR window"
++                description="Discord in its own window in the room, also while a game runs. Not yet tried on a headset."
++                value={on}
++                onChange={v => (v ? switchOn() : (settings.frameWindow = false))}
++            />
++            {status?.env && (
++                <Text size="sm">
++                    FRAME_CORD_OVERLAY is set, so the window is {status.env} whatever this switch says.
++                </Text>
++            )}
++            {on && status?.trouble && (
++                <>
++                    <Text size="sm">{WHY[status.trouble]}</Text>
++                    <Button variant="secondary" onClick={switchOn}>
++                        Switch it on again
++                    </Button>
++                </>
++            )}
++            <Text size="sm">
++                Point at it: the trigger clicks, holding grab moves it, pulling a corner with the trigger resizes it.
++            </Text>
++            <Text size="sm">
++                Left D-pad down twice hides or shows it. When it is pinned, the same locks and unlocks it. With tracked
++                hands, touch left thumb and ring finger twice.
++            </Text>
++            <Text size="sm">Window gone? Open the SteamVR menu, then the Frame Cord tab, and press Pop out.</Text>
++
++            <Text size="sm" weight="semibold">
++                Keyboard in the window
++            </Text>
++            <Select
++                options={[
++                    { label: "English", value: "en" },
++                    { label: "Deutsch", value: "de" }
++                ]}
++                closeOnSelect={true}
++                select={v => {
++                    VesktopNative.frameWindow.setLayout(v);
++                    setStatus(s => s && { ...s, layout: v });
++                }}
++                isSelected={v => v === status?.layout}
++                serialize={s => s}
++            />
++
++            <Text size="sm" weight="semibold">
++                Wrist buttons
++            </Text>
++            <Select
++                options={[
++                    { label: "Left wrist", value: "left" },
++                    { label: "Right wrist", value: "right" },
++                    { label: "Off", value: "off" }
++                ]}
++                closeOnSelect={true}
++                select={v => (settings.frameWrist = v)}
++                isSelected={v => v === (settings.frameWrist ?? "left")}
++                serialize={s => s}
++            />
++
++            <Text size="sm">
++                In a call, raise your wrist and look at it: Mute and Full mute. The switch and the wrist take effect at
++                the next start. Restarting ends a running call.
++            </Text>
++            <Button variant="secondary" onClick={() => VesktopNative.frameWindow.restart()}>
++                Restart now
++            </Button>
++        </SimpleErrorBoundary>
++    );
++};
+diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
+index 60b0c65..cfeed03 100644
+--- a/src/renderer/components/settings/Settings.tsx
++++ b/src/renderer/components/settings/Settings.tsx
+@@ -18,7 +18,6 @@ import { isMac } from "renderer/utils";
+ import { AutoStartToggle } from "./AutoStartToggle";
+ import { DeveloperOptionsButton } from "./DeveloperOptions";
+ import { DiscordBranchPicker } from "./DiscordBranchPicker";
+-import { FramePowerSection } from "./FramePower";
+ import { FrameUpdateCard } from "./FrameUpdate";
+ import { NotificationBadgeToggle } from "./NotificationBadgeToggle";
+ import { UserAssetsButton } from "./UserAssets";
+@@ -159,44 +158,40 @@ const SettingsOptions: Record<string, Array<BooleanSetting | SettingsComponent>>
+         WebRTCIPHandlingPolicyPicker
+     ],
+ 
+-    "Frame Cord · Power": [FramePowerSection],
+-
+     "Developer Options": [DeveloperOptionsButton]
+ };
+ 
+ function SettingsSections() {
+     const Settings = useSettings();
+ 
+-    const sections = Object.entries(SettingsOptions)
+-        .filter(([title]) => isFrame() || !title.startsWith("Frame Cord"))
+-        .map(([title, settings], i, arr) => (
+-            <div key={title} className={cl("category")}>
+-                <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
+-                    {title}
+-                </Text>
+-
+-                <div className={cl("category-content")}>
+-                    {settings.map((Setting, i) => {
+-                        if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
+-
+-                        const { title, description, key, disabled, invisible } = Setting;
+-                        if (invisible?.()) return null;
+-
+-                        return (
+-                            <VesktopSettingsSwitch
+-                                title={title}
+-                                description={description}
+-                                disabled={disabled?.()}
+-                                {...getValueAndOnChange(key)}
+-                                key={key}
+-                            />
+-                        );
+-                    })}
+-                </div>
+-
+-                {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
++    const sections = Object.entries(SettingsOptions).map(([title, settings], i, arr) => (
++        <div key={title} className={cl("category")}>
++            <Text size="lg" weight="semibold" tag="h3" className={cl("category-title")}>
++                {title}
++            </Text>
++
++            <div className={cl("category-content")}>
++                {settings.map((Setting, i) => {
++                    if (typeof Setting === "function") return <Setting key={`Custom-${i}`} settings={Settings} />;
++
++                    const { title, description, key, disabled, invisible } = Setting;
++                    if (invisible?.()) return null;
++
++                    return (
++                        <VesktopSettingsSwitch
++                            title={title}
++                            description={description}
++                            disabled={disabled?.()}
++                            {...getValueAndOnChange(key)}
++                            key={key}
++                        />
++                    );
++                })}
+             </div>
+-        ));
++
++            {i < arr.length - 1 && <Divider className={cl("category-divider")} />}
++        </div>
++    ));
+ 
+     return <>{sections}</>;
+ }
+diff --git a/src/renderer/frame/overlayKeyboard.ts b/src/renderer/frame/overlayKeyboard.ts
+index e022d09..37f2b02 100644
+--- a/src/renderer/frame/overlayKeyboard.ts
++++ b/src/renderer/frame/overlayKeyboard.ts
+@@ -5,8 +5,8 @@
+  */
+ 
+ // SteamVR overlay (overlay mode only): tells the main process when an editable element gets or loses
+-// focus, so that the SteamVR keyboard can be shown for the overlay. Input elements, textareas and
+-// contenteditable elements count, which includes Discord's Slate message box. The typed characters come
++// focus and when it is pressed, so that a keyboard can be shown for the overlay. Input elements, textareas
++// and contenteditable elements count, which includes Discord's Slate message box. The typed characters come
+ // back through the main process as real key events, so nothing else is needed here.
+ 
+ export interface EditInfo {
+@@ -15,10 +15,12 @@ export interface EditInfo {
+     desc: string;
+ }
+ 
+-export type Report = (r: { editing: boolean; multi?: boolean; max?: number; desc?: string }) => void;
++export type Report = (r: { editing: boolean; multi?: boolean; max?: number; desc?: string; press?: boolean }) => void;
+ 
+ const TEXT_INPUTS = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
+ const BLUR_GRACE_MS = 150; // focus moving from one field to another is blur + focus: no keyboard flicker
++// Discord moves the focus into the message box a moment after a click on a channel
++const AFTER_CLICK_MS = 400;
+ 
+ /** What the element is, if it takes text; null otherwise. */
+ export function editableInfo(el: Element | null | undefined): EditInfo | null {
+@@ -60,11 +62,15 @@ export function installOverlayKeyboard(
+     log: (m: string) => void = m => console.warn("[FrameCord]", m)
+ ) {
+     let timer: ReturnType<typeof setTimeout> | undefined;
++    let released: ReturnType<typeof setTimeout> | undefined;
++    let settled: ReturnType<typeof setTimeout> | undefined;
++    let last: Element | null = null; // the field that was reported last
+ 
+-    const say = (el: Element | null) => {
++    const say = (el: Element | null, press = false) => {
+         try {
+             const info = editableInfo(el);
+-            report(info ? { editing: true, ...info } : { editing: false });
++            last = info ? el : null;
++            report(info ? { editing: true, ...info, ...(press ? { press } : {}) } : { editing: false });
+         } catch (e) {
+             log(`overlay keyboard: report failed: ${String(e)}`);
+         }
+@@ -81,8 +87,25 @@ export function installOverlayKeyboard(
+     const onPointer = (e: Event) => {
+         const t = e.target as Element | null;
+         if (editableInfo(t) && doc.activeElement && (doc.activeElement === t || doc.activeElement.contains(t)))
+-            say(doc.activeElement);
++            say(doc.activeElement, true);
+     };
++    // A window that does not have the desktop's focus (a game has it) gets no focus events: look after each click
++    const check = () => {
++        const a = doc.activeElement;
++        if ((editableInfo(a) ? a : null) !== last) say(a);
++    };
++    const onRelease = (e: Event) => {
++        const t = e.target as Element | null;
++        clearTimeout(released);
++        clearTimeout(settled);
++        released = setTimeout(() => {
++            const a = doc.activeElement;
++            if (editableInfo(a) && t && (a === t || a!.contains(t))) say(a, true);
++            else check();
++            settled = setTimeout(check, AFTER_CLICK_MS);
++        }, 0);
++    };
++    doc.addEventListener("pointerup", onRelease, { capture: true });
+     doc.addEventListener("focusin", onFocusIn, { capture: true });
+     doc.addEventListener("focusout", onFocusOut, { capture: true });
+     doc.addEventListener("pointerdown", onPointer, { capture: true });
+@@ -90,6 +113,9 @@ export function installOverlayKeyboard(
+     if (doc.activeElement && doc.activeElement !== doc.body) say(doc.activeElement);
+     return () => {
+         clearTimeout(timer);
++        clearTimeout(released);
++        clearTimeout(settled);
++        doc.removeEventListener("pointerup", onRelease, { capture: true });
+         doc.removeEventListener("focusin", onFocusIn, { capture: true });
+         doc.removeEventListener("focusout", onFocusOut, { capture: true });
+         doc.removeEventListener("pointerdown", onPointer, { capture: true });
+diff --git a/src/renderer/frame/overlayScreenKeyboard.ts b/src/renderer/frame/overlayScreenKeyboard.ts
+new file mode 100644
+index 0000000..645f092
+--- /dev/null
++++ b/src/renderer/frame/overlayScreenKeyboard.ts
+@@ -0,0 +1,257 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// The keyboard inside the page, for the floating SteamVR window: SteamVR does not draw its own keyboard while
++// its menu is closed. Big keys for a laser, German and English, no autocorrect. It takes the lower half of the
++// window and Discord gets the upper half. The main process says when it is open, and types what the keys send
++// into the focused field, the same way as SteamVR's keyboard. A press on a key never moves the focus and is not
++// seen by Discord.
++
++export type Lang = "en" | "de";
++
++export interface Key {
++    /** What a press types. Keys without it do something with the keyboard itself (act). */
++    text?: string;
++    act?: "shift" | "page" | "lang" | "hide";
++    label: string;
++    /** Width in key units. */
++    w?: number;
++    accent?: boolean;
++    /** Held down, it types again. */
++    repeat?: boolean;
++}
++
++const WORDS = {
++    en: { back: "Delete", space: "Space", hide: "Hide" },
++    de: { back: "Löschen", space: "Leertaste", hide: "Ausblenden" }
++};
++
++const chars = (s: string) => Array.from(s, c => ({ text: c, label: c }) as Key);
++
++// letters, and what the digit row types with Shift
++const LAYOUTS = {
++    en: { digits: "1234567890", shifted: "!@#$%^&*()", rows: ["qwertyuiop", "asdfghjkl'", "zxcvbnm,.?"] },
++    de: { digits: "1234567890ß", shifted: '!"§$%&/()=?', rows: ["qwertzuiopü", "asdfghjklöä", "yxcvbnm,.-"] }
++};
++const SYMBOLS = ["1234567890", "@#€$%&*-+=", "()[]{}<>/\\", "!?:;\"'`_~^|"];
++
++/** The five rows of one page. */
++export function keyboardRows(lang: Lang, page: "letters" | "symbols", shift: boolean): Key[][] {
++    const l = LAYOUTS[lang];
++    const back: Key = { text: "\b", label: WORDS[lang].back, w: 1.6, repeat: true };
++    const bottom: Key[] = [
++        { act: "page", label: page === "letters" ? "?123" : "ABC", w: 1.4 },
++        { act: "lang", label: lang === "en" ? "EN" : "DE", w: 1.2 },
++        { text: "\t", label: "Tab" },
++        { text: "\x1b[D", label: "←", repeat: true },
++        { text: " ", label: WORDS[lang].space, w: 3.6 },
++        { text: "\x1b[C", label: "→", repeat: true },
++        { text: "@", label: "@" },
++        { text: "\n", label: "Enter", w: 1.6, accent: true },
++        { act: "hide", label: WORDS[lang].hide, w: 1.8 }
++    ];
++    if (page === "symbols") {
++        const [first, second, third, fourth] = SYMBOLS.map(chars);
++        return [first, second, third, [...fourth, back], bottom];
++    }
++    const letters = l.rows.map(r => chars(shift ? r.toUpperCase() : r));
++    const digits = chars(shift ? l.shifted : l.digits);
++    const third: Key[] = [{ act: "shift", label: "Shift", w: 1.6, accent: shift }, ...letters[2], back];
++    return [digits, letters[0], letters[1], third, bottom];
++}
++
++// Colours of the Trolli Tools style sheet: dark, calm, one accent
++const CSS = `
++    :host { all: initial; position: fixed; left: 0; right: 0; bottom: 0; height: 50vh; z-index: 2147483647; }
++    /* no key near the window's edge: until a grab button has worked, holding there moves the window */
++    .kb { box-sizing: border-box; height: 100%; display: flex; flex-direction: column; gap: 0.5vw;
++        padding: 0.6vw 3.2vw 3.2vw;
++        background: rgb(22, 24, 30); border-top: 2px solid rgb(70, 75, 88); user-select: none; touch-action: none;
++        font: 500 2.2vw/1 Inter, "Noto Sans", sans-serif; }
++    .row { flex: 1; display: flex; gap: 0.5vw; min-height: 0; }
++    .key { flex: 1 1 0; display: flex; align-items: center; justify-content: center; min-width: 0; overflow: hidden;
++        border-radius: 0.8vw; background: rgb(46, 50, 60); color: rgb(242, 243, 246); cursor: default; }
++    .key:hover { background: rgb(70, 75, 88); }
++    .key.accent { background: rgb(255, 153, 51); color: rgb(22, 24, 30); }
++    .key.down { background: rgb(255, 153, 51); color: rgb(22, 24, 30); filter: brightness(1.15); }
++    .key.word { font-size: 1.7vw; }
++`;
++// Discord gets the upper half. The transform makes its fixed layers (menus, popouts) stay inside of it.
++const PAGE_CSS = `
++    html.fc-keyboard body { height: 50vh !important; min-height: 0 !important; overflow: hidden !important;
++        transform: translate(0, 0); }
++    html.fc-keyboard #app-mount { height: 100% !important; }
++`;
++
++const REPEAT_AFTER_MS = 500;
++const REPEAT_EVERY_MS = 80;
++/** A release that never arrives must not type for ever. */
++const REPEAT_MOST_MS = 5000;
++
++export interface ScreenKeyboardNative {
++    onKeyboard(cb: (s: { open: boolean; layout: Lang }) => void): unknown;
++    keyboard(k: "type" | "hide" | "layout", v?: string): void;
++}
++
++export function installScreenKeyboard(
++    doc: Document,
++    native: ScreenKeyboardNative,
++    log: (m: string) => void = m => console.warn("[FrameCord]", m)
++) {
++    const win = doc.defaultView!;
++    let host: HTMLElement | null = null;
++    let box: HTMLElement;
++    let rows: Key[][] = [];
++    let lang: Lang = "en";
++    let page: "letters" | "symbols" = "letters";
++    let shift = false;
++    let wanted = false;
++    let held = false; // a press on the page is not over yet
++    let down: HTMLElement | null = null;
++    let repeatTimer: ReturnType<typeof setTimeout> | undefined;
++    let repeatEnd = 0;
++
++    const release = () => {
++        clearTimeout(repeatTimer);
++        down?.classList.remove("down");
++        down = null;
++    };
++
++    function render() {
++        release();
++        rows = keyboardRows(lang, page, shift);
++        box.textContent = "";
++        rows.forEach((keys, r) => {
++            const row = box.appendChild(doc.createElement("div"));
++            row.className = "row";
++            keys.forEach((key, k) => {
++                const el = row.appendChild(doc.createElement("div"));
++                el.className = "key" + (key.accent ? " accent" : "") + (key.label.length > 1 ? " word" : "");
++                el.textContent = key.label;
++                el.style.flexGrow = String(key.w ?? 1);
++                el.dataset.at = `${r},${k}`;
++            });
++        });
++    }
++
++    function apply() {
++        if (wanted === !!host) return;
++        if (wanted) {
++            page = "letters";
++            shift = false;
++            host = doc.createElement("div");
++            host.id = "fc-keyboard";
++            const root = host.attachShadow({ mode: "open" });
++            const style = root.appendChild(doc.createElement("style"));
++            style.textContent = CSS;
++            box = root.appendChild(doc.createElement("div"));
++            box.className = "kb";
++            render();
++            const pageStyle = doc.createElement("style");
++            pageStyle.id = "fc-keyboard-page";
++            pageStyle.textContent = PAGE_CSS;
++            (doc.head ?? doc.documentElement).appendChild(pageStyle);
++            doc.documentElement.appendChild(host); // outside of body, which gets smaller
++            doc.documentElement.classList.add("fc-keyboard");
++        } else {
++            release();
++            host!.remove();
++            host = null;
++            doc.getElementById("fc-keyboard-page")?.remove();
++            doc.documentElement.classList.remove("fc-keyboard");
++        }
++        win.dispatchEvent(new Event("resize")); // Discord measures its lists again
++        if (wanted) (doc.activeElement as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
++    }
++
++    function press(key: Key, el: HTMLElement) {
++        release();
++        down = el;
++        el.classList.add("down");
++        if (key.text !== undefined) {
++            native.keyboard("type", key.text);
++            if (key.repeat) {
++                repeatEnd = Date.now() + REPEAT_MOST_MS;
++                const again = () => {
++                    if (down !== el || Date.now() > repeatEnd) return;
++                    native.keyboard("type", key.text);
++                    repeatTimer = setTimeout(again, REPEAT_EVERY_MS);
++                };
++                repeatTimer = setTimeout(again, REPEAT_AFTER_MS);
++            } else if (shift && page === "letters") {
++                shift = false;
++                render();
++            }
++        } else if (key.act === "shift") {
++            shift = !shift;
++            render();
++        } else if (key.act === "page") {
++            page = page === "letters" ? "symbols" : "letters";
++            render();
++        } else if (key.act === "lang") {
++            lang = lang === "en" ? "de" : "en";
++            native.keyboard("layout", lang);
++            render();
++        }
++        // "hide" waits for the release, so that the release does not land on what is below
++    }
++
++    // Registered on the window before Discord's own handlers: what happens on the keyboard ends here
++    const onEvent = (e: Event) => {
++        const path = e.composedPath();
++        const mine = !!host && path.includes(host);
++        const { type } = e;
++        if (!mine) {
++            if (type === "pointerdown") held = true;
++            else if (type === "pointerup" || type === "pointercancel") {
++                held = false;
++                release();
++                setTimeout(apply, 0); // after the click: the page must not move under a press
++            } else if (type === "pointermove" && down) release(); // the laser slid off the keyboard
++            return;
++        }
++        e.preventDefault(); // the focus stays in the field
++        e.stopImmediatePropagation();
++        try {
++            const el = path[0] as HTMLElement;
++            const at = el.dataset?.at?.split(",").map(Number);
++            const key = at ? rows[at[0]]?.[at[1]] : undefined;
++            if (type === "pointerdown" && key && (e as PointerEvent).button === 0) press(key, el);
++            else if (type === "pointerup" || type === "pointercancel") {
++                const hide = type === "pointerup" && key?.act === "hide" && el === down;
++                held = false;
++                release();
++                if (hide) {
++                    native.keyboard("hide");
++                    wanted = false;
++                    setTimeout(apply, 0);
++                } else setTimeout(apply, 0);
++            } else if (type === "pointermove" && down && el !== down) release(); // the laser slid off the key
++        } catch (err) {
++            log(`keyboard: ${String(err)}`);
++        }
++    };
++    const EVENTS = ["pointerdown", "pointerup", "pointercancel", "pointermove", "mousedown", "mouseup", "click"];
++    for (const t of [...EVENTS, "dblclick", "contextmenu"]) win.addEventListener(t, onEvent, { capture: true });
++
++    native.onKeyboard(s => {
++        try {
++            wanted = !!s?.open;
++            // a layout from outside counts when the keyboard opens; after that the key decides
++            if (wanted && !host && (s.layout === "de" || s.layout === "en")) lang = s.layout;
++            if (!held) apply();
++        } catch (e) {
++            log(`keyboard: cannot show it: ${String(e)}`);
++        }
++    });
++}
++
++try {
++    const n = (globalThis as any).VesktopNative?.frameOverlay;
++    if (n?.active === true) installScreenKeyboard(document, n);
++} catch (e) {
++    console.error("[FrameCord] page keyboard: setup failed", e); // never break startup
++}
+diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
+index 2d63993..34bcab5 100644
+--- a/src/renderer/frame/settingsPage.tsx
++++ b/src/renderer/frame/settingsPage.tsx
+@@ -24,6 +24,7 @@ import type { PropsWithChildren } from "react";
+ import { DeveloperOptionsButton } from "renderer/components/settings/DeveloperOptions";
+ import { DiscordBranchPicker } from "renderer/components/settings/DiscordBranchPicker";
+ import { FramePowerSection } from "renderer/components/settings/FramePower";
++import { FrameWindowSection } from "renderer/components/settings/FrameWindow";
+ import { cl } from "renderer/components/settings/Settings";
+ import { VesktopSettingsSwitch } from "renderer/components/settings/VesktopSettingsSwitch";
+ import { WebRTCIPHandlingPolicyPicker } from "renderer/components/settings/WebRTCIPHandlingPolicyPicker";
+@@ -57,6 +58,10 @@ export function FrameSettingsPage() {
+ 
+     return (
+         <>
++            <Group title="SteamVR window (beta)">
++                <FrameWindowSection settings={settings} />
++            </Group>
++
+             <Group title="Power">
+                 <FramePowerSection settings={settings} />
+             </Group>
+diff --git a/src/renderer/frame/windowNotice.ts b/src/renderer/frame/windowNotice.ts
+new file mode 100644
+index 0000000..e8b6a16
+--- /dev/null
++++ b/src/renderer/frame/windowNotice.ts
+@@ -0,0 +1,26 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// After a run that did not end well the SteamVR window stays off. Say so at the start: with only the settings
++// page saying it, the window would just be missing.
++
++import { onceReady } from "@vencord/types/webpack";
++import { Settings } from "renderer/settings";
++
++import { isFrame } from "./sources";
++import { frameToast } from "./toast";
++
++export async function tellWindowOff() {
++    if (!isFrame() || Settings.store.frameWindow !== true) return;
++    const { trouble, env } = await VesktopNative.frameWindow.get();
++    if (trouble && !env)
++        frameToast("The SteamVR window is off, because the last run did not end well. See Frame Cord Settings.");
++}
++
++// a moment later, when the launch screen is gone and Discord shows toasts
++onceReady
++    .then(() => setTimeout(() => tellWindowOff().catch(() => {}), 5000))
++    .catch(e => console.log("[FrameCord] window notice: setup failed", String(e)));
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 1e99e32..3a228be 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -11,8 +11,10 @@ import "./fixes";
+ import "./rpc";
+ import "./frame/overlayCallBar";
+ import "./frame/overlayKeyboard";
++import "./frame/overlayScreenKeyboard";
+ import "./frame/power";
+ import "./frame/update";
++import "./frame/windowNotice";
+ import "__patches__"; // auto generated by the build script
+ 
+ export * as Components from "./components";
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 8cf7ebf..f655042 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -73,6 +73,12 @@ export const enum IpcEvents {
+     FRAME_UPDATE_START = "FC_UPDATE_START",
+     FRAME_UPDATE_RESTART = "FC_UPDATE_RESTART",
+     FRAME_UPDATE_CHANGED = "FC_UPDATE_CHANGED",
++    FRAME_OVERLAY_PANEL = "FC_OVERLAY_PANEL",
++    FRAME_OVERLAY_PANEL_ACTION = "FC_OVERLAY_PANEL_ACTION",
++    FRAME_WINDOW_GET = "FC_WINDOW_GET",
++    FRAME_WINDOW_SET_LAYOUT = "FC_WINDOW_SET_LAYOUT",
++    FRAME_WINDOW_RESET = "FC_WINDOW_RESET",
++    FRAME_WINDOW_RESTART = "FC_WINDOW_RESTART",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+diff --git a/src/shared/settings.d.ts b/src/shared/settings.d.ts
+index edcd8cf..31a44f4 100644
+--- a/src/shared/settings.d.ts
++++ b/src/shared/settings.d.ts
+@@ -60,6 +60,10 @@ export interface Settings {
+ 
+     /** Frame Cord (Steam Frame only): power profile. FRAME_CORD_PROFILE overrides it. */
+     frameProfile?: "auto" | "full" | "lite";
++    /** Frame Cord (Steam Frame only): the SteamVR window (beta), off by default. FRAME_CORD_OVERLAY overrides it. */
++    frameWindow?: boolean;
++    /** Frame Cord: which wrist carries the window's buttons. FRAME_CORD_OVERLAY_WRIST overrides it. */
++    frameWrist?: "left" | "right" | "off";
+ 
+     keyBinds?: KeyBind[];
+     /** Wayland only. Whether to register our actions with the GlobalShortcuts portal */
+@@ -67,6 +71,8 @@ export interface Settings {
+ }
+ 
+ export interface State {
++    /** Frame Cord: the language of the keyboard in the SteamVR window; unset follows the system. */
++    frameKeyboardLayout?: "en" | "de";
+     maximized?: boolean;
+     minimized?: boolean;
+     windowBounds?: Rectangle;

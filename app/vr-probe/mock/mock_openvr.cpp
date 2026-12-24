@@ -33,9 +33,30 @@
 // "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error ($OPENVR_MOCK_XFORM_FAILS=<n>: only the first n calls), $OPENVR_MOCK_XFORM_UNITS=norm
 // makes it treat the coordinates as 0..1 (so that pixel coordinates give nonsense). SetOverlayTransformAbsolute and
 // SetOverlayTransformTrackedDeviceRelative log the full matrix (m=...).
+// The floating window ($OPENVR_MOCK_WORLD=1, with the events file): a head and two controllers with scripted poses, a
+// laser that behaves like SteamVR's, actions and a render model with a tip. Instead of 1 the variable can hold lines that
+// apply from the start, with a ; after each. Lines:
+//   head X Y Z [YAW [PITCH]] | head lost | head back                 degrees; yaw left, pitch up
+//   hand left|right X Y Z TX TY TZ                                  at X Y Z, its tip points at TX TY TZ
+//   hand left|right lost | hand left|right back | hand left|right gone
+//   wrist left|right X Y Z                                          held up there with the back of the hand to the head
+//   trigger left|right 0|1        presses what the laser is on. SteamVR has one laser: a press with the other hand only moves it.
+//   stick DX DY                   a scroll on what the laser is on
+//   btn left show 1, actions 0|1 as below; tips 0|1: the pose actions; model 0|1: the render models know a tip
+//   type left|right NAME          controller type
+//   menu 0|1                      1: the open menu is in front of everything, the laser is on that
+//   level N                       EDeviceActivityLevel of the headset
+//   zero X Y Z [YAW]              the tracking origin in the room. The devices stay where they are in the real room.
+//   stall MS                      the next pose call takes that long; hang MS: the next SetOverlayFlag(.., false) does
+//   win|wbar|corner|chip move|down|up X Y [button]                  events for the window's own overlays, sent as they are
+// The laser reaches an overlay when it is shown, takes the mouse, and either the dashboard is open or some shown overlay
+// has MakeOverlaysInteractiveIfVisible. "LASER on|off" is logged for that flag; "CLICK LOST" when a release finds no laser.
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
 #include <openvr.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +68,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace vr;
@@ -58,7 +80,8 @@ FILE *g_log = nullptr;
 bool g_inited = false;
 EVRApplicationType g_type = VRApplication_Other;
 
-bool hands_mode() { return getenv("OPENVR_MOCK_HANDS") != nullptr; }
+bool world_mode() { return getenv("OPENVR_MOCK_WORLD") != nullptr; }
+bool hands_mode() { return getenv("OPENVR_MOCK_HANDS") != nullptr || world_mode(); }
 
 void rec(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rec(const char *fmt, ...) {
@@ -112,6 +135,190 @@ std::string mat_str(const HmdMatrix34_t &m) {
     return b;
 }
 
+// ---- the world of $OPENVR_MOCK_WORLD
+struct Mat {  // axes in columns, like HmdMatrix34_t
+    float m[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+};
+Mat operator*(const Mat &a, const Mat &b) {
+    Mat r;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 4; j++) r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j] + (j == 3 ? a.m[i][3] : 0);
+    return r;
+}
+Mat inv(const Mat &a) {
+    Mat r;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) r.m[i][j] = a.m[j][i];
+        r.m[i][3] = -(a.m[0][i] * a.m[0][3] + a.m[1][i] * a.m[1][3] + a.m[2][i] * a.m[2][3]);
+    }
+    return r;
+}
+HmdMatrix34_t hmd(const Mat &a) {
+    HmdMatrix34_t r;
+    memcpy(r.m, a.m, sizeof r.m);
+    return r;
+}
+Mat turned(float x, float y, float z, float yaw, float pitch) {
+    const float a = yaw * 0.01745329f, b = pitch * 0.01745329f, ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b);
+    return {{{ca, sa * sb, sa * cb, x}, {0, cb, -sb, y}, {-sa, ca * sb, ca * cb, z}}};
+}
+struct World {
+    Mat dev[3], zero, zero0;            // device poses as the script says them, in the room of the start; the origin now and at the start
+    bool valid[3] = {true, true, true}, there[3] = {true, true, true};
+    std::string type[3] = {"", "frame_controller", "frame_controller"};
+    bool tips = true, model = true, menu = false;
+    int level = k_EDeviceActivityLevel_UserInteraction, laser = 1;  // laser: the hand that has it
+    std::atomic<int> stall{0}, hang{0};
+    VROverlayHandle_t on = 0, pressed = 0;
+    float x = -1, y = -1;
+    Mat room(int i) const { return zero * inv(zero0) * dev[i]; }  // in today's numbers
+} g_world;
+// The tip sits a bit in front of the controller and looks down by 40 degrees, so aiming with the device's own axis misses
+const Mat TIP = turned(0, -0.02f, -0.06f, 0, -40);
+struct Place {
+    bool shown = false, interactive = false, takes_mouse = false, in_dashboard = false;
+    int device = -1;  // attached to it
+    Mat at;
+};
+std::map<VROverlayHandle_t, Place> g_place;
+VREvent_t ev(EVREventType t);
+VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
+bool laser_works() {
+    if (g_fc_visible) return true;
+    for (const auto &p : g_place)
+        if (p.second.shown && p.second.interactive) return true;
+    return false;
+}
+void send(VROverlayHandle_t h, VREvent_t e) {
+    e.trackedDeviceIndex = 1 + (TrackedDeviceIndex_t)g_world.laser;
+    g_ov[h].events.push_back(e);
+}
+// What the laser is on: the nearest overlay. Sends enter, move and leave.
+void laser() {
+    VROverlayHandle_t best = 0;
+    float near = 9, bx = 0, by = 0;
+    const int s = g_world.laser;
+    if (laser_works() && !g_world.menu && g_world.valid[1 + s] && g_world.there[1 + s]) {
+        const Mat ray = g_world.room(1 + s) * TIP;
+        for (const auto &p : g_place) {
+            const Place &o = p.second;
+            if (!o.shown || !o.takes_mouse || (g_fc_visible && !o.in_dashboard && !o.interactive)) continue;
+            const Mat q = inv(o.device >= 0 ? g_world.room(o.device) * o.at : o.at) * ray;  // the ray seen from the overlay
+            if (q.m[2][2] < 0.01f || q.m[2][3] < 0) continue;                               // from behind or away
+            const float d = q.m[2][3] / q.m[2][2], x = q.m[0][3] - q.m[0][2] * d, y = q.m[1][3] - q.m[1][2] * d;
+            const float w = g_width[p.first], h = w * g_scale[p.first].v[1] / g_scale[p.first].v[0];
+            if (std::fabs(x) > w / 2 || std::fabs(y) > h / 2 || d > near) continue;
+            best = p.first, near = d, bx = (x / w + 0.5f) * g_scale[p.first].v[0], by = (y / h + 0.5f) * g_scale[p.first].v[1];
+        }
+    }
+    if (best != g_world.on) {
+        if (g_world.on) send(g_world.on, ev(VREvent_MouseLeave));
+        if (best) send(best, ev(VREvent_MouseEnter));
+        g_world.on = best, g_world.x = -1;
+    }
+    if (best && std::fabs(bx - g_world.x) + std::fabs(by - g_world.y) > 0.5f) send(best, mouse(VREvent_MouseMove, g_world.x = bx, g_world.y = by, 0));
+}
+void press(int s, bool down) {
+    if (down && s != g_world.laser && laser_works()) {
+        g_world.laser = s;
+        return laser();
+    }
+    laser();
+    if (s != g_world.laser) return;
+    if (down) {
+        g_world.pressed = g_world.on;
+        if (g_world.on) send(g_world.on, mouse(VREvent_MouseButtonDown, g_world.x, g_world.y, 1));
+    } else if (g_world.pressed) {
+        if (laser_works()) send(g_world.pressed, mouse(VREvent_MouseButtonUp, g_world.x, g_world.y, 1));
+        else rec("CLICK LOST");
+        g_world.pressed = 0;
+    }
+}
+// One line of the script. False: it is not one of these.
+bool world_line(const std::string &line) {
+    std::istringstream is(line);
+    std::string c, a;
+    is >> c;
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    if (c == "head" || c == "hand" || c == "wrist") {
+        int d = 0;
+        if (c != "head") is >> a, d = a == "right" ? 2 : 1;
+        const auto at = is.tellg();
+        if (is >> a && (a == "lost" || a == "back" || a == "gone")) {
+            g_world.valid[d] = a == "back", g_world.there[d] = a != "gone";
+            if (a != "lost") {
+                VREvent_t e = ev(a == "gone" ? VREvent_TrackedDeviceDeactivated : VREvent_TrackedDeviceActivated);
+                e.trackedDeviceIndex = (TrackedDeviceIndex_t)d;
+                g_global.push_back(e);
+            }
+            return laser(), true;
+        }
+        is.clear(), is.seekg(at);
+        float x = 0, y = 0, z = 0, tx = 0, ty = 0, tz = 0;
+        is >> x >> y >> z;
+        if (c == "head") {
+            is >> tx >> ty;
+            g_world.dev[0] = turned(x, y, z, tx, ty);
+        } else if (c == "wrist") {  // y of the controller toward the eyes, its z (the arm) down
+            const Mat h = g_world.dev[0];
+            float to[3] = {h.m[0][3] - x, h.m[1][3] - y, h.m[2][3] - z};
+            const float n = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+            const float yy = -to[1] / n;  // z: straight down, made square to y
+            float zz[3] = {yy * to[0] / n * -1, -1 - yy * to[1] / n, yy * to[2] / n * -1};
+            const float zn = std::sqrt(zz[0] * zz[0] + zz[1] * zz[1] + zz[2] * zz[2]);
+            Mat m;
+            for (int i = 0; i < 3; i++) m.m[i][1] = to[i] / n, m.m[i][2] = zz[i] / zn;
+            for (int i = 0; i < 3; i++) m.m[i][0] = m.m[(i + 1) % 3][1] * m.m[(i + 2) % 3][2] - m.m[(i + 2) % 3][1] * m.m[(i + 1) % 3][2];
+            // the buttons sit 5 cm above and 8 cm toward the arm: X Y Z is where they are to be
+            for (int i = 0; i < 3; i++) m.m[i][3] = (i == 0 ? x : i == 1 ? y : z) - 0.05f * m.m[i][1] - 0.08f * m.m[i][2];
+            g_world.dev[d] = m;
+        } else {
+            is >> tx >> ty >> tz;
+            const float dx = tx - x, dy = ty - y, dz = tz - z;
+            const Mat tip = turned(x, y, z, std::atan2(-dx, -dz) * 57.29578f, std::atan2(dy, std::hypot(dx, dz)) * 57.29578f);
+            g_world.dev[d] = tip * inv(TIP);
+        }
+        return laser(), true;
+    }
+    int v = 0;
+    if (c == "trigger" && is >> a >> v) return press(a == "right", v), true;
+    if (c == "stick") {
+        VREvent_t e = ev(VREvent_ScrollSmooth);
+        is >> e.data.scroll.xdelta >> e.data.scroll.ydelta;
+        if (g_world.on && laser_works()) send(g_world.on, e);
+        return true;
+    }
+    if (c == "tips") return is >> g_world.tips, true;
+    if (c == "actions") return is >> g_actions_active, true;
+    if (c == "model") return is >> g_world.model, true;
+    if (c == "type" && is >> a) return is >> g_world.type[a == "right" ? 2 : 1], true;
+    if (c == "menu") return is >> g_world.menu, laser(), true;
+    if (c == "level") return is >> g_world.level, true;
+    if (c == "stall" && is >> v) return g_world.stall = v, true;
+    if (c == "hang" && is >> v) return g_world.hang = v, true;
+    if (c == "zero") {
+        float x = 0, y = 0, z = 0, yaw = 0;
+        is >> x >> y >> z >> yaw;
+        return g_world.zero = turned(x, y, z, yaw, 0), true;
+    }
+    static const std::map<std::string, std::string> OWN = {{"win", "framecord.window"}, {"wbar", "framecord.windowbar"}, {"corner", "framecord.corner"}, {"chip", "framecord.wrist"}};
+    const auto o = OWN.find(c);
+    if (o == OWN.end()) return false;
+    float x = 0, y = 0;
+    unsigned b = 1;
+    is >> a >> x >> y;
+    if (!(is >> b)) b = 1;
+    for (const auto &q : g_ov)
+        if (q.second.key == o->second) return send(q.first, mouse(a == "move" ? VREvent_MouseMove : a == "down" ? VREvent_MouseButtonDown : VREvent_MouseButtonUp, x, y, a == "move" ? 0 : b)), true;
+    return true;
+}
+void sleep_once(std::atomic<int> &ms, const char *what) {
+    if (const int n = ms.exchange(0)) {
+        rec("%s %d ms", what, n);
+        std::this_thread::sleep_for(std::chrono::milliseconds(n));
+    }
+}
+
 VREvent_t ev(EVREventType t);
 VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
 
@@ -128,6 +335,10 @@ void pump_events() {
         std::istringstream is(line);
         std::string c;
         if (!(is >> c)) continue;
+        if (world_mode() && world_line(line)) {
+            rec("EVENTS script: %s", line.c_str());
+            continue;
+        }
         bool to_bar = false;
         if (c == "bar") {
             to_bar = true;
@@ -218,6 +429,17 @@ public:
     const char *GetRuntimeVersion() override { return "mock-1.0"; }
     EVRInitError SetSDKVersion(uint32_t, uint32_t, uint32_t) override { return VRInitError_None; }
     void GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin o, float, TrackedDevicePose_t *p, uint32_t n) override {
+        if (world_mode()) {
+            sleep_once(g_world.stall, "STALL");
+            std::lock_guard<std::recursive_mutex> l(g_mu);
+            for (uint32_t i = 0; i < n; i++) {
+                memset(&p[i], 0, sizeof p[i]);
+                if (i > 2) continue;
+                p[i].bDeviceIsConnected = g_world.there[i], p[i].bPoseIsValid = g_world.there[i] && g_world.valid[i];
+                p[i].mDeviceToAbsoluteTracking = hmd(g_world.room((int)i));
+            }
+            return;
+        }
         rec("GetDeviceToAbsoluteTrackingPose origin=%d n=%u", (int)o, n);
         for (uint32_t i = 0; i < n; i++) memset(&p[i], 0, sizeof p[i]);
         if (n == 0) return;
@@ -246,6 +468,12 @@ public:
         g_global.pop_front();
         return true;
     }
+    EDeviceActivityLevel GetTrackedDeviceActivityLevel(TrackedDeviceIndex_t) override { return (EDeviceActivityLevel)g_world.level; }
+    HmdMatrix34_t GetRawZeroPoseToStandingAbsoluteTrackingPose() override {
+        if (!world_mode()) return {};
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        return hmd(g_world.zero);
+    }
     bool IsInputAvailable() override { return g_scene == 0; }
     void AcknowledgeQuit_Exiting() override { rec("AcknowledgeQuit_Exiting"); }
     // Hands mode ($OPENVR_MOCK_HANDS=1): 0 HMD, 1 left hand (type mock_hand), 2 right controller
@@ -254,7 +482,7 @@ public:
         if (!hands_mode() || i > 2) return TrackedDeviceClass_Invalid;
         return i == 0 ? TrackedDeviceClass_HMD : TrackedDeviceClass_Controller;
     }
-    bool IsTrackedDeviceConnected(TrackedDeviceIndex_t i) override { return hands_mode() && i <= 2; }
+    bool IsTrackedDeviceConnected(TrackedDeviceIndex_t i) override { return hands_mode() && i <= 2 && g_world.there[i]; }
     ETrackedControllerRole GetControllerRoleForTrackedDeviceIndex(TrackedDeviceIndex_t i) override {
         if (!hands_mode()) return TrackedControllerRole_Invalid;
         return i == 1 ? TrackedControllerRole_LeftHand : i == 2 ? TrackedControllerRole_RightHand : TrackedControllerRole_Invalid;
@@ -265,7 +493,11 @@ public:
     }
     uint32_t GetStringTrackedDeviceProperty(TrackedDeviceIndex_t i, ETrackedDeviceProperty p, char *v, uint32_t n, ETrackedPropertyError *e) override {
         std::string out;
-        if (hands_mode() && i <= 2) {
+        if (world_mode() && i <= 2) {
+            if (p == Prop_ControllerType_String) out = g_world.type[i];
+            else if (p == Prop_RenderModelName_String && i > 0) out = "{mock}controller";
+            else if (p == Prop_SerialNumber_String) out = "SECRET-SERIAL";
+        } else if (hands_mode() && i <= 2) {
             if (p == Prop_ControllerType_String && i > 0) out = i == 1 ? "mock_hand" : "mock_controller";
             else if (p == Prop_ModelNumber_String) out = i == 0 ? "Mock HMD" : "Mock \"hand\"\nmodel";
             else if (p == Prop_SerialNumber_String) out = "MOCK-" + std::to_string(i);
@@ -347,6 +579,14 @@ public:
     // the hand's own pose; ComputeOverlayIntersection tells the hands apart by it
     EVRInputError GetPoseActionDataRelativeToNow(VRActionHandle_t a, ETrackingUniverseOrigin o, float, InputPoseActionData_t *d, uint32_t, VRInputValueHandle_t) override {
         *d = {};
+        if (world_mode()) {
+            std::lock_guard<std::recursive_mutex> l(g_mu);
+            const int i = names.at(a - 10) == "tip_left" ? 1 : 2;
+            d->bActive = g_actions_active && g_world.tips && g_world.there[i];
+            d->pose.bPoseIsValid = d->bActive && g_world.valid[i];
+            d->pose.mDeviceToAbsoluteTracking = hmd(g_world.room(i) * TIP);
+            return VRInputError_None;
+        }
         TrackedDevicePose_t p[3];
         g_sys.GetDeviceToAbsoluteTrackingPose(o, 0, p, 3);
         d->bActive = g_actions_active;
@@ -377,6 +617,17 @@ public:
     uint32_t GetCurrentSceneProcessId() override { return g_scene; }
 };
 FakeApplications g_apps;
+
+class FakeModels : public IVRRenderModels {
+public:
+#include "stubs_models.inc"
+    bool GetComponentState(const char *model, const char *component, const VRControllerState_t *, const RenderModel_ControllerMode_State_t *, RenderModel_ComponentState_t *s) override {
+        if (!world_mode() || !g_world.model || strcmp(model, "{mock}controller") || strcmp(component, k_pch_Controller_Component_Tip)) return false;
+        s->mTrackingToComponentLocal = hmd(TIP);
+        return true;
+    }
+};
+FakeModels g_models;
 
 class FakeCompositor : public IVRCompositor {
 public:
@@ -434,7 +685,14 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayFlag(VROverlayHandle_t h, VROverlayFlags f, bool on) override {
+        if (f == VROverlayFlags_MakeOverlaysInteractiveIfVisible && !on) sleep_once(g_world.hang, "HANG");
+        std::lock_guard<std::recursive_mutex> l(g_mu);
         rec("SetOverlayFlag handle=%llu flag=%d on=%d", (unsigned long long)h, (int)f, (int)on);
+        if (f == VROverlayFlags_VisibleInDashboard) g_place[h].in_dashboard = on;
+        if (f == VROverlayFlags_MakeOverlaysInteractiveIfVisible) {
+            g_place[h].interactive = on;
+            if (world_mode()) rec("LASER %s %s", on ? "on" : "off", g_ov[h].key.c_str()), laser();
+        }
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayWidthInMeters(VROverlayHandle_t h, float w) override {
@@ -444,6 +702,7 @@ public:
     }
     EVROverlayError SetOverlayInputMethod(VROverlayHandle_t h, VROverlayInputMethod m) override {
         rec("SetOverlayInputMethod handle=%llu method=%d", (unsigned long long)h, (int)m);
+        g_place[h].takes_mouse = m == VROverlayInputMethod_Mouse && h != g_fc_dash;
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayMouseScale(VROverlayHandle_t h, const HmdVector2_t *s) override {
@@ -496,19 +755,35 @@ public:
     EVROverlayError SetOverlayTransformAbsolute(VROverlayHandle_t h, ETrackingUniverseOrigin o, const HmdMatrix34_t *m) override {
         rec("SetOverlayTransformAbsolute handle=%llu origin=%d pos=%.2f,%.2f,%.2f m=%s", (unsigned long long)h, (int)o,
             m->m[0][3], m->m[1][3], m->m[2][3], mat_str(*m).c_str());
+        place(h, -1, *m);
         return VROverlayError_None;
+    }
+    void place(VROverlayHandle_t h, int device, const HmdMatrix34_t &m) {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        g_place[h].device = device;
+        memcpy(g_place[h].at.m, m.m, sizeof m.m);
+        if (world_mode()) laser();
     }
     EVROverlayError SetOverlayTransformTrackedDeviceRelative(VROverlayHandle_t h, TrackedDeviceIndex_t d, const HmdMatrix34_t *m) override {
         rec("SetOverlayTransformTrackedDeviceRelative handle=%llu device=%u pos=%.2f,%.2f,%.2f m=%s", (unsigned long long)h, d,
             m->m[0][3], m->m[1][3], m->m[2][3], mat_str(*m).c_str());
+        place(h, (int)d, *m);
         return VROverlayError_None;
     }
+    void shown(VROverlayHandle_t h, bool on) {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        g_place[h].shown = on && h != g_fc_dash;
+        if (world_mode()) laser();
+    }
+    bool IsHoverTargetOverlay(VROverlayHandle_t h) override { return h == g_world.on; }
     EVROverlayError ShowOverlay(VROverlayHandle_t h) override {
+        shown(h, true);
         rec("ShowOverlay handle=%llu", (unsigned long long)h);
         if (h == g_fc_bar) g_bar_visible = true;
         return VROverlayError_None;
     }
     EVROverlayError HideOverlay(VROverlayHandle_t h) override {
+        shown(h, false);
         rec("HideOverlay handle=%llu", (unsigned long long)h);
         if (h == g_fc_bar) g_bar_visible = false;
         return VROverlayError_None;
@@ -587,6 +862,10 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
     g_fc_dash = 0;
     g_fc_visible = false;
     if (const char *ep = getenv("OPENVR_MOCK_EVENTS")) g_events_pos = file_size(ep);  // only events from now on
+    if (world_mode() && t != VRApplication_Background) {
+        std::istringstream is(getenv("OPENVR_MOCK_WORLD"));
+        for (std::string line; std::getline(is, line, ';');) world_line(line);
+    }
     *e = VRInitError_None;
     return 42;
 }
@@ -611,6 +890,7 @@ VR_INTERFACE void *VR_CALLTYPE VR_GetGenericInterface(const char *v, EVRInitErro
     if (!strcmp(v, IVRCompositor_Version)) return &g_comp;
     if (!strcmp(v, IVRInput_Version) && hands_mode()) return &g_input;
     if (!strcmp(v, IVRApplications_Version) && hands_mode()) return &g_apps;
+    if (!strcmp(v, IVRRenderModels_Version) && hands_mode()) return &g_models;
     *e = VRInitError_Init_InterfaceNotFound;
     return nullptr;
 }

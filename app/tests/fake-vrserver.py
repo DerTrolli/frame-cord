@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""A stand-in for SteamVR's web socket, for tools/game-probe.py: fake-vrserver.py <port file> <script file>.
+"""A stand-in for SteamVR's web socket, for tools/game-probe.py and fc-overlay: fake-vrserver.py <port file> <script file>.
 
 Serves /input/getstate.json and the input_server mailbox. It ignores the first subscription of the left hand (the real
-one can do that too) and sends each line appended to the script file ("left /input/dpad_down/click 1")."""
+one can do that too) and sends each line appended to the script file ("left /input/dpad_down/click 1"). "drop" ends the
+connection, "junk" sends things no client expects. A later client gets only what is appended after it came."""
 import base64
 import hashlib
 import json
@@ -50,13 +51,23 @@ def client(s, script):
     accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
     s.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
     subscribed, ignored = set(), []
+    clients.append(1)
+    first = 0 if len(clients) == 1 else len(open(script, encoding="utf-8").read().splitlines())
 
     def feed():
-        at = 0
+        at = first
         while True:
             time.sleep(0.02)
             lines = open(script, encoding="utf-8").read().splitlines()
             for line in lines[at:]:
+                if line == "drop":
+                    return s.shutdown(socket.SHUT_RDWR)
+                if line == "junk":
+                    deep = '{"device": ' + "[" * 5000
+                    for text in ("", "{", "[1,2", '"\\', deep, '{"components": 3, "device": {}}', '{"device": "/user/hand/right", "components": [1]}'):
+                        s.sendall(frame(text) if len(text) < 65536 else b"")
+                    s.sendall(bytes([0x89, 2]) + b"hi" + bytes([0x01, 3]) + b'{"a' + bytes([0x80, 4]) + b'":1}')
+                    continue
                 side, comp, v = line.split()
                 path = next(d["root_path"] for d in DEVICES if d["side"] == side)
                 if path in subscribed:
@@ -88,6 +99,7 @@ def safe(s, script):
         pass
 
 
+clients = []
 srv = socket.create_server(("127.0.0.1", 0))
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write(str(srv.getsockname()[1]))

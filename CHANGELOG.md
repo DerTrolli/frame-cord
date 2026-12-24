@@ -1,6 +1,25 @@
 # Changelog
 
-Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
+Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
+
+## 0.26.0 (Dec 24)
+Built on Vesktop 1.7.3, like frame.25. Everything here is covered by automated tests with stand-ins for the headset. Nothing of it has been seen on a Frame yet.
+
+- **SteamVR window (beta, off until you switch it on in Frame Cord's settings).** Discord as its own window in the room that stays when the Steam menu closes, also during a game. Press down on the left D-pad twice to hide or show it, hold grab to move it, pull a corner to resize it. Under it: Pin, Block input and X, which asks before it closes Frame Cord. For now it has its own keyboard, English and German; Steam's keyboard there is the next step (patch 0043).
+- With the window on, Mute and Full mute appear on your raised left wrist during a call. The other wrist or none can be chosen.
+- `install.sh --window-check` tries the window for 45 s and says whether SteamVR took it well. Run it once before you use the window. After a bad run the window stays off until you switch it on again, and Frame Cord says so at the start.
+- **Update button (0040).** A notice at the top of Discord and a card in Frame Cord Settings: Check for updates, Update, Restart now. During a call or Go Live it asks first, or waits until the call has ended.
+- **Frame Cord's own look (0041).** Launch screen, settings page, About, icons and names. The launch screen stays until Discord is there, says when Discord cannot be reached, and offers Quit after 30 s. The settings page shows only what works on the Frame; stored values are kept.
+- **Go Live (0042).** Everybody starts from 720p at 30 fps once; what you pick afterwards stays. "1080p (test)" at 30 fps for Nitro accounts: without a picture the stream runs at 720p and says so. Go Live says when it runs without the hardware encoder. A frozen encoder is restarted once, and a paused headset camera is waited for.
+- Started from Steam, Go Live gets the hardware encoder again (0039). The launcher has done this since Dec 24, now the app does it too.
+- Hardware streams may send as much as the encoder makes. The limit was worked out from a small stand-in picture.
+
+Installer and launcher. This part does not wait for a release:
+- `install.sh --update`: an update without questions, with machine-readable output, for the app's button.
+- A second install while Frame Cord runs no longer deletes the running version's folder, and `--rollback` still leads to the version that ran.
+- `--version` finds the newest version also when the repository's latest release is something else.
+- Running the installer again no longer turns start-at-login back on for somebody who had switched it off. `--autostart` turns it on.
+- Launcher v7 leaves Steam's library paths out of everything it starts.
 
 ## 1.7.3-frame.25 (Dec 24)
 - Vesktop 1.7.3 with Electron 45.8.2: upstream's security fixes for who may call into the app and which permissions a page gets.

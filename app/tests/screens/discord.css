@@ -1,0 +1,41 @@
+/* Only for the pictures: roughly Discord's dark theme around the stand-in parts. */
+:root {
+    --brand-500: #5865f2;
+    --background-secondary: #2b2d31;
+    --primary-800: #1e1f22;
+}
+body {
+    margin: 0;
+    background: #313338;
+    color: #dbdee1;
+    font: 15px/1.4 "gg sans", "Noto Sans", "DejaVu Sans", sans-serif;
+}
+#app { padding: 24px 32px; }
+h3, h4, h5, p { margin: 0; color: #f2f3f5; }
+p { color: #b5bac1; }
+a { color: #00a8fc; text-decoration: none; }
+.vc-text-lg { font-size: 19px; color: #f2f3f5; }
+.vc-text-sm { font-size: 13px; color: #b5bac1; }
+.vc-semibold { font-weight: 600; }
+.mt8 { margin-top: 8px; }
+.mb8 { margin-bottom: 8px; }
+.mt16 { margin-top: 16px; }
+.vc-divider { border: 0; border-top: 1px solid #3f4147; width: 100%; }
+.vc-form-switch { display: flex; justify-content: space-between; align-items: center; gap: 24px; }
+.vc-form-title { display: block; color: #f2f3f5; font-weight: 500; }
+.vc-form-description { display: block; color: #b5bac1; font-size: 13px; }
+.vc-switch { appearance: none; width: 40px; height: 24px; border-radius: 12px; background: #80848e; flex: none; }
+.vc-switch:checked { background: #23a55a; }
+.vc-switch::after { content: ""; display: block; width: 18px; height: 18px; margin: 3px; border-radius: 9px; background: white; }
+.vc-switch:checked::after { margin-left: 19px; }
+.vc-select { background: #1e1f22; border-radius: 4px; padding: 9px 12px; }
+.vc-button { font: inherit; border: 0; border-radius: 4px; padding: 8px 16px; background: #5865f2; color: white; align-self: flex-start; }
+.vc-button-secondary { background: #4e5058; }
+.vc-button:disabled { opacity: 0.5; }
+.vc-card { background: #2b2d31; border-radius: 8px; border: 1px solid #3f4147; padding: 12px !important; }
+.vc-card img { border-radius: 4px; }
+.vc-modal { background: #313338; border-radius: 8px; border: 1px solid #3f4147; max-width: 640px; margin: 0 auto; }
+.vc-modal header { font-size: 20px; font-weight: 600; color: #f2f3f5; padding: 16px; }
+.vc-modal-content { padding: 0 16px 16px; }
+.vc-modal footer { display: flex; justify-content: flex-end; gap: 8px; padding: 16px; background: #2b2d31; }
+.vc-code { background: #1e1f22; padding: 8px; border-radius: 4px; white-space: pre-wrap; }

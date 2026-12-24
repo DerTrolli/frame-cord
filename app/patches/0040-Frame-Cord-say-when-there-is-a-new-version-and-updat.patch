@@ -1,0 +1,1337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 00:49:57 +0000
+Subject: [PATCH] Frame Cord: say when there is a new version, and update with
+ one click
+
+The background update installs new versions unseen. The app now compares the version it runs with the
+installed one and the newest release (install.sh --version), at start and every 4 hours, and shows a
+notice at the top of Discord and a card in Frame Cord Settings. Update runs install.sh --update and then
+the launcher, the same restart as the overlay's button. During a call it asks first or waits for the end.
+
+It does nothing outside the installed app. The page can ask for a check, an update and a restart and
+names no version, path or address; only the main window is answered. The settings card replaces
+Vesktop's "outdated" card, which the stubbed updater never showed.
+---
+ src/main/frame.ts                             |   9 +-
+ src/main/frameOverlay.ts                      |  19 +-
+ src/main/frameRestart.ts                      |  24 ++
+ src/main/frameUpdate.ts                       | 175 +++++++++
+ src/main/frameUpdateCore.ts                   | 338 ++++++++++++++++++
+ src/main/main.ts                              |  28 +-
+ src/preload/VesktopNative.ts                  |  12 +
+ .../components/settings/FrameUpdate.tsx       |  46 +++
+ .../settings/OutdatedVesktopWarning.tsx       |  27 --
+ src/renderer/components/settings/Settings.tsx |   4 +-
+ src/renderer/components/settings/settings.css |  47 ++-
+ src/renderer/frame/update.tsx                 | 134 +++++++
+ src/renderer/frame/updateStore.ts             | 239 +++++++++++++
+ src/renderer/index.ts                         |   1 +
+ src/shared/IpcEvents.ts                       |   5 +
+ 15 files changed, 1040 insertions(+), 68 deletions(-)
+ create mode 100644 src/main/frameRestart.ts
+ create mode 100644 src/main/frameUpdate.ts
+ create mode 100644 src/main/frameUpdateCore.ts
+ create mode 100644 src/renderer/components/settings/FrameUpdate.tsx
+ delete mode 100644 src/renderer/components/settings/OutdatedVesktopWarning.tsx
+ create mode 100644 src/renderer/frame/update.tsx
+ create mode 100644 src/renderer/frame/updateStore.ts
+
+diff --git a/src/main/frame.ts b/src/main/frame.ts
+index 2eb5fcf..dd86e9c 100644
+--- a/src/main/frame.ts
++++ b/src/main/frame.ts
+@@ -13,7 +13,7 @@ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { describeChildGone, summarizeGpuInfo } from "./frameLogCore";
+ import { overlayEnabled, overlayHelperPath } from "./frameOverlayCore";
+-import { handle, handleSync } from "./utils/ipcWrappers";
++import { handleSync } from "./utils/ipcWrappers";
+ 
+ /** Inside a gamescope session (Steam Frame, Steam Deck game mode). */
+ export const IS_GAMESCOPE = process.platform === "linux" && process.env.XDG_CURRENT_DESKTOP === "gamescope";
+@@ -56,13 +56,6 @@ export const LEAN_DISABLED_FEATURES = [
+     "BackForwardCache"
+ ];
+ 
+-// Frame Cord is updated by its own launcher, not by Vesktop's updater, which would
+-// compare against Vesktop releases and offer installers that don't fit the Frame.
+-export function registerUpdaterStub() {
+-    handle(IpcEvents.UPDATER_IS_OUTDATED, () => false);
+-    handle(IpcEvents.UPDATER_OPEN, () => {});
+-}
+-
+ /** The renderer asks (from the preload, synchronously) whether it runs on the Frame, to keep Vesktop's behaviour elsewhere. */
+ export function registerFrameInfo() {
+     handleSync(IpcEvents.FRAME_IS_GAMESCOPE, () => IS_GAMESCOPE);
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index bfc7621..30d03c1 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -50,6 +50,7 @@ import {
+     shmSize,
+     slotOffset
+ } from "./frameOverlayCore";
++import { runLauncher } from "./frameRestart";
+ 
+ // How the overlay learns that the page has handled a key, see pressKey()
+ const KEY_WAIT_MS = 500;
+@@ -336,26 +337,12 @@ export class FrameOverlay {
+         clearTimeout(t);
+     }
+ 
+-    /**
+-     * Restart Frame Cord: the launcher stops the running instance (TERM, which runs our normal quit, so the
+-     * helper leaves SteamVR in the safe order) and starts a new one, also when this process is the problem.
+-     * The launcher (not app.relaunch + exit(0)) is used because the launcher treats exit status 0 as "the
+-     * user quit" and would not start the app again. The helper starts the same launcher itself if we do not
+-     * answer a restart request in time.
+-     */
++    /** Restart Frame Cord (frameRestart.ts). The helper starts the launcher itself if we do not answer in time. */
+     private restart() {
+         this.restarts++;
+         const launcher = this.o.launcher ?? overlayLauncherPath(process.env, homedir());
+         this.log(`restart requested: running ${launcher}`);
+-        try {
+-            const env = { ...process.env };
+-            delete env.ELECTRON_RUN_AS_NODE;
+-            const child = spawn(launcher, [], { detached: true, stdio: "ignore", env });
+-            child.on("error", e => this.log(`restart: cannot run ${launcher}: ${String(e)}`));
+-            child.unref();
+-        } catch (e) {
+-            this.log(`restart failed: ${String(e)}`);
+-        }
++        runLauncher(launcher).catch(e => this.log(`restart: cannot run ${launcher}: ${String(e)}`));
+     }
+ 
+     private onBarClick(id: string) {
+diff --git a/src/main/frameRestart.ts b/src/main/frameRestart.ts
+new file mode 100644
+index 0000000..b50d0e8
+--- /dev/null
++++ b/src/main/frameRestart.ts
+@@ -0,0 +1,24 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Restart through the launcher, for the overlay's Restart button and after an update. The launcher stops the
++// running instance (TERM, which runs our normal quit: camera feed, ffmpeg, overlay helper) and starts the
++// installed version. Not app.relaunch + exit(0): the launcher treats exit status 0 as "the user quit" and would
++// not start the app again.
++
++import { spawn } from "child_process";
++
++/** Starts the launcher detached. Resolves once it runs, rejects when it cannot be started. */
++export function runLauncher(launcher: string) {
++    return new Promise<void>((resolve, reject) => {
++        const env = { ...process.env };
++        delete env.ELECTRON_RUN_AS_NODE;
++        const child = spawn(launcher, [], { detached: true, stdio: "ignore", env });
++        child.once("spawn", () => resolve());
++        child.on("error", reject);
++        child.unref();
++    });
++}
+diff --git a/src/main/frameUpdate.ts b/src/main/frameUpdate.ts
+new file mode 100644
+index 0000000..503e6bf
+--- /dev/null
++++ b/src/main/frameUpdate.ts
+@@ -0,0 +1,175 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Update check and one-click update: real files, the installer and the launcher for frameUpdateCore.ts, and the
++// IPC the page may use. The page can ask for the state, a check, an update and a restart; it names no version,
++// path or address.
++
++import { execFile, spawn } from "child_process";
++import { readFileSync, readlinkSync, realpathSync } from "fs";
++import { homedir } from "os";
++import { basename, dirname, join } from "path";
++
++import { app, IpcMainInvokeEvent } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { BUNDLED_INSTALLER_NAME } from "./frameLauncherCore";
++import { overlayLauncherPath } from "./frameOverlayCore";
++import { runLauncher } from "./frameRestart";
++import {
++    appsDir,
++    chooseInstaller,
++    runsInstalled,
++    unsupportedState,
++    UPDATE_TIMES,
++    UpdateModel,
++    UpdateState,
++    validVersion
++} from "./frameUpdateCore";
++import { handle } from "./utils/ipcWrappers";
++
++export interface FrameUpdateOptions {
++    /** Only the main window's top frame may ask. */
++    isAllowed(event: IpcMainInvokeEvent): boolean;
++    send(state: UpdateState): void;
++    // for the tests
++    execPath?: string;
++    home?: string;
++    times?: Partial<typeof UPDATE_TIMES>;
++    /** An install that prints nothing for this long is reported as failed (it is not killed). */
++    silenceMs?: number;
++}
++
++// a background update the installer waits for downloads for 15 minutes at most
++const SILENCE_MS = 20 * 60_000;
++
++const read = (file: string) => {
++    try {
++        return readFileSync(file, "utf8");
++    } catch {
++        return null;
++    }
++};
++
++function versionAt(link: string) {
++    try {
++        const version = basename(readlinkSync(link));
++        return validVersion(version) ? version : null;
++    } catch {
++        return null;
++    }
++}
++
++function createModel(o: FrameUpdateOptions, home: string, execPath: string) {
++    const base = join(home, ".local/share/frame-cord");
++    const installer = () => {
++        const copy = join(base, "install.sh");
++        const bundled = join(dirname(execPath), BUNDLED_INSTALLER_NAME);
++        return chooseInstaller({ file: copy, text: read(copy) }, { file: bundled, text: read(bundled) });
++    };
++    const env = () => {
++        const e = { ...process.env };
++        delete e.ELECTRON_RUN_AS_NODE;
++        return e;
++    };
++
++    return new UpdateModel(
++        {
++            running: app.getVersion(),
++            disk: () => ({
++                installed: versionAt(join(appsDir(home), "current")),
++                previous: versionAt(join(appsDir(home), "previous")),
++                skipped: read(join(base, "skip-version"))?.trim() ?? null
++            }),
++            checkVersion: () =>
++                new Promise(resolve => {
++                    const i = installer();
++                    if (!i) return resolve(null);
++                    execFile("bash", [i.file, "--version"], { env: env(), timeout: 30_000 }, (err, stdout) =>
++                        resolve(err ? null : stdout)
++                    );
++                }),
++            runUpdate: line =>
++                new Promise((resolve, reject) => {
++                    const i = installer();
++                    if (!i?.update) {
++                        line("error=This version cannot update itself. Run the installer once in Konsole.");
++                        return resolve(1);
++                    }
++                    // Its own session: an install that has started finishes or leaves no trace, also when we quit.
++                    const child = spawn("bash", [i.file, "--update"], {
++                        env: env(),
++                        detached: true,
++                        stdio: ["ignore", "pipe", "ignore"]
++                    });
++                    child.unref();
++                    let rest = "";
++                    let over = false;
++                    let silence: NodeJS.Timeout | undefined;
++                    const end = (settle: () => void) => {
++                        if (over) return;
++                        over = true;
++                        clearTimeout(silence);
++                        settle();
++                    };
++                    const wait = () => {
++                        clearTimeout(silence);
++                        silence = setTimeout(
++                            () =>
++                                end(() => {
++                                    line("error=The update is taking too long.");
++                                    resolve(null);
++                                }),
++                            o.silenceMs ?? SILENCE_MS
++                        );
++                        silence.unref?.();
++                    };
++                    wait();
++                    child.stdout.setEncoding("utf8");
++                    child.stdout.on("data", (data: string) => {
++                        if (over) return;
++                        wait();
++                        const lines = (rest + data).split("\n");
++                        rest = lines.pop()!.slice(-1000);
++                        lines.forEach(line);
++                    });
++                    child.on("error", e => end(() => reject(e)));
++                    child.on("close", code => end(() => resolve(code)));
++                }),
++            restart: () => runLauncher(overlayLauncherPath(process.env, home)),
++            after: (ms, fn) => void setTimeout(fn, ms).unref?.(),
++            publish: state => o.send(state),
++            // no user name in app.log
++            log: msg => console.log(`[FrameCord] update: ${msg.split(home).join("~")}`)
++        },
++        { ...UPDATE_TIMES, ...o.times }
++    );
++}
++
++export function registerFrameUpdate(o: FrameUpdateOptions) {
++    // Vencord's updater tab asks these two about Vesktop's own updater, which would offer installers that do
++    // not fit the Frame: never outdated. Frame Cord's update has its own notice and settings card.
++    handle(IpcEvents.UPDATER_IS_OUTDATED, () => false);
++    handle(IpcEvents.UPDATER_OPEN, () => {});
++
++    const home = o.home ?? homedir();
++    const execPath = o.execPath ?? process.execPath;
++    const model = runsInstalled(process.platform, execPath, home, realpathSync) ? createModel(o, home, execPath) : null;
++    const none = () => unsupportedState(app.getVersion());
++
++    const answer = (event: IpcEvents, run: () => unknown) =>
++        handle(event, e => {
++            if (!o.isAllowed(e)) throw new Error(`ipc[${event}]: not the main window`);
++            return run();
++        });
++    answer(IpcEvents.FRAME_UPDATE_GET, () => model?.refresh() ?? none());
++    answer(IpcEvents.FRAME_UPDATE_CHECK, () => model?.check(true) ?? none());
++    answer(IpcEvents.FRAME_UPDATE_START, () => void model?.update());
++    answer(IpcEvents.FRAME_UPDATE_RESTART, () => void model?.restart());
++
++    // FRAME_CORD_UPDATE=0 switches the automatic check off, not the button in the settings
++    if (model && process.env.FRAME_CORD_UPDATE !== "0") model.startAutomatic();
++}
+diff --git a/src/main/frameUpdateCore.ts b/src/main/frameUpdateCore.ts
+new file mode 100644
+index 0000000..6ce1b78
+--- /dev/null
++++ b/src/main/frameUpdateCore.ts
+@@ -0,0 +1,338 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Update check and one-click update, pure logic (no Electron): version order, what the installer prints, which
++// installer to run and the state the page shows. Wiring is in frameUpdate.ts; tools/install.sh is the other half.
++
++import { dirname, join } from "path";
++
++export type UpdatePhase =
++    | "unknown"
++    | "current"
++    | "available"
++    | "downloading"
++    | "ready"
++    | "restarting"
++    | "failed"
++    | "offline";
++
++export interface UpdateState {
++    /** false when this is not the installed app (tests, a build started by hand): the page then shows nothing */
++    supported: boolean;
++    phase: UpdatePhase;
++    running: string;
++    /** The version that is available, downloading or ready. */
++    version: string | null;
++    /** Download progress, 0 to 100. */
++    percent: number | null;
++    /** One plain sentence: why the update failed, or why a restart did not happen. */
++    error: string | null;
++    checking: boolean;
++    /** The last check could not reach the release. */
++    checkFailed: boolean;
++    /** false: no notice about it (a version the user rolled back from), only the settings offer it. */
++    offer: boolean;
++}
++
++export const unsupportedState = (running: string): UpdateState => ({
++    supported: false,
++    phase: "unknown",
++    running,
++    version: null,
++    percent: null,
++    error: null,
++    checking: false,
++    checkFailed: false,
++    offer: false
++});
++
++/** The same rule as valid_version in tools/install.sh, with a length limit. */
++export const validVersion = (v: string) => /^\d[0-9A-Za-z._+-]{0,63}$/.test(v) && !v.includes("..");
++
++/** Up to 1.7.3-frame.25 the name began with Vesktop's version. Our own count goes on after it: frame.N is 0.N.0. */
++const versionKey = (v: string) => v.replace(/^.*-frame\.(\d+)$/, "0.$1.0");
++
++/** The same order as version_gt in tools/install.sh: runs of digits count as numbers (0.9.0 < 0.10.0). */
++export function compareVersions(a: string, b: string) {
++    const x: string[] = versionKey(a).match(/\d+|\D+/g) ?? [];
++    const y: string[] = versionKey(b).match(/\d+|\D+/g) ?? [];
++    for (let i = 0; i < Math.min(x.length, y.length); i++) {
++        if (x[i] === y[i]) continue;
++        const n = Number(x[i]);
++        const m = Number(y[i]);
++        if (Number.isNaN(n) || Number.isNaN(m)) return x[i] < y[i] ? -1 : 1;
++        if (n !== m) return n < m ? -1 : 1;
++    }
++    return Math.sign(x.length - y.length);
++}
++
++const newer = (a: string, b: string) => compareVersions(a, b) > 0;
++
++/** The two lines of `install.sh --version`; null for anything else. */
++export function parseVersionOutput(text: string) {
++    const m = /^installed=(\S+)\navailable=(\S+)\n?$/.exec(text);
++    if (!m) return null;
++    const [, installed, available] = m;
++    if (installed !== "none" && !validVersion(installed)) return null;
++    if (available !== "unknown" && !validVersion(available)) return null;
++    return {
++        installed: installed === "none" ? null : installed,
++        available: available === "unknown" ? null : available
++    };
++}
++
++export type UpdateLine =
++    | { kind: "downloading" | "installed" | "current"; version: string }
++    | { kind: "progress"; percent: number }
++    | { kind: "error"; message: string };
++
++/** One line of `install.sh --update`; null for anything that is not exactly one of its lines. */
++export function parseUpdateLine(line: string): UpdateLine | null {
++    let m = /^state=(downloading|installed|current) version=(\S+)$/.exec(line);
++    if (m) return validVersion(m[2]) ? { kind: m[1] as "downloading", version: m[2] } : null;
++    m = /^progress=(\d{1,3})$/.exec(line);
++    if (m) return Number(m[1]) <= 100 ? { kind: "progress", percent: Number(m[1]) } : null;
++    m = /^error=([^\x00-\x1f\x7f]{1,200})$/.exec(line);
++    return m ? { kind: "error", message: m[1] } : null;
++}
++
++const knowsUpdate = (text: string | null) => !!text && /^\s*--update\)/m.test(text);
++
++export interface InstallerFile {
++    file: string;
++    /** null when there is no such file */
++    text: string | null;
++}
++
++/**
++ * The installer copy (the launcher keeps it current) if it knows --update, else the one shipped next to the
++ * binary. `update` is false when neither does; --version works with any of them.
++ */
++export function chooseInstaller(copy: InstallerFile, bundled: InstallerFile) {
++    for (const i of [copy, bundled]) if (knowsUpdate(i.text)) return { file: i.file, update: true };
++    const any = [copy, bundled].find(i => i.text !== null);
++    return any ? { file: any.file, update: false } : null;
++}
++
++export const appsDir = (home: string) => join(home, ".local/share/frame-cord/app");
++
++/** Whether this process is the installed app, ~/.local/share/frame-cord/app/<version>/. */
++export function runsInstalled(platform: string, execPath: string, home: string, realpath: (p: string) => string) {
++    if (platform !== "linux") return false;
++    try {
++        return dirname(dirname(realpath(execPath))) === realpath(appsDir(home));
++    } catch {
++        return false;
++    }
++}
++
++export interface Disk {
++    /** app/current, which a background update or a rollback may have moved since the app started */
++    installed: string | null;
++    /** app/previous and the skip file: a version named there and newer than the installed one was rolled back */
++    previous: string | null;
++    skipped: string | null;
++}
++
++export interface UpdateIo {
++    running: string;
++    disk(): Disk;
++    /** What `install.sh --version` printed; null when it could not be run. */
++    checkVersion(): Promise<string | null>;
++    /** Runs `install.sh --update`, passes on each line it prints, resolves with its exit status. */
++    runUpdate(line: (l: string) => void): Promise<number | null>;
++    /** Runs the launcher, which closes this app and starts the installed one. Rejects when it cannot. */
++    restart(): Promise<void>;
++    after(ms: number, fn: () => void): void;
++    publish(state: UpdateState): void;
++    log(msg: string): void;
++}
++
++export const UPDATE_TIMES = {
++    firstCheck: 15_000,
++    checkEvery: 4 * 60 * 60_000,
++    /** how often the installed version is read again (no network) */
++    diskEvery: 60_000,
++    /** the launcher closes the app within seconds; if we are still here, the restart did not happen */
++    restartWait: 20_000
++};
++
++export class UpdateModel {
++    private disk: Disk;
++    private available: string | null = null;
++    private checkFailed = false;
++    private checking: Promise<void> | null = null;
++    private download: { version: string | null; percent: number | null } | null = null;
++    private failure: { version: string | null; error: string } | null = null;
++    private restarting = false;
++    private restartError: string | null = null;
++    private published = "";
++
++    constructor(
++        private readonly io: UpdateIo,
++        private readonly times = UPDATE_TIMES
++    ) {
++        this.disk = io.disk();
++    }
++
++    /** A check shortly after the start and then every few hours, and an eye on the installed version. */
++    startAutomatic() {
++        const check = () => {
++            void this.check(false);
++            this.io.after(this.times.checkEvery, check);
++        };
++        const watch = () => {
++            this.refresh();
++            this.io.after(this.times.diskEvery, watch);
++        };
++        this.io.after(this.times.firstCheck, check);
++        this.io.after(this.times.diskEvery, watch);
++    }
++
++    /** Reads what is installed now, tells the page if that changes anything, and returns the state. */
++    refresh() {
++        this.disk = this.io.disk();
++        this.publish();
++        return this.state();
++    }
++
++    state(): UpdateState {
++        const { running } = this.io;
++        const { installed, previous, skipped } = this.disk;
++        const base = {
++            supported: true,
++            running,
++            version: null,
++            percent: null,
++            error: null,
++            checking: !!this.checking,
++            checkFailed: this.checkFailed,
++            offer: true
++        };
++        if (this.restarting) return { ...base, phase: "restarting", version: installed };
++        if (this.download) return { ...base, phase: "downloading", ...this.download };
++
++        // installed and waiting for a restart
++        const ready = installed && newer(installed, running) ? installed : null;
++        if (this.failure && !(ready && !newer(this.failure.version ?? ready, ready)))
++            return { ...base, phase: "failed", ...this.failure };
++
++        const { available } = this;
++        const latest = available && newer(available, ready ?? running) ? available : null;
++        const rolledBack = !!latest && (latest === previous || latest === skipped);
++        if (latest && !rolledBack) return { ...base, phase: "available", version: latest };
++        if (ready) return { ...base, phase: "ready", version: ready, error: this.restartError };
++        if (latest) return { ...base, phase: "available", version: latest, offer: false };
++        if (!available) return { ...base, phase: this.checkFailed ? "offline" : "unknown" };
++        return { ...base, phase: "current" };
++    }
++
++    /** Asks for the newest version. `manual` also forgets an earlier failure. */
++    check(manual: boolean): Promise<UpdateState> {
++        if (!this.checking && !this.download && !this.restarting) {
++            if (manual) this.failure = this.restartError = null;
++            this.checking = this.ask().finally(() => {
++                this.checking = null;
++                this.publish();
++            });
++            this.publish();
++        }
++        return Promise.resolve(this.checking).then(() => this.state());
++    }
++
++    private async ask() {
++        let out: string | null = null;
++        try {
++            out = await this.io.checkVersion();
++        } catch (e) {
++            this.io.log(`check failed: ${String(e)}`);
++        }
++        const found = out === null ? null : parseVersionOutput(out);
++        this.checkFailed = !found?.available;
++        if (found?.available) this.available = found.available;
++        this.disk = this.io.disk();
++        this.io.log(
++            `check: running ${this.io.running}, installed ${this.disk.installed ?? "none"}, ` +
++                `available ${found?.available ?? "unknown"}`
++        );
++    }
++
++    /** Downloads and installs; the restart is asked for separately. A second call while one runs does nothing. */
++    async update() {
++        if (this.download || this.restarting) return;
++        let target = this.available && newer(this.available, this.io.running) ? this.available : null;
++        this.failure = this.restartError = null;
++        this.download = { version: target, percent: null };
++        this.publish();
++        this.io.log("update started");
++
++        let done: string | null = null;
++        let error: string | null = null;
++        let code: number | null = null;
++        try {
++            code = await this.io.runUpdate(text => {
++                const line = parseUpdateLine(text);
++                if (!line || !this.download) return;
++                if (line.kind === "progress") this.download = { ...this.download, percent: line.percent };
++                else if (line.kind === "downloading") {
++                    target = line.version;
++                    this.download = { ...this.download, version: target };
++                } else if (line.kind === "error") error = line.message;
++                else done = line.version;
++                this.publish();
++            });
++        } catch (e) {
++            this.io.log(`update could not run: ${String(e)}`);
++        }
++
++        this.download = null;
++        this.disk = this.io.disk();
++        // believe the installer only when the disk says the same
++        if (code === 0 && done !== null && this.disk.installed === done) {
++            this.available = done;
++            this.checkFailed = false;
++            this.io.log(`update done, installed ${done}`);
++        } else {
++            this.failure = { version: target, error: error ?? "The update did not finish." };
++            this.io.log(`update failed (exit ${code}): ${this.failure.error}`);
++        }
++        this.publish();
++    }
++
++    /** Only when a newer version is installed than the one that runs. */
++    async restart() {
++        if (this.restarting || this.download) return;
++        this.disk = this.io.disk();
++        const { installed } = this.disk;
++        if (!installed || !newer(installed, this.io.running)) return this.publish();
++
++        const failed = (why: string) => {
++            this.restarting = false;
++            this.restartError = why;
++            this.io.log(why);
++            this.publish();
++        };
++        this.restarting = true;
++        this.failure = this.restartError = null;
++        this.publish();
++        this.io.log(`restarting into ${installed}`);
++        try {
++            await this.io.restart();
++        } catch (e) {
++            this.io.log(`restart: ${String(e)}`);
++            return failed("Frame Cord could not restart. Start it again from the menu.");
++        }
++        this.io.after(this.times.restartWait, () => this.restarting && failed("Frame Cord did not restart."));
++    }
++
++    private publish() {
++        const state = this.state();
++        const key = JSON.stringify(state);
++        if (key === this.published) return;
++        this.published = key;
++        this.io.publish(state);
++    }
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index 1547d8c..8a70ea2 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -10,29 +10,23 @@ import "./rpc";
+ import "./userAssets";
+ import "./vesktopProtocol";
+ import { app, BrowserWindow, nativeTheme } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
+ import { parseShortcutCommand } from "shared/utils/keybind";
+ 
+ // eslint-disable-next-line no-duplicate-imports
+ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+-import {
+-    LEAN,
+-    LEAN_DISABLED_FEATURES,
+-    OVERLAY,
+-    logGpuDiagnostics,
+-    logGpuStatus,
+-    registerFrameInfo,
+-    registerUpdaterStub
+-} from "./frame";
++import { LEAN, LEAN_DISABLED_FEATURES, OVERLAY, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { refreshLauncher } from "./frameLauncher";
+ import { startFrameLog } from "./frameLog";
+ import { registerFramePower } from "./framePower";
++import { registerFrameUpdate } from "./frameUpdate";
+ import { initSocket } from "./ipcSocket";
+ import { initKeybinds, runShortcutCommand } from "./keybinds";
+-import { createWindows, mainWin, openDeepLink } from "./mainWindow";
++import { createWindows, isMainWindowSender, mainWin, openDeepLink } from "./mainWindow";
+ import { registerMediaPermissionsHandler } from "./mediaPermissions";
+ import { registerScreenShareHandler } from "./screenShare";
+ import { Settings, State } from "./settings";
+@@ -41,7 +35,6 @@ import { showWindow } from "./utils/showWindow";
+ import { isDeckGameMode } from "./utils/steamOS";
+ 
+ console.log("Frame Cord v" + app.getVersion() + " (based on Vesktop)");
+-registerUpdaterStub();
+ registerFrameInfo();
+ 
+ // Make the Vencord files use our DATA_DIR
+@@ -157,7 +150,18 @@ function init() {
+         for (const [name, register] of [
+             ["camera", registerFrameCamera],
+             ["encoder", registerFrameEncoder],
+-            ["power", registerFramePower]
++            ["power", registerFramePower],
++            [
++                "update",
++                () =>
++                    registerFrameUpdate({
++                        isAllowed: isMainWindowSender,
++                        send: state => {
++                            if (mainWin && !mainWin.isDestroyed())
++                                mainWin.webContents.send(IpcEvents.FRAME_UPDATE_CHANGED, state);
++                        }
++                    })
++            ]
+         ] as const) {
+             try {
+                 register();
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index ac5445a..6fc8ea4 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -6,6 +6,7 @@
+ 
+ import type { Node } from "@vencord/venmic";
+ import { ipcRenderer } from "electron/renderer";
++import type { UpdateState } from "main/frameUpdateCore";
+ import type { IpcMessage, IpcResponse } from "main/ipcCommands";
+ import type { Settings } from "shared/settings";
+ import type { KeybindStatus } from "shared/utils/keybind";
+@@ -122,6 +123,17 @@ export const VesktopNative = {
+             return () => void ipcRenderer.off(IpcEvents.FRAME_POWER_CHANGED, l);
+         }
+     },
++    /** Frame Cord: update check and one-click update (main/frameUpdate.ts). */
++    frameUpdate: {
++        get: () => invoke<UpdateState>(IpcEvents.FRAME_UPDATE_GET),
++        check: () => invoke<UpdateState>(IpcEvents.FRAME_UPDATE_CHECK),
++        /** Downloads and installs; does not restart. */
++        update: () => invoke<void>(IpcEvents.FRAME_UPDATE_START),
++        restart: () => invoke<void>(IpcEvents.FRAME_UPDATE_RESTART),
++        onChange: (cb: (s: UpdateState) => void) => {
++            ipcRenderer.on(IpcEvents.FRAME_UPDATE_CHANGED, (_, s: UpdateState) => cb(s));
++        }
++    },
+     /** Frame Cord: hardware-encoded Go Live (Steam Frame). */
+     frameEncoder: {
+         probe: () => invoke<{ ok: boolean; reason?: string }>(IpcEvents.FRAME_HWENC_PROBE),
+diff --git a/src/renderer/components/settings/FrameUpdate.tsx b/src/renderer/components/settings/FrameUpdate.tsx
+new file mode 100644
+index 0000000..97b8d04
+--- /dev/null
++++ b/src/renderer/components/settings/FrameUpdate.tsx
+@@ -0,0 +1,46 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { Button, Card, ErrorBoundary, Heading, Paragraph } from "@vencord/types/components";
++import { useUpdate } from "renderer/frame/update";
++import { actionLabel, isBusy, statusText } from "renderer/frame/updateStore";
++
++import { cl } from "./Settings";
++
++/** Always in the settings of the installed app: the running version, the state, check and update. */
++export const FrameUpdateCard = ErrorBoundary.wrap(
++    function FrameUpdateCard() {
++        const update = useUpdate();
++        const { state, waiting } = update;
++        if (!state?.supported) return null;
++
++        const action = actionLabel(state);
++        return (
++            <Card className={cl("update-card")}>
++                <Heading tag="h4">Frame Cord updates</Heading>
++                <Paragraph>You have version {state.running}.</Paragraph>
++                <Paragraph className={cl("update-status")}>{statusText(state)}</Paragraph>
++                {waiting && <Paragraph>Frame Cord shows a notice when your call ends.</Paragraph>}
++                {state.phase === "downloading" && (
++                    <div className={cl("update-bar")}>
++                        <div style={{ width: `${state.percent ?? 0}%` }} />
++                    </div>
++                )}
++                <div className={cl("update-buttons")}>
++                    {action && (
++                        <Button onClick={() => update.press()} disabled={isBusy(state)}>
++                            {action}
++                        </Button>
++                    )}
++                    <Button variant="secondary" onClick={() => update.check()} disabled={isBusy(state)}>
++                        Check for updates
++                    </Button>
++                </div>
++            </Card>
++        );
++    },
++    { noop: true }
++);
+diff --git a/src/renderer/components/settings/OutdatedVesktopWarning.tsx b/src/renderer/components/settings/OutdatedVesktopWarning.tsx
+deleted file mode 100644
+index 174b839..0000000
+--- a/src/renderer/components/settings/OutdatedVesktopWarning.tsx
++++ /dev/null
+@@ -1,27 +0,0 @@
+-/*
+- * Vesktop, a desktop app aiming to give you a snappier Discord Experience
+- * Copyright (c) 2025 Vendicated and Vesktop contributors
+- * SPDX-License-Identifier: GPL-3.0-or-later
+- */
+-
+-import { Button, Card, Heading, Paragraph } from "@vencord/types/components";
+-import { useAwaiter } from "@vencord/types/utils";
+-
+-import { cl } from "./Settings";
+-
+-export function OutdatedVesktopWarning() {
+-    const [isOutdated] = useAwaiter(VesktopNative.app.isOutdated);
+-
+-    if (!isOutdated) return null;
+-
+-    return (
+-        <Card variant="warning" className={cl("updater-card")}>
+-            <Heading tag="h4">Your Frame Cord is outdated!</Heading>
+-            <Paragraph>Staying up to date is important for security and stability.</Paragraph>
+-
+-            <Button onClick={() => VesktopNative.app.openUpdater()} variant="secondary">
+-                Open Updater
+-            </Button>
+-        </Card>
+-    );
+-}
+diff --git a/src/renderer/components/settings/Settings.tsx b/src/renderer/components/settings/Settings.tsx
+index 9f9fc20..4adc0d0 100644
+--- a/src/renderer/components/settings/Settings.tsx
++++ b/src/renderer/components/settings/Settings.tsx
+@@ -18,8 +18,8 @@ import { AutoStartToggle } from "./AutoStartToggle";
+ import { DeveloperOptionsButton } from "./DeveloperOptions";
+ import { DiscordBranchPicker } from "./DiscordBranchPicker";
+ import { FramePowerSection } from "./FramePower";
++import { FrameUpdateCard } from "./FrameUpdate";
+ import { NotificationBadgeToggle } from "./NotificationBadgeToggle";
+-import { OutdatedVesktopWarning } from "./OutdatedVesktopWarning";
+ import { UserAssetsButton } from "./UserAssets";
+ import { VesktopSettingsSwitch } from "./VesktopSettingsSwitch";
+ import { WindowsTransparencyControls } from "./WindowsTransparencyControls";
+@@ -204,7 +204,7 @@ export default ErrorBoundary.wrap(
+     function SettingsUI() {
+         return (
+             <section>
+-                <OutdatedVesktopWarning />
++                <FrameUpdateCard />
+                 <SettingsSections />
+             </section>
+         );
+diff --git a/src/renderer/components/settings/settings.css b/src/renderer/components/settings/settings.css
+index 415cca0..a2f3010 100644
+--- a/src/renderer/components/settings/settings.css
++++ b/src/renderer/components/settings/settings.css
+@@ -33,9 +33,50 @@
+     margin-bottom: 0;
+ }
+ 
+-.vcd-settings-updater-card {
++/* Frame Cord: update card and notice. Large targets for the laser pointer. */
++.vcd-settings-update-card {
+     padding: 1em;
+-    margin-bottom: 1em;
++    margin-bottom: 32px;
+     display: grid;
+-    gap: 0.5em;
++    gap: 0.75em;
++}
++
++.vcd-settings-update-status {
++    font-weight: 600;
++}
++
++.vcd-settings-update-bar {
++    height: 8px;
++    border-radius: 4px;
++    overflow: hidden;
++    background: var(--background-modifier-accent);
++}
++
++.vcd-settings-update-bar > div {
++    height: 100%;
++    background: var(--brand-500, #5865f2);
++}
++
++.vcd-settings-update-buttons {
++    display: flex;
++    flex-wrap: wrap;
++    gap: 1em;
++}
++
++.vcd-settings-update-buttons > button {
++    min-height: 44px;
++    min-width: 180px;
++}
++
++/* only the notice that carries our text */
++div:has(> .vcd-frame-update-notice) {
++    height: auto;
++    min-height: 48px;
++    line-height: 48px;
++}
++
++div:has(> .vcd-frame-update-notice) > button {
++    min-height: 36px;
++    min-width: 44px;
++    line-height: 20px;
+ }
+diff --git a/src/renderer/frame/update.tsx b/src/renderer/frame/update.tsx
+new file mode 100644
+index 0000000..28ea48b
+--- /dev/null
++++ b/src/renderer/frame/update.tsx
+@@ -0,0 +1,134 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Update button, the Vencord side of updateStore.ts: the notice at the top of Discord, the question during a
++// call, and the hook the settings card uses. Everything taken from Vencord is wrapped: when it changes, the
++// notice is missing or the question cannot be asked (then nothing restarts), and the settings card still works.
++
++import { Paragraph } from "@vencord/types/components";
++import { useForceUpdater } from "@vencord/types/utils";
++import { onceReady } from "@vencord/types/webpack";
++import { closeModal, Modal, openModal, SelectedChannelStore, useEffect } from "@vencord/types/webpack/common";
++
++import { actionLabel, noticeText, UpdateStore, UpdateUi } from "./updateStore";
++
++interface NoticesApi {
++    showNotice(notice: { message: unknown; buttonText: unknown; callback(data: { dismiss(): unknown }): void }): void;
++    popNotice(): unknown;
++    currentNotice?: { buttonText?: unknown };
++    noticesQueue: { buttonText?: unknown }[];
++}
++
++const notices = (): NoticesApi => (Vencord as any).Api.Notices;
++
++/** The store, redrawn on every change. */
++export function useUpdate() {
++    const redraw = useForceUpdater();
++    useEffect(() => update.subscribe(redraw), []);
++    return update;
++}
++
++function NoticeText() {
++    const { state } = useUpdate();
++    return <span className="vcd-frame-update-notice">{state && noticeText(state)}</span>;
++}
++
++function NoticeButton() {
++    const { state } = useUpdate();
++    const phase = state?.phase;
++    const hide = phase !== "available" && phase !== "ready" && phase !== "failed";
++    return <>{hide ? "Hide" : actionLabel(state!)}</>;
++}
++
++// one element each: our notice is recognised by its button
++let message: unknown;
++let button: unknown;
++const ours = (n?: { buttonText?: unknown }) => !!button && n?.buttonText === button;
++
++const notice: UpdateUi["notice"] = {
++    isUp() {
++        try {
++            return ours(notices().currentNotice) || notices().noticesQueue.some(ours);
++        } catch {
++            return false;
++        }
++    },
++    show() {
++        try {
++            message ??= <NoticeText />;
++            button ??= <NoticeButton />;
++            notices().showNotice({
++                message,
++                buttonText: button,
++                callback: ({ dismiss }) => {
++                    const phase = update.state?.phase;
++                    if (phase === "available" || phase === "ready" || phase === "failed") update.press();
++                    else void dismiss();
++                }
++            });
++            return true;
++        } catch (e) {
++            console.log("[FrameCord] update: cannot show a notice", String(e));
++            return false;
++        }
++    },
++    remove() {
++        try {
++            const { noticesQueue } = notices();
++            for (let i = noticesQueue.length - 1; i >= 0; i--) if (ours(noticesQueue[i])) noticesQueue.splice(i, 1);
++            if (ours(notices().currentNotice)) notices().popNotice();
++        } catch {}
++    }
++};
++
++let question: string | undefined;
++
++const ui: UpdateUi = {
++    notice,
++    inCall() {
++        try {
++            return !!SelectedChannelStore.getVoiceChannelId();
++        } catch {
++            return undefined;
++        }
++    },
++    ask(unsure, now, later) {
++        try {
++            if (question) closeModal(question);
++            question = openModal(props => {
++                const answer = (then: () => void) => () => {
++                    props.onClose();
++                    then();
++                };
++                return (
++                    <Modal
++                        {...props}
++                        size="sm"
++                        title={unsure ? "Restart Frame Cord" : "You are in a call"}
++                        actions={[
++                            { text: "After the call", variant: "secondary", onClick: answer(later) },
++                            { text: "Update now", variant: "primary", onClick: answer(now) }
++                        ]}
++                    >
++                        <Paragraph>
++                            {unsure
++                                ? "Frame Cord restarts for the update. If you are in a call, you leave it."
++                                : "Frame Cord restarts for the update and you leave the call."}
++                        </Paragraph>
++                    </Modal>
++                );
++            });
++            return true;
++        } catch (e) {
++            console.log("[FrameCord] update: cannot ask", String(e));
++            return false;
++        }
++    }
++};
++
++export const update = new UpdateStore(VesktopNative.frameUpdate, ui);
++
++onceReady.then(() => update.start()).catch(e => console.log("[FrameCord] update: setup failed", String(e)));
+diff --git a/src/renderer/frame/updateStore.ts b/src/renderer/frame/updateStore.ts
+new file mode 100644
+index 0000000..f0f199f
+--- /dev/null
++++ b/src/renderer/frame/updateStore.ts
+@@ -0,0 +1,239 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Update button, page side without React or Vencord (those are in update.tsx): one state for the notice and the
++// settings card, what a press does, the question during a call, when the notice shows, and the words.
++
++import type { UpdateState } from "main/frameUpdateCore";
++
++export interface UpdateNative {
++    get(): Promise<UpdateState>;
++    check(): Promise<UpdateState>;
++    update(): Promise<void>;
++    restart(): Promise<void>;
++    onChange(cb: (s: UpdateState) => void): void;
++}
++
++export interface UpdateUi {
++    /** In a voice channel (a call or Go Live); undefined when Discord's stores cannot be read. */
++    inCall(): boolean | undefined;
++    /** The question before a restart during a call. false: it could not be shown. */
++    ask(unsure: boolean, now: () => void, later: () => void): boolean;
++    notice: { isUp(): boolean; show(): boolean; remove(): void };
++}
++
++const CALL_POLL_MS = 2000;
++
++export class UpdateStore {
++    state: UpdateState | null = null;
++    /** "After the call": show the notice once the call has ended. */
++    waiting = false;
++    private restartWhenReady = false;
++    /** a download was asked for and the main process has not answered yet */
++    private starting = false;
++    /** "Update now" was answered during a call: the restart may end it */
++    private mayLeaveCall = false;
++    private timer: ReturnType<typeof setInterval> | undefined;
++    /** versions that had their notice: closing it lasts until the next start */
++    private readonly announced = new Set<string>();
++    private readonly listeners = new Set<() => void>();
++
++    constructor(
++        private readonly native: UpdateNative,
++        private readonly ui: UpdateUi
++    ) {}
++
++    start() {
++        this.native.onChange(s => this.apply(s));
++        this.native
++            .get()
++            .then(s => this.apply(s))
++            .catch(e => console.log("[FrameCord] update: no state", String(e)));
++    }
++
++    subscribe(listener: () => void) {
++        this.listeners.add(listener);
++        return () => void this.listeners.delete(listener);
++    }
++
++    check() {
++        this.native
++            .check()
++            .then(s => this.apply(s))
++            .catch(e => console.log("[FrameCord] update: check failed", String(e)));
++    }
++
++    /** The one button: Update, Restart now or Try again, whatever the state calls for. */
++    press() {
++        const phase = this.state?.phase;
++        if (phase === "available" || phase === "failed") {
++            this.guard(
++                asked => {
++                    this.mayLeaveCall = asked;
++                    void this.download(true);
++                },
++                () => {
++                    this.wait();
++                    void this.download(false);
++                }
++            );
++        } else if (phase === "ready") {
++            this.guard(
++                () => {
++                    this.stopWaiting();
++                    this.restart();
++                },
++                () => this.wait()
++            );
++        }
++    }
++
++    /** Runs `now`, or `later` if during a call that is what was answered. `asked`: there was a question. */
++    private guard(now: (asked: boolean) => void, later: () => void) {
++        const call = this.ui.inCall();
++        if (call === false) return now(false);
++        // no way to ask: never restart unasked
++        if (!this.ui.ask(call === undefined, () => now(true), later)) later();
++    }
++
++    private async download(thenRestart: boolean) {
++        if (thenRestart) this.stopWaiting();
++        this.starting = true;
++        try {
++            await this.native.update();
++        } catch (e) {
++            console.log("[FrameCord] update: could not start", String(e));
++            return this.stopWaiting();
++        } finally {
++            this.starting = false;
++        }
++        // only now: what the main process says from here on is about this download
++        this.restartWhenReady = thenRestart;
++        if (this.state) this.apply(this.state);
++    }
++
++    private restart() {
++        this.native.restart().catch(e => console.log("[FrameCord] update: could not restart", String(e)));
++    }
++
++    apply(state: UpdateState) {
++        this.state = state;
++        if (this.restartWhenReady && state.phase === "ready") {
++            this.restartWhenReady = false;
++            // a call may have started while it downloaded
++            if (!this.mayLeaveCall && this.ui.inCall() === true) this.wait();
++            else this.restart();
++        }
++        if (state.phase === "failed" || state.phase === "current") this.restartWhenReady = false;
++        this.announce();
++        this.changed();
++    }
++
++    private announce() {
++        const s = this.state;
++        if (!s?.supported) return;
++        const { phase, version, offer } = s;
++        if (phase === "current" || phase === "offline" || phase === "unknown" || (phase === "available" && !offer))
++            return this.ui.notice.remove();
++        if ((phase !== "available" && phase !== "ready") || !version || this.waiting) return;
++        // a notice that is up already shows this state itself
++        if (this.ui.notice.isUp() || (!this.announced.has(version) && this.ui.notice.show()))
++            this.announced.add(version);
++    }
++
++    private wait() {
++        this.waiting = true;
++        this.ui.notice.remove();
++        clearInterval(this.timer);
++        this.timer = setInterval(() => this.tick(), CALL_POLL_MS);
++        this.changed();
++    }
++
++    private stopWaiting() {
++        if (!this.waiting) return;
++        this.waiting = false;
++        clearInterval(this.timer);
++        this.changed();
++    }
++
++    private tick() {
++        const s = this.state;
++        // still on its way; "available" otherwise means a newer release, or a failure cleared by a check
++        if (this.starting || s?.phase === "downloading") return;
++        if (this.ui.inCall() === true) return;
++        this.stopWaiting();
++        // the promised notice, also for a version that had one before; closing it lasts like any other
++        const due = s?.phase === "ready" || s?.phase === "failed" || (s?.phase === "available" && s.offer);
++        if (due && this.ui.notice.show() && s?.version) this.announced.add(s.version);
++    }
++
++    private changed() {
++        for (const listener of this.listeners) listener();
++    }
++}
++
++const progress = (s: UpdateState) => (s.percent === null ? "." : `: ${s.percent} %.`);
++
++/** The one button's words; null for no button (nothing to do but check again). */
++export function actionLabel(s: UpdateState) {
++    switch (s.phase) {
++        case "available":
++            return "Update";
++        case "ready":
++            return "Restart now";
++        case "failed":
++            return "Try again";
++        case "downloading":
++            return "Downloading";
++        case "restarting":
++            return "Restarting";
++        default:
++            return null;
++    }
++}
++
++export const isBusy = (s: UpdateState) => s.checking || s.phase === "downloading" || s.phase === "restarting";
++
++/** The notice at the top of Discord. */
++export function noticeText(s: UpdateState) {
++    switch (s.phase) {
++        case "available":
++            return `Frame Cord ${s.version} is available.`;
++        case "downloading":
++            return `Downloading ${s.version ? `Frame Cord ${s.version}` : "the update"}${progress(s)}`;
++        case "ready":
++            return s.error ?? `Frame Cord ${s.version} is ready.`;
++        case "restarting":
++            return "Restarting Frame Cord...";
++        case "failed":
++            return `Frame Cord could not update. ${s.error}`;
++        default:
++            return "Frame Cord is up to date.";
++    }
++}
++
++/** The state line of the settings card. */
++export function statusText(s: UpdateState) {
++    if (s.checking && s.phase !== "downloading") return "Checking for updates...";
++    switch (s.phase) {
++        case "available":
++            return s.offer
++                ? `Version ${s.version} is available.`
++                : `Version ${s.version} is available. You went back from it earlier.`;
++        case "downloading":
++            return `Downloading ${s.version ? `version ${s.version}` : "the update"}${progress(s)}`;
++        case "ready":
++            return s.error ?? `Version ${s.version} is ready. Restart to use it.`;
++        case "restarting":
++            return "Restarting Frame Cord...";
++        case "failed":
++            return s.error!;
++        case "unknown":
++            return "Not checked yet.";
++        default:
++            return s.checkFailed ? "Could not check for updates. Check your connection." : "Frame Cord is up to date.";
++    }
++}
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 9d15ce8..b6b4b91 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -12,6 +12,7 @@ import "./rpc";
+ import "./frame/overlayCallBar";
+ import "./frame/overlayKeyboard";
+ import "./frame/power";
++import "./frame/update";
+ import "__patches__"; // auto generated by the build script
+ 
+ export * as Components from "./components";
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 621ea25..8cf7ebf 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -68,6 +68,11 @@ export const enum IpcEvents {
+     FRAME_OVERLAY_EDIT = "FC_OVERLAY_EDIT",
+     FRAME_OVERLAY_CALL_STATE = "FC_OVERLAY_CALL_STATE",
+     FRAME_OVERLAY_CALL_ACTION = "FC_OVERLAY_CALL_ACTION",
++    FRAME_UPDATE_GET = "FC_UPDATE_GET",
++    FRAME_UPDATE_CHECK = "FC_UPDATE_CHECK",
++    FRAME_UPDATE_START = "FC_UPDATE_START",
++    FRAME_UPDATE_RESTART = "FC_UPDATE_RESTART",
++    FRAME_UPDATE_CHANGED = "FC_UPDATE_CHANGED",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",

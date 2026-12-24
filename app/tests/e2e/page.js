@@ -351,6 +351,104 @@ test("backpressure: frames are written while the queue is short (desiredSize 0/-
     } finally { window.MediaStreamTrackGenerator = Real; stream?.getVideoTracks()[0].stop(); }
 });
 
+const toasts = [];
+/** The headset view on a Frame with a Nitro account; the encoder behaves per the size asked for. */
+async function headsetView({ quality, delivers, premiumType = 2, firstFrameMs = 2500 }) {
+    toasts.length = 0; logs.length = 0; gumCalls.length = 0;
+    Object.assign(sources.hd, { hardware: false, failed: false, live: false });
+    window.Vencord = { Webpack: { Common: {
+        showToast: t => toasts.push(t.text),
+        UserStore: { getCurrentUser: () => ({ premiumType }) }
+    } } };
+    const fe = (window.__fe = fakeEncoder()), start = fe.api.start;
+    fe.api.start = async o => {
+        const ok = await start(o);
+        if (!delivers(o)) clearInterval(fe.timer); // started, but no picture comes
+        return ok;
+    };
+    window.VesktopNative = { frame: { isGamescope: true }, frameEncoder: fe.api, virtmic: { stop: async () => {} } };
+    // the fake camera stands in for SteamVR's
+    const md = navigator.mediaDevices, enumerate = md.enumerateDevices.bind(md);
+    md.enumerateDevices = async () => (await enumerate()).map(d => ({ kind: d.kind, deviceId: d.deviceId, label: d.kind === "videoinput" ? "SteamVR" : d.label }));
+    window.__pickerCalls = []; window.liveCams = () => 0;
+    window.__pickerImpl = () => Promise.resolve({ id: "framecord:headset" });
+    const asked = [];
+    const getQuality = allow1080 => { asked.push(allow1080); return sources.clampQuality(...quality, true, allow1080); };
+    try {
+        const stream = await hv.getHeadsetDisplayMedia(getQuality, firstFrameMs);
+        return { fe, stream, asked, close: () => { stream.getVideoTracks()[0].stop(); clearInterval(fe.timer); delete window.Vencord; } };
+    } finally { md.enumerateDevices = enumerate; }
+}
+const sizes = fe => fe.starts.map(o => `${o.width}x${o.height}@${o.fps}`);
+
+test("1080p: the hardware encoder delivers, the stream is 1080p30 and nothing is said", async () => {
+    const S = await headsetView({ quality: [1080, 30], delivers: () => true });
+    try {
+        eq(sizes(S.fe), ["1920x1080@30"], "encoder sizes");
+        eq([sources.hd.hardware, sources.hd.live, sources.hd.failed], [true, true, false], "state");
+        eq(hw.hardwareSize(S.stream.getVideoTracks()[0]), { width: 1920, height: 1080 }, "size behind the placeholder");
+        eq(toasts, [], "no toast");
+    } finally { S.close(); }
+});
+
+test("1080p without a picture: hardware 720p instead, said once, not offered again in this run", async () => {
+    const S = await headsetView({ quality: [1080, 30], delivers: o => o.height <= 720 });
+    try {
+        eq(sizes(S.fe), ["1920x1080@30", "1280x720@30"], "encoder sizes");
+        eq(S.fe.stopIds, [S.fe.starts[0].streamId], "the silent 1080p encoder is stopped");
+        eq(toasts, ["1080p did not work. Streaming at 720p."], "one short sentence");
+        eq([sources.hd.failed, sources.hd.live], [true, false], "state");
+        eq(sources.offers1080(true), false, "not offered again");
+        eq(S.asked, [true, false], "asked for the quality again, without 1080p");
+        await waitFor(() => S.fe.sent > 0, 3000, "720p units");
+        eq(gumCalls.filter(c => c.video?.height?.max > 720).length, 0, "the camera never at 1080p");
+    } finally { S.close(); }
+});
+
+test("1080p: an encoder that does not start or ends before a picture also leads to 720p", async () => {
+    for (const how of ["false", "ended"]) {
+        const S = await headsetView({
+            quality: [1080, 30],
+            firstFrameMs: 60000,
+            delivers: o => {
+                if (o.height <= 720) return true;
+                if (how === "ended") setTimeout(() => window.__fe.end(1, "no 1080p"), 100);
+                return false;
+            }
+        });
+        try {
+            eq(sizes(S.fe).at(-1), "1280x720@30", how);
+            eq(sources.hd.failed, true, how);
+        } finally { S.close(); }
+    }
+});
+
+test("1080p stored but the account may not: 720p, the encoder is never asked for 1080p", async () => {
+    const S = await headsetView({ quality: [1080, 30], premiumType: 0, delivers: () => true });
+    try {
+        eq(sizes(S.fe), ["1280x720@30"], "encoder sizes");
+        eq(sources.hd.live, false, "state");
+        eq(toasts, [], "no toast");
+    } finally { S.close(); }
+});
+
+test("the encoder gives up during a stream: camera at 720p at most, said once", async () => {
+    const S = await headsetView({ quality: [1080, 30], delivers: () => true });
+    const changed = [];
+    const off = hw.onSoftwareFallback(t => changed.push(t));
+    const track = S.stream.getVideoTracks()[0];
+    try {
+        S.fe.end(1, "ffmpeg died");
+        S.fe.onEnded?.(1, "again");
+        await waitFor(() => changed.length, 8000, "fallback told");
+        eq(changed.length, 1, "told once");
+        eq(changed[0], track, "for this track");
+        eq(hw.hardwareSize(track), undefined, "no hardware picture anymore");
+        eq(toasts, ["Streaming without the hardware encoder. Games may stutter."], "one toast");
+        eq(gumCalls.filter(c => c.video?.height?.max).at(-1).video.height, { ideal: 720, max: 720 }, "software never at 1080p");
+    } finally { off(); S.close(); }
+});
+
 window.runAll = async only => {
     AUS = (await (await fetch("/aus.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
     VAAPI = await (await fetch("/vaapi.js")).text();

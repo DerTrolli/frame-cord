@@ -58,32 +58,31 @@ This procedure was written from the installer's code and has **not been run** on
 
 **Overlay only:** do not start it unless SteamVR is already running. Up to frame.24 connecting may start SteamVR's server and leave the headset stuck on passthrough (reported by [framecorder](https://github.com/coah80/framecorder#readme), not verified by us). Later versions check first, but that check has not been tried on a headset.
 
-## Test round for frame.25
+## Test round for 0.26.0
 
-The owner does this after the release, in this order. One step at a time; stop at the first step that is clearly wrong and note what was on screen. Steps 1 to 7 are the update. 8 to 10 can wait.
+The owner does this after the release. One step at a time; stop at the first step that is clearly wrong and note what was on screen. Steps 1 to 5 are the update itself, 6 to 8 can wait, 9 and 10 are the new window and only need step 1. It includes what the round for frame.25 left open.
 
 | # | Do this | Should happen | Why it is tested |
 | --- | --- | --- | --- |
-| 1 | Start Frame Cord, leave it open for two minutes, close it, start it again. Then in Konsole: `~/.local/share/frame-cord/install.sh --version` | `installed=1.7.3-frame.25`. You are still logged in, no welcome screen | Update from a real release |
-| 2 | Join a call with somebody | You hear each other | 1.7.3 has new permission rules |
-| 3 | Turn the camera on in the call, turn it off again | The other person sees the headset view, right colours | Same, and the camera feed on demand |
-| 4 | Go Live, pick Headset view. Look at the choices before you start | 720p and 30 fps are preselected | New default, once also for an old 480p |
-| 5 | Stream a game for five minutes. The viewer looks at strong red, green and blue, and at the edges of the picture | Colours as in the headset. No stripes, no green or black bar, no stutter | **The most important step:** colours and padding were never seen on a headset |
-| 6 | Stop, then stream one minute at 480p 30 fps and one minute at 720p 60 fps (stop in between: a running stream does not change) | A clean picture both times | Never tested with the hardware encoder |
+| 1 | Start Frame Cord **from Steam**, leave it open for two minutes, close it, start it again from Steam. Then look into Discord's settings, Frame Cord Settings | At the second start Frame Cord's own launch screen, no blank or white moment before Discord. You are still logged in. The card on top says version 0.26.0 | The update, the new launch screen and settings page |
+| 2 | Join a call. Turn the camera on and off | You hear each other, the other person sees the headset view | New permission rules since frame.25 |
+| 3 | Go Live, pick Headset view. Look at the choices before you start | 720p and 30 are preselected, 60 can still be picked | Everybody is put on it once |
+| 4 | Stream a game for five minutes. The viewer looks at strong red, green and blue, and at the edges of the picture | Colours as in the headset. No stripes, no green or black bar, no stutter. **No** message that it streams without the hardware encoder | **The most important step:** the hardware encoder when started from Steam, its colours and its padding were never seen on a headset |
+| 5 | Still streaming: take the headset off for a minute, put it on again | The viewer's picture is live again within a few seconds | New: the stream waits for the camera |
+| 6 | Stop, then one minute each at 480p 30, at 720p 60 and, with Nitro, at 1080p (test). Stop in between: a running stream does not change | A clean picture each time. At 1080p either that, or a message and a 720p stream | Never tested with the hardware encoder |
 | 7 | Close Frame Cord. Use passthrough and a game | Everything as before | Clean quit, camera feed restored |
 | 8 | `~/.local/share/frame-cord/install.sh --check` in Konsole | A readable report, no red, no names or addresses in it | First run on the real system |
-| 9 | Welcome screen with a throwaway profile, steps in [TESTING](TESTING.md#what-only-the-device-can-check) | Readable, all buttons work | Only new users see it |
-| 10 | SteamVR tab: first the smoke test over SSH from the owner's PC, then in the headset ([steps](OVERLAY-WINDOW.md#7-testing)) | The tab shows Discord, laser and keyboard work | Never used by hand. Off by default |
+| 9 | SteamVR runs, no call, the headset lies on the table. In Konsole or over SSH: `~/.local/share/frame-cord/install.sh --window-check` | After about a minute "Passed." | The start check. **Never use the window in the headset before it passed** |
+| 10 | The window in the headset, step by step: [OVERLAY-WINDOW, section 7](OVERLAY-WINDOW.md#7-testing) | See there. After switching the headset off with Frame Cord open, a message may say that the window is off: Frame Cord Settings, Switch it on again | Never used by hand |
+| 11 | Welcome screen with a throwaway profile, steps in [TESTING](TESTING.md#what-only-the-device-can-check) | Readable, all buttons work | Only new users see it |
 
-**After step 5, before you close the app:** a picture alone proves nothing. If the encoder refuses the new settings, Go Live switches to software encoding within 8 s without a word, and that picture is right too, only much heavier. So look in Konsole:
+**After step 4, before you close the app,** look in Konsole which encoder ran:
 
 ```bash
 grep -E 'streaming with the hardware encoder|hw-encode unavailable|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
 ```
 
-**Start Frame Cord from Steam for this**, not over SSH: Steam passes on its own library paths, and that alone kept the encoder from starting on Dec 24. The launcher with the fix (v7) arrives during one start and is used from the next: start Frame Cord, wait a minute, close it, start it again. `launcher.log` must then say `started by Steam: left its library paths out`. Without that line the old launcher is still running, and the encoder result says nothing about the fix.
-
-Good: only `streaming with the hardware encoder`. Any other line means the new hardware path did not work, even if the stream looked fine.
+Good: only `streaming with the hardware encoder`. Any other line means the hardware path did not work, even if the stream looked fine. **It has to be a start from Steam,** not over SSH: Steam passes on its own library paths, and that alone kept the encoder from starting on Dec 24. `launcher.log` then says `started by Steam: left its library paths out`.
 
 **If only the stream is wrong,** close Frame Cord and start it from Konsole without the hardware encoder. This lasts until it is closed:
 
@@ -91,9 +90,9 @@ Good: only `streaming with the hardware encoder`. Any other line means the new h
 FRAME_CORD_HWENC=0 ~/.local/bin/frame-cord
 ```
 
-**If something is wrong:** `~/.local/share/frame-cord/install.sh --rollback`, then start Frame Cord again. That goes back to frame.24, and frame.25 is not installed again by itself. The app's log of the bad run is `~/.local/share/frame-cord/app.log`; after the next start it is `app.log.1`.
+**If something is wrong:** `~/.local/share/frame-cord/install.sh --rollback`, then start Frame Cord again. That goes back to frame.25, and 0.26.0 is not installed again by itself. The app's log of the bad run is `~/.local/share/frame-cord/app.log`; after the next start it is `app.log.1`.
 
-The floating window is not part of this: its rules are in the code, but the app does not use them yet.
+**The update button** can only be seen fully with the version after this one. Until then: Check for updates in the card says that this is the newest version.
 
 ## The next two sessions
 

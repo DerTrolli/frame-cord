@@ -11,13 +11,24 @@
 #                              (uses FILE.sha256 next to it, if present)
 #   install.sh --rollback      switch back to the previous version
 #   install.sh --no-autostart  do not start Frame Cord at login
+#   install.sh --autostart     start Frame Cord at login again (a first install does that anyway;
+#                              later runs keep your choice)
+#   install.sh --update        what the app's Update button runs: not interactive, no colours, keeps
+#                              your autostart choice, also installs a version you rolled back from.
+#                              Prints "state=downloading version=X", "progress=0..100",
+#                              "state=installed version=X", "state=current version=X" or
+#                              "error=<sentence>"; exit 0 or 1.
 #   install.sh --remove        remove everything this script added
 #   install.sh --check         health report to paste into a GitHub issue (read-only,
 #                              works offline; common personal data is removed, names can
 #                              remain). Also saved to ~/.local/share/frame-cord/check.txt.
 #                              Exit 1 on a problem.
+#   install.sh --window-check  start test of the SteamVR window (beta), for before you use it in
+#                              the headset: SteamVR must run and no call. Starts Frame Cord with the
+#                              window for 45 s, closes it and says "Passed" or "Problem: ...".
+#                              Never starts SteamVR. Exit 1 on a problem.
 #   install.sh --version       print "installed=<version|none>" and "available=<version|unknown>"
-#                              (one quick release check, offline-safe; for the Trolli Tools menu)
+#                              (a quick release check, offline-safe; for the Trolli Tools menu and the app)
 #   install.sh --yes           non-interactive (for the Trolli Tools menu): no banner,
 #                              no next-steps block, never reads stdin
 #
@@ -63,12 +74,15 @@ CLEAN_UNPACK=""
 cleanup() {
   [ -n "$CLEAN_DL" ] && rm -rf "$CLEAN_DL"
   [ -n "$CLEAN_UNPACK" ] && rm -rf "$CLEAN_UNPACK"
+  [ -n "$METER_PID" ] && kill "$METER_PID" 2>/dev/null
   return 0
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 QUIET=0
+UPDATE=0       # --update: the app reads stdout, see emit()
+METER_PID=""   # the progress printer of --update
 # Output follows the Trolli Tools terminal style (frame-hand-tests docs/STYLE.md, section 14).
 # The block between the markers is a verbatim copy of frame-hand-tests trolli-tools/lib/style.sh
 # (this installer runs as one file through curl | bash, so it cannot source it). Change it there, then copy.
@@ -105,9 +119,13 @@ say() { [ "$QUIET" = 1 ] || tt_info "$*"; }
 ok() { [ "$QUIET" = 1 ] || tt_ok "$*"; }
 warn() { [ "$QUIET" = 1 ] || tt_warn "$*"; }
 dim() { [ "$QUIET" = 1 ] || tt_dim "$*"; }
+# A line for the app (--update). The app may be gone: a failed write must not end the install.
+emit() { printf '%s\n' "$*" 2>/dev/null; return 0; }
+# die MESSAGE [SENTENCE]: SENTENCE is what --update reports when MESSAGE names a path or is longer.
 die() {
-  log "ERROR: $*"
-  tt_die "$*"
+  log "ERROR: $1"
+  [ "$UPDATE" = 1 ] && emit "error=${2:-$1}"
+  tt_die "$1"
 }
 log() {
   mkdir -p "$BASE" 2>/dev/null || return 0
@@ -164,12 +182,30 @@ set_link() {
   ln -sfn "$ver" "$APPS/.$name.new" && mv -T -f "$APPS/.$name.new" "$APPS/$name"
 }
 
+# The version folders that a process of yours runs from (the app, its helpers, the overlay).
+running_versions() {
+  local root exe
+  root="$(readlink -f "$APPS")" || return 0
+  readlink /proc/[0-9]*/exe 2>/dev/null | while IFS= read -r exe; do
+    case "$exe" in "$root"/[!.]*/*) exe="${exe#"$root"/}"; printf '%s\n' "${exe%%/*}" ;; esac
+  done | sort -u
+}
+
 # Make version $1 the current one; the old current becomes "previous".
 activate() {
-  local new="$1" old
+  local new="$1" old keep running v
   old="$(current_version || true)"
+  running="$(running_versions)"
   if [ -n "$old" ] && [ "$old" != "$new" ]; then
-    set_link previous "$old" || return 1
+    # A second install while the app runs: the outgoing version never started, so rollback stays
+    # with the one that runs (unless that is one you rolled back from).
+    keep="$old"
+    if ! printf '%s\n' "$running" | grep -qxF -- "$old"; then
+      for v in $running; do
+        [ "$v" = "$new" ] || [ "$v" = "$(cat "$SKIP_FILE" 2>/dev/null)" ] || keep="$v"
+      done
+    fi
+    set_link previous "$keep" || return 1
   fi
   set_link current "$new" || return 1
   # Remove stale unpack dirs from interrupted installs (we hold the lock and
@@ -178,12 +214,14 @@ activate() {
   for d in "$APPS"/.unpack.*; do
     [ -d "$d" ] && rm -rf "$d"
   done
-  # Keep only current and previous (this also drops any leftover $ver.old).
+  # Keep only current, previous and what is running right now: the app restarts its helpers from its
+  # folder (this also drops any leftover $ver.old).
   keep_prev="$(basename "$(readlink "$APPS/previous" 2>/dev/null || echo .)")"
   for d in "$APPS"/*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     d="$(basename "$d")"
-    [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || rm -rf "${APPS:?}/$d"
+    [ "$d" = "$new" ] || [ "$d" = "$keep_prev" ] || printf '%s\n' "$running" | grep -qxF -- "$d" \
+      || rm -rf "${APPS:?}/$d"
   done
   log "now on version $new (previous: ${old:-none})"
   return 0
@@ -194,24 +232,25 @@ activate() {
 # install_tarball TARBALL EXPECTED_SHA256_OR_EMPTY VERSION
 install_tarball() {
   local tarball="$1" want="$2" ver="$3" got tmp top
-  valid_version "$ver" || die "Unsafe version string: $ver"
+  valid_version "$ver" || die "Unsafe version string: $ver" "The downloaded version name is not valid."
   if [ -n "$want" ]; then
     got="$(sha256sum "$tarball" | cut -d' ' -f1)"
-    [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded."
+    [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded." \
+      "The download was damaged, so it was not installed."
     ok "Checksum OK."
   else
     warn "No checksum available, skipping verification."
   fi
   if tar -tzf "$tarball" 2>/dev/null | grep -qE '(^/|(^|/)\.\.(/|$))'; then
-    die "Tarball contains unsafe paths, refusing to unpack."
+    die "Tarball contains unsafe paths, refusing to unpack." "The downloaded update is not safe to unpack."
   fi
   mkdir -p "$APPS"
-  tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS."
+  tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS." "Frame Cord could not write to its folder."
   CLEAN_UNPACK="$tmp"
-  tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball."
+  tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball." "The downloaded update could not be unpacked."
   top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   if [ -z "$top" ] || [ ! -f "$top/frame-cord" ]; then
-    die "The tarball has no frame-cord executable in its top directory."
+    die "The tarball has no frame-cord executable in its top directory." "The downloaded update is not complete."
   fi
   chmod +x "$top/frame-cord"
   # Move any existing copy aside; it is deleted only after activation worked.
@@ -219,18 +258,18 @@ install_tarball() {
   rm -rf "${APPS:?}/$ver.old"
   if [ -e "$APPS/$ver" ] || [ -L "$APPS/$ver" ]; then
     aside="$APPS/$ver.old"
-    mv "$APPS/$ver" "$aside" || die "Could not move the existing version $ver aside."
+    mv "$APPS/$ver" "$aside" || die "Could not move the existing version $ver aside." "Frame Cord could not write to its folder."
   fi
   if ! mv "$top" "$APPS/$ver"; then
     [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
-    die "Could not move the new version into place."
+    die "Could not move the new version into place." "Frame Cord could not write to its folder."
   fi
   rm -rf "$tmp"
   CLEAN_UNPACK=""
   if ! activate "$ver"; then
     rm -rf "${APPS:?}/$ver"
     [ -n "$aside" ] && mv "$aside" "$APPS/$ver"
-    die "Could not switch to version $ver; kept the old one."
+    die "Could not switch to version $ver; kept the old one." "Frame Cord could not switch to the new version."
   fi
   [ -z "$aside" ] || rm -rf "$aside"
   ok "Installed version $ver."
@@ -281,7 +320,7 @@ fetch_self() {
   return 1
 }
 
-# Fill LATEST_TAG, LATEST_TARBALL_URL, LATEST_SHA_URL for the newest app-v release.
+# Fill LATEST_VERSION, LATEST_TARBALL_URL, LATEST_SHA_URL, LATEST_SIZE for the newest app-v release.
 find_latest() {
   local dir="$1" max="$2" rel
   rel="$dir/release.json"
@@ -310,26 +349,62 @@ for r in rels:
         continue
     ver = tag[5:]
     tar = sha = ""
+    size = 0
     for a in r.get("assets", []):
         if a.get("name") == "frame-cord-%s-arm64.tar.gz" % ver:
             tar = a.get("url", "")
+            size = a.get("size") if isinstance(a.get("size"), int) else 0
         elif a.get("name") == "frame-cord-%s-arm64.tar.gz.sha256" % ver:
             sha = a.get("url", "")
     if tar:
-        print(ver); print(tar); print(sha)
+        print(ver); print(tar); print(sha); print(size)
         sys.exit(0)
 sys.exit(1)
 ' "$1")" || return 1
   LATEST_VERSION="$(printf '%s\n' "$out" | sed -n 1p)"
   LATEST_TARBALL_URL="$(printf '%s\n' "$out" | sed -n 2p)"
   LATEST_SHA_URL="$(printf '%s\n' "$out" | sed -n 3p)"
+  LATEST_SIZE="$(printf '%s\n' "$out" | sed -n 4p)"
   valid_version "$LATEST_VERSION"
 }
 
+# --update: print "progress=N" (0..99) while FILE grows towards TOTAL bytes.
+progress_meter() {
+  local file="$1" total="$2" got p last=""
+  while kill -0 "$$" 2>/dev/null; do
+    got="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+    p=$((got * 100 / total))
+    [ "$p" -le 99 ] || p=99
+    [ "$p" = "$last" ] || { emit "progress=$p"; last="$p"; }
+    sleep 0.3
+  done
+}
+
+# Download the release tarball to $1, with progress lines for --update.
+download_tarball() {
+  local out="$1" rc size="${LATEST_SIZE:-0}"
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+  if [ "$UPDATE" = 1 ] && [ "$size" -gt 0 ]; then
+    progress_meter "$out" "$size" 9>&- &
+    METER_PID=$!
+  fi
+  gh_get "$LATEST_TARBALL_URL" "$out" "application/octet-stream" 900
+  rc=$?
+  if [ -n "$METER_PID" ]; then
+    kill "$METER_PID" 2>/dev/null
+    wait "$METER_PID" 2>/dev/null
+    METER_PID=""
+    [ "$rc" != 0 ] || emit "progress=100"
+  fi
+  return $rc
+}
+
 # Download and install the latest release. $1 = max seconds for the metadata call.
-# $2 = "background" for quiet mode (returns instead of exiting on "no network").
+# $2 = "background" for quiet mode (returns instead of exiting on "no network"), "update" for --update.
+# Sets INSTALL_RESULT (installed or current) and INSTALL_VERSION.
 install_latest() {
   local meta_max="$1" mode="$2" tmp want cur prev
+  INSTALL_RESULT="" INSTALL_VERSION=""
   have curl || die "curl is missing."
   have python3 || die "python3 is missing."
   load_token
@@ -340,12 +415,14 @@ install_latest() {
       log "update check: no release information (offline, no access, or none published)"
       return 0
     fi
-    die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN."
+    die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN." \
+      "Could not reach the download server. Check your connection."
   fi
   cur="$(current_version || true)"
   if [ -n "$cur" ] && ! version_gt "$LATEST_VERSION" "$cur"; then
     say "Already up to date ($cur; latest release is $LATEST_VERSION)."
     log "update check: on $cur, latest is $LATEST_VERSION, nothing newer"
+    INSTALL_RESULT=current INSTALL_VERSION="$cur"
     return 0
   fi
   if [ "$mode" = background ]; then
@@ -357,16 +434,17 @@ install_latest() {
   fi
   if ! need_space; then
     [ "$mode" = background ] && { log "update check: $NEED_SPACE_MSG"; return 0; }
-    die "$NEED_SPACE_MSG"
+    die "$NEED_SPACE_MSG" "Not enough free space for the update."
   fi
   say "Downloading version $LATEST_VERSION..."
+  [ "$UPDATE" != 1 ] || emit "state=downloading version=$LATEST_VERSION"
   log "downloading $LATEST_VERSION (current: ${cur:-none})"
-  gh_get "$LATEST_TARBALL_URL" "$tmp/app.tar.gz" "application/octet-stream" 900 \
-    || { [ "$mode" = background ] && { log "download failed"; return 0; }; die "Download failed."; }
+  download_tarball "$tmp/app.tar.gz" \
+    || { [ "$mode" = background ] && { log "download failed"; return 0; }; die "Download failed." "The download did not finish."; }
   want=""
   if [ -n "$LATEST_SHA_URL" ]; then
     gh_get "$LATEST_SHA_URL" "$tmp/app.sha256" "application/octet-stream" 60 \
-      || { [ "$mode" = background ] && { log "checksum download failed"; return 0; }; die "Checksum download failed."; }
+      || { [ "$mode" = background ] && { log "checksum download failed"; return 0; }; die "Checksum download failed." "The checksum could not be downloaded."; }
     want="$(awk 'NF{print tolower($1); exit}' "$tmp/app.sha256")"
     case "$want" in
       *[!0-9a-f]*|'') die "The checksum file is not valid." ;;
@@ -374,10 +452,22 @@ install_latest() {
     [ "${#want}" = 64 ] || die "The checksum file is not valid."
   else
     [ "$mode" = background ] && { log "no checksum asset, not installing"; return 0; }
-    die "The release has no .sha256 asset."
+    die "The release has no .sha256 asset." "The release has no checksum, so it was not installed."
   fi
   install_tarball "$tmp/app.tar.gz" "$want" "$LATEST_VERSION"
   rm -f "$SKIP_FILE"
+  INSTALL_RESULT=installed INSTALL_VERSION="$LATEST_VERSION"
+}
+
+# After an update in the background or from the app: keep the installer copy and the launcher
+# current too (fixes reach existing installs).
+refresh_self_and_launcher() {
+  if fetch_self 5; then
+    log "installer copy refreshed"
+    "$SELF_COPY" --refresh-launcher </dev/null >/dev/null 2>&1 9>&- && log "launcher refreshed"
+  else
+    log "installer copy not refreshed"
+  fi
 }
 
 # ---- launcher and desktop entries ------------------------------------------
@@ -1096,16 +1186,228 @@ do_check() {
   return "$problems"
 }
 
-# do_version: machine-readable versions for the Trolli Tools menu. Never fails, and asks
-# GitHub once with a short time limit so a menu never waits long on a bad network.
+# ---- --window-check: the start test of the SteamVR window -------------------------------------
+# One command for an SSH shell: start Frame Cord with the overlay for a limited time, then look
+# whether SteamVR's compositor is still the same and whether anything crashed or complained. It
+# works with any installed launcher (FRAME_CORD_STOP_AFTER) and puts back what it changes.
+WC_SECONDS="${FRAME_CORD_WINDOW_CHECK_SECONDS:-45}" # the override is for the tests
+WC_LAUNCHER="" WC_WAS_RUNNING=0 WC_STARTED=0 WC_KEEP=""
+WC_GUARD="${XDG_CONFIG_HOME:-$HOME/.config}/frame-cord/overlay-run.json"
+
+wc_pids() { pgrep -x "$1" 2>/dev/null | sort -n | tr '\n' ' '; }
+
+# Main processes of the installed app (not Chromium's helpers, not our own tools).
+wc_app_mains() {
+  local pat l r p c
+  rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+  pat="$(rx "$APPS/current/")"
+  for l in current previous; do
+    r="$(readlink -f "$APPS/$l" 2>/dev/null)"
+    [ -n "$r" ] && pat="$pat|$(rx "$r/")"
+  done
+  for p in $(pgrep -u "$(id -u)" -f "$pat" 2>/dev/null); do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in ''|*--type=*|*/fc-overlay\ *|*crashpad_handler*) ;; *) echo "$p" ;; esac
+  done
+}
+
+# Was the window's marker written by the app that runs now (after its start, a second of rounding allowed)?
+wc_marker_is_new() {
+  local p age mark
+  mark="$(stat -c %Y "$WC_GUARD" 2>/dev/null)" || return 1
+  for p in $(wc_app_mains); do
+    age="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
+    [ -n "$age" ] && [ "$mark" -ge $(($(date +%s) - age - 1)) ] && return 0
+  done
+  return 1
+}
+
+wc_stop() {
+  [ -n "$WC_LAUNCHER" ] || return 0
+  if kill -0 "$WC_LAUNCHER" 2>/dev/null; then
+    kill -TERM "$WC_LAUNCHER" 2>/dev/null
+    for _ in $(seq 1 30); do
+      kill -0 "$WC_LAUNCHER" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -0 "$WC_LAUNCHER" 2>/dev/null && stop_everything
+  fi
+  wait "$WC_LAUNCHER" 2>/dev/null
+  WC_LAUNCHER=""
+}
+
+# Runs on every way out, also Ctrl+C and a closed SSH session.
+wc_restore() {
+  trap '' HUP INT TERM PIPE # PIPE: the SSH session that read our output is gone
+  wc_stop
+  [ "$WC_STARTED" = 1 ] || return 0
+  WC_STARTED=0
+  # The window's protection marker: as it was before, or "off" when the test failed.
+  if [ -n "$WC_KEEP" ]; then printf '%s\n' "$WC_KEEP" >"$WC_GUARD" 2>/dev/null; else rm -f "$WC_GUARD"; fi
+  if [ "$WC_WAS_RUNNING" = 1 ]; then
+    # in a subshell that takes signals again, or the launcher could not be stopped later
+    ( trap - HUP INT TERM PIPE; FRAME_CORD_UPDATE=0 exec setsid "$BIN" ) </dev/null >/dev/null 2>&1 &
+    say "Starting Frame Cord again, as it was running before."
+  fi
+}
+
+# Lines of this run that show what went wrong.
+WC_BAD='helper reports error|overlay: (start|setup) failed|overlay: cannot start|not restarting the helper|helper error:|helper exited \(code ([1-9]|null)|GPU upload failed|SetOverlayTexture failed|upload failed|VkResult|frame copy failed|compositor is gone|loop does not answer'
+
+do_window_check() {
+  local before after t0 i lines run starts ran mark=1 app_log="$BASE/app.log" problems=() shown="" full="" version
+  [ -x "$APPS/current/frame-cord" ] && [ -x "$BIN" ] || die "Problem: Frame Cord is not installed. Run the installer first."
+  have pgrep || die "Problem: pgrep is missing."
+  # Never start SteamVR: without it there is nothing to test.
+  [ -n "$(wc_pids vrserver)" ] || die "Problem: SteamVR is not running. Start it (turn the headset on), then run this again."
+  before="$(wc_pids vrcompositor)"
+  [ -n "$before" ] || die "Problem: SteamVR's compositor is not running. Restart SteamVR, then run this again."
+  i="/run/user/$(id -u)"
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$i" ] || export XDG_RUNTIME_DIR="$i"
+  # The app belongs into the gamescope session. A terminal in the KDE desktop has that desktop's display instead:
+  # without these variables the launcher takes the session's own, as it does over SSH.
+  i=""
+  [ "${XDG_CURRENT_DESKTOP:-gamescope}" = gamescope ] || i="$(timeout 5 systemctl --user show-environment 2>/dev/null)"
+  if grep -qx 'XDG_CURRENT_DESKTOP=gamescope' <<<"$i" && grep -qE '^(WAYLAND_)?DISPLAY=.' <<<"$i"; then
+    unset DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+  fi
+
+  version="$(current_version || true)"
+  [ -z "$(wc_app_mains)" ] || WC_WAS_RUNNING=1
+  if have pactl && i="$(timeout 5 pactl list source-outputs 2>/dev/null)"; then
+    if grep -q 'application.process.binary = "frame-cord"' <<<"$i"; then
+      die "Problem: Frame Cord is using the microphone: you seem to be in a call. Leave it, then run this again."
+    fi
+  elif [ "$WC_WAS_RUNNING" = 1 ]; then
+    say "Cannot tell whether a call is running. This test ends one: press Ctrl+C in the next 5 seconds if you are in one."
+    sleep 5
+  fi
+  WC_KEEP=""
+  # "running", written by the app that runs now, is no bad end: closing it for the test removes it. An older one is.
+  if [ -f "$WC_GUARD" ] && { grep -q '"off"' "$WC_GUARD" || ! wc_marker_is_new; }; then
+    WC_KEEP="$(cat "$WC_GUARD" 2>/dev/null)"
+  fi
+  trap 'wc_restore; cleanup' EXIT
+  WC_STARTED=1
+
+  say "Starting Frame Cord $version with its SteamVR window for $WC_SECONDS seconds. Leave the headset off."
+  [ "$WC_WAS_RUNNING" = 0 ] || say "The running Frame Cord is closed for this and started again afterwards."
+  log "window check: start"
+  t0="$(date +%s)"
+  FRAME_CORD_OVERLAY=1 FRAME_CORD_UPDATE=0 FRAME_CORD_RESTARTS=0 FRAME_CORD_STOP_AFTER="$WC_SECONDS" \
+    "$BIN" </dev/null >/dev/null 2>&1 &
+  WC_LAUNCHER=$!
+  for ((i = 0; i < WC_SECONDS + 20; i++)); do
+    kill -0 "$WC_LAUNCHER" 2>/dev/null || break
+    after="$(wc_pids vrcompositor)"
+    if [ "$after" != "$before" ] && [ -n "$(wc_pids vrserver)" ]; then
+      problems+=("SteamVR's compositor stopped or started again while Frame Cord ran (was ${before% }, now ${after:-none}).")
+      WC_KEEP='{"state":"off","reason":"compositor"}'
+      break
+    fi
+    sleep 1
+  done
+  if [ "${#problems[@]}" = 0 ] && kill -0 "$WC_LAUNCHER" 2>/dev/null; then
+    problems+=("Frame Cord did not close by itself after $WC_SECONDS seconds.")
+  fi
+  ran=$(($(date +%s) - t0))
+  wc_stop
+  sleep 1 # a compositor that dies late
+  after="$(wc_pids vrcompositor)"
+  if [ "${#problems[@]}" = 0 ] && [ "$after" != "$before" ]; then
+    problems+=("SteamVR's compositor is not the same after the test (was ${before% }, now ${after:-none}).")
+    WC_KEEP='{"state":"off","reason":"compositor"}'
+  fi
+
+  # What the run itself wrote
+  run="$(awk '/window check: start$/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$LOG" 2>/dev/null)"
+  starts="$(grep -c 'launcher: starting ' <<<"$run")"
+  # "stopped": by a TERM to the launcher, its time box if the time is right, not because the app ended
+  grep -q 'launcher: stopped$' <<<"$run" && full=1
+  # Another launcher closes our run first, and starts its own once everything of ours is gone
+  if awk '/launcher: starting / { s = 1 } s && /launcher: closing a running instance/ { f = 1 } END { exit !f }' <<<"$run" ||
+    [ "$starts" -gt 1 ] || { [ -z "$full" ] && grep -qE 'launcher: .*another (launch|instance)' <<<"$run"; }; then
+    # From Steam, for example. The log and the marker now belong to that run: leave both, and the app, alone.
+    WC_STARTED=0
+    log "window check: started a second time"
+    tt_info "Problem: Frame Cord was started a second time during the test, so this says nothing."
+    say "Close Frame Cord and run it again. Do not start it while the test runs."
+    return 1
+  fi
+  if [ "$starts" = 0 ]; then
+    problems+=("The launcher did not start Frame Cord.")
+    app_log=/dev/null
+  elif [ "${#problems[@]}" = 0 ] && [ -z "$full" ]; then
+    problems+=("Frame Cord ended by itself after $ran seconds.")
+  elif [ "${#problems[@]}" = 0 ] && [ "$ran" -lt $((WC_SECONDS - 1)) ]; then
+    problems+=("The test was stopped after $ran of $WC_SECONDS seconds, so this says nothing. Run it again.")
+    mark=0
+  fi
+  lines=""
+  if [ -f "$app_log" ]; then
+    lines="$(tr -d '\000' <"$app_log" | grep -F '[FrameCord] overlay')"
+  fi
+  if [ -z "$lines" ] && [ "${#problems[@]}" = 0 ]; then
+    problems+=("Frame Cord ran without its SteamVR window, so nothing was tested. Does it run in the headset's own screen?")
+    mark=0
+  elif ! grep -q 'helper ready' <<<"$lines"; then
+    problems+=("The overlay's helper never connected: there was no window.")
+  fi
+  # No picture is a fault only if none came later: the page may have loaded slowly
+  if grep -qE "$WC_BAD" <<<"$lines" ||
+    { grep -q 'delivers no frames' <<<"$lines" && ! grep -qE 'overlay shown|window: shown at' <<<"$lines"; }; then
+    problems+=("Frame Cord's log has errors from the overlay.")
+  fi
+  if have coredumpctl; then
+    i="$(coredumpctl list --since "@$t0" --no-pager 2>/dev/null | grep -E 'vrcompositor|vrserver|fc-overlay|frame-cord')"
+    [ -z "$i" ] || problems+=("A program crashed during the test: $(grep -oE '/[^ ]*' <<<"$i" | sed 's!.*/!!' | sort -u | tr '\n' ' ')")
+  fi
+
+  if [ "${#problems[@]}" = 0 ]; then
+    grep -q 'window: shown at' <<<"$lines" && shown=1
+    ok "Passed. SteamVR's compositor kept running, the overlay started, no crash and no errors."
+    if ! grep -q 'floating window: yes' <<<"$lines"; then
+      say "This version had no floating window: what was tested is the tab in the SteamVR menu."
+    elif [ -z "$shown" ]; then
+      say "The window was not shown (that needs a worn headset), so only the start is tested."
+    fi
+    say "Next: try it in the headset, one thing at a time (docs/OVERLAY-WINDOW.md, section 7)."
+    log "window check: passed"
+    return 0
+  fi
+  for i in "${problems[@]}"; do
+    tt_info "Problem: $i"
+    log "window check: problem: $i"
+  done
+  # A test that failed leaves the window marked as off, with the app's own reason if it wrote one.
+  [ "${#problems[@]}" = 1 ] || mark=1
+  if [ "$mark" = 0 ]; then
+    return 1
+  elif grep -q '"off"' "$WC_GUARD" 2>/dev/null; then
+    WC_KEEP="$(cat "$WC_GUARD")"
+  elif [[ "$WC_KEEP" != *'"off"'* ]]; then
+    WC_KEEP='{"state":"off","reason":"unclean"}'
+  fi
+  mkdir -p "$(dirname "$WC_GUARD")" 2>/dev/null
+  i="$(grep -E "$WC_BAD|delivers no frames" <<<"$lines" | head -n 6)"
+  [ -n "$i" ] || i="$(tail -n 6 <<<"$lines")"
+  [ -n "$i" ] || i="$(tail -n 6 "$LOG" 2>/dev/null)"
+  printf '%s\n' "$i" | redact | sed 's/^/  /'
+  say "Do not use the window in the headset. It is marked as off: Frame Cord starts without it until you switch it on"
+  say "again in its settings. Send these lines and ~/.local/share/frame-cord/app.log to whoever helps you."
+  return 1
+}
+
+# do_version: machine-readable versions for the Trolli Tools menu and the app. Never fails, and asks
+# GitHub with short time limits so a menu never waits long on a bad network: once, and a second time
+# for the release list when "latest" is another kind of release.
 do_version() {
   local cur tmp avail=unknown
   cur="$(current_version || true)"
   if have curl && have python3 && tmp="$(mktemp -d)"; then
     CLEAN_DL="$tmp"
     load_token
-    if gh_get "$API/repos/$REPO/releases/latest" "$tmp/release.json" "application/vnd.github+json" 4 \
-      && parse_release "$tmp/release.json" 2>/dev/null; then
+    if find_latest "$tmp" 4 2>/dev/null; then
       avail="$LATEST_VERSION"
     fi
   fi
@@ -1117,14 +1419,17 @@ usage() {
 }
 
 main() {
-  local mode=install from="" autostart=1 yes=0 interactive=0
+  local mode=install from="" autostart="" yes=0 interactive=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --from) [ $# -ge 2 ] || die "--from needs a file."; from="$2"; mode=from; shift ;;
       --rollback) mode=rollback ;;
       --remove) mode=remove ;;
       --no-autostart) autostart=0 ;;
+      --autostart) autostart=1 ;;
+      --update) mode=update; UPDATE=1; QUIET=1; trap '' PIPE ;;
       --check) mode=check ;;
+      --window-check) mode=window-check ;;
       --version) mode=version ;;
       --yes|-y) yes=1 ;;
       --background-update) mode=background; QUIET=1 ;;
@@ -1139,6 +1444,7 @@ main() {
   # --check is read-only and works offline: report and stop before anything else.
   if [ "$mode" = check ]; then do_check; exit $?; fi
   if [ "$mode" = version ]; then do_version; exit 0; fi
+  if [ "$mode" = window-check ]; then do_window_check; exit $?; fi
   have tar && have sha256sum || die "tar and sha256sum are required."
   case "$mode" in install|from) [ "$yes" = 1 ] || interactive=1 ;; esac
   [ "$interactive" = 0 ] || banner
@@ -1169,6 +1475,10 @@ main() {
     exec 9>"$BASE/.lock"
     if [ "$mode" = background ]; then
       flock -n 9 || { log "update check: another installer is running"; exit 0; }
+    elif [ "$mode" = update ]; then
+      # A background update may be downloading this very version: wait for it (15 minutes at most
+      # for its download), then see that it is done. FRAME_CORD_TEST_LOCK_WAIT is for the tests.
+      flock -w "${FRAME_CORD_TEST_LOCK_WAIT:-1000}" 9 || die "Another install is still running."
     else
       flock -w 120 9 || die "Another install is running."
     fi
@@ -1178,13 +1488,15 @@ main() {
     background)
       log "update check started"
       install_latest 5 background
-      # Keep the installer itself current too (fixes reach existing installs)
-      if fetch_self 5; then
-        log "installer copy refreshed"
-        "$SELF_COPY" --refresh-launcher </dev/null >/dev/null 2>&1 && log "launcher refreshed"
-      else
-        log "installer copy not refreshed"
-      fi
+      refresh_self_and_launcher
+      exit 0
+      ;;
+    update)
+      log "update from the app started"
+      install_latest 30 update
+      refresh_self_and_launcher
+      # last: the app restarts on this, so the launcher is already the new one
+      emit "state=$INSTALL_RESULT version=$INSTALL_VERSION"
       exit 0
       ;;
     rollback) do_rollback; exit 0 ;;
@@ -1197,6 +1509,16 @@ main() {
       install_latest 30 interactive
       ;;
   esac
+
+  # A first install starts at login; over an existing one the present choice stays (look before
+  # the launcher is written).
+  if [ -z "$autostart" ]; then
+    autostart=1
+    if [ -f "$BIN" ] && [ ! -f "$AUTOSTART_FILE" ]; then
+      autostart=0
+      say "Start at login stays off (--autostart turns it on)."
+    fi
+  fi
 
   # Keep a copy of this script so the launcher can update itself.
   if [ -r "$0" ] && [ -f "$0" ]; then

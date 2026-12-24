@@ -64,8 +64,8 @@ def release(ver, port):
     base = "http://127.0.0.1:%d/assets/" % port
     names = ["frame-cord-%s-arm64.tar.gz" % ver, "frame-cord-%s-arm64.tar.gz.sha256" % ver]
     return {"tag_name": "app-v" + ver, "draft": False, "prerelease": False,
-            "assets": [{"name": n, "url": base + n} for n in names
-                       if os.path.exists(os.path.join(MOCK, "files", n))]}
+            "assets": [{"name": n, "url": base + n, "size": os.path.getsize(os.path.join(MOCK, "files", n))}
+                       for n in names if os.path.exists(os.path.join(MOCK, "files", n))]}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -94,7 +94,24 @@ class H(BaseHTTPRequestHandler):
             p = os.path.join(MOCK, "files", os.path.basename(path))
             if not os.path.exists(p):
                 return self.send(404)
-            return self.send(200, open(p, "rb").read(), "application/octet-stream")
+            body = open(p, "rb").read()
+            if path.endswith(".tar.gz") and (read("cut") or read("slow")):
+                # "cut": the connection breaks half way. "slow": the file arrives in five pieces.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if read("cut"):
+                    self.wfile.write(body[:len(body) // 2])
+                    self.close_connection = True
+                    return
+                step = len(body) // 5 + 1
+                for i in range(0, len(body), step):
+                    self.wfile.write(body[i:i + step])
+                    self.wfile.flush()
+                    time.sleep(float(read("slow")))
+                return
+            return self.send(200, body, "application/octet-stream")
         if path == "/repos/%s/contents/tools/install.sh" % REPO:
             if accept != "application/vnd.github.raw":
                 return self.send(415, b'{"message":"wrong Accept"}')
@@ -166,6 +183,8 @@ APP
   chmod +x "$st/vesktop-$ver-arm64/frame-cord"
   printf 'PNGFAKE' >"$st/vesktop-$ver-arm64/frame-cord.png"
   [ -z "$marker" ] || echo "$marker" >"$st/vesktop-$ver-arm64/marker"
+  # FC_PAD=KB: random ballast, for cases that need a download that takes more than one piece
+  [ -z "${FC_PAD:-}" ] || head -c "$((FC_PAD * 1024))" /dev/urandom >"$st/vesktop-$ver-arm64/pad"
   tar -czf "$out/frame-cord-$ver-arm64.tar.gz" -C "$st" "vesktop-$ver-arm64"
   rm -rf "$st"
 }
@@ -191,7 +210,7 @@ newenv() {
   T="$(mktemp -d "$ROOT/case.XXXXXX")"
   export HOME="$T/home" TMPDIR="$T/tmp"
   mkdir -p "$HOME" "$TMPDIR"
-  rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
+  rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log" "$MOCK/cut" "$MOCK/slow" "$MOCK/install.sh"
   mkdir -p "$MOCK/files"
   unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR NO_COLOR FRAME_CORD_NO_COLOR FRAME_CORD_OS_RELEASE
   export FRAME_CORD_TEST_FREE_MB=5000 FRAME_CORD_TEST_ARCH=aarch64   # disk-space check must not depend on the test machine
@@ -535,9 +554,9 @@ case_no_autostart() {
   expect "no autostart entry" absent "$HOME/.config/autostart/frame-cord.desktop"
   expect "menu entry still there" exists "$HOME/.local/share/applications/frame-cord.desktop"
   expect "launcher still there" test -x "$LAUNCHER"
-  # Turning autostart on, then off again.
-  installed
-  expect "autostart on by default" exists "$HOME/.config/autostart/frame-cord.desktop"
+  # Turning autostart on again, then off again.
+  installed --autostart
+  expect "--autostart turns it on" exists "$HOME/.config/autostart/frame-cord.desktop"
   installed --no-autostart
   expect "--no-autostart removes it again" absent "$HOME/.config/autostart/frame-cord.desktop"
   # --no-autostart must not touch Vesktop's own autostart.
@@ -1292,6 +1311,316 @@ fake_install() {
   : >"$HOME/.local/share/applications/frame-cord.desktop"
 }
 
+# --window-check: SteamVR, the call and crashes are stand-ins; the launcher is the real one.
+# vr_stubs puts them on PATH: $T/vr/vrserver and $T/vr/vrcompositor hold the "process ids".
+vr_stubs() {
+  export FC_VR="$T/vr" FC_SHIMS="$ROOT/shims" FRAME_CORD_WINDOW_CHECK_SECONDS=2
+  unset XDG_CONFIG_HOME
+  MARK="$HOME/.config/frame-cord/overlay-run.json"
+  mkdir -p "$FC_VR" "$T/vrbin" "$HOME/record" "$(dirname "$MARK")"
+  echo 100 >"$FC_VR/vrserver"; echo 200 >"$FC_VR/vrcompositor"
+  cat >"$T/vrbin/pgrep" <<'SH'
+#!/bin/sh
+for a; do case "$a" in vrserver|vrcompositor) cat "$FC_VR/$a" 2>/dev/null; [ -s "$FC_VR/$a" ]; exit ;; esac; done
+exec "$FC_SHIMS/pgrep" "$@"
+SH
+  printf '#!/bin/sh\ncat "$FC_VR/outputs" 2>/dev/null\nexit 0\n' >"$T/vrbin/pactl"
+  printf '#!/bin/sh\ncat "$FC_VR/core" 2>/dev/null\nexit 0\n' >"$T/vrbin/coredumpctl"
+  chmod +x "$T/vrbin/"*
+  export PATH="$T/vrbin:$PATH"
+  # What the app does at each start: write the lines of record/log to app.log, then stay until it is stopped
+  cat >"$HOME/record/on-start" <<'SH'
+#!/usr/bin/env bash
+echo "${FRAME_CORD_OVERLAY:-unset}" >>"$HOME/record/overlay"
+while IFS= read -r l; do echo "[main 2026-01-01T00:00:00Z log] $l"; done <"$HOME/record/log" >>"$HOME/.local/share/frame-cord/app.log"
+[ -x "$HOME/record/during" ] && "$HOME/record/during"
+[ -s "$HOME/record/crash" ] && { sleep 1; exit 0; }  # and ends the way record/crash says
+while kill -0 "$PPID" 2>/dev/null; do sleep 0.2; done
+SH
+  chmod +x "$HOME/record/on-start"
+  applog
+}
+# applog LINE... : the overlay's lines of the next runs; none: a good start of this version
+applog() {
+  if [ $# = 0 ]; then
+    set -- "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes"
+  fi
+  printf '[FrameCord] overlay: %s\n' "$@" >"$HOME/record/log"
+}
+# arming_app: the stand-in also writes the window's marker, and notes at each start whether one was left over
+arming_app() {
+  cat >"$HOME/record/during" <<SH
+#!/bin/bash
+sleep 0.4  # the one before removes its marker a moment after its end, the real app does it before
+[ -s "$MARK" ] && echo left-over >>"$HOME/record/marks" || echo clean >>"$HOME/record/marks"
+app="\$(ps -o ppid= -p \$PPID | tr -d ' ')"
+echo "\$app" >"$HOME/record/owner"
+echo '{"state":"running"}' >"$MARK"
+( while kill -0 "\$app" 2>/dev/null; do sleep 0.1; done; [ "\$(cat "$HOME/record/owner")" = "\$app" ] && rm -f "$MARK" ) &
+SH
+  chmod +x "$HOME/record/during"
+}
+app_running() { pgrep -u "$(id -u)" -f "$APPS/" >/dev/null; }
+app_gone() { ! app_running; }
+check() { run_install --window-check; }
+
+case_window_check_refuses() {
+  publish 1.0.0
+  check_fails() { check; expect "$1: exit 1" eq "$RC" 1; expect "$1: says why" has "$OUT" "$2"; expect "$1: a Problem" has "$OUT" "Problem: "; expect "$1: app not started" eq "$(runs | tr -d ' ')" 0; }
+  vr_stubs
+  check_fails "not installed" "not installed"
+  installed; : >"$HOME/record/overlay"
+  : >"$FC_VR/vrserver"
+  check_fails "no SteamVR" "SteamVR is not running"
+  echo 100 >"$FC_VR/vrserver"; : >"$FC_VR/vrcompositor"
+  check_fails "no compositor" "compositor is not running"
+  echo 200 >"$FC_VR/vrcompositor"
+  printf 'Source Output #7\n\tProperties:\n\t\tapplication.process.binary = "frame-cord"\n' >"$FC_VR/outputs"
+  check_fails "in a call" "you seem to be in a call"
+  expect "no marker written" absent "$MARK"
+  # Somebody else's recording is not a call of ours
+  printf '\t\tapplication.process.binary = "obs"\n' >"$FC_VR/outputs"
+  check
+  expect "another program records: the test runs" eq "$RC" 0
+}
+
+case_window_check_passes() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  s0=$(date +%s)
+  check
+  expect "exit 0" eq "$RC" 0
+  expect "says passed" has "$OUT" "Passed."
+  expect "says the window was not seen" has "$OUT" "The window was not shown"
+  expect "ran about 2 s (took $(( $(date +%s) - s0 ))s)" test $(( $(date +%s) - s0 )) -le 12
+  expect "started with the overlay on" eq "$(cat "$HOME/record/overlay")" 1
+  expect "time box of the launcher" has "$BASE/launcher.log" "time box: stopping after 2 s"
+  expect "one start" eq "$(runs | tr -d ' ')" 1
+  expect "app stopped" wait_for 3 app_gone
+  expect "no marker left" absent "$MARK"
+  # a version without the floating window (frame.25): the same command, and it says what was tested
+  applog "helper ready (pid 5, 1280x800)"
+  check
+  expect "old version: exit 0" eq "$RC" 0
+  expect "old version: says so" has "$OUT" "the tab in the SteamVR menu"
+  # with the window seen, no note
+  applog "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes" "helper: window: shown at 0.00,1.50,-1.20, 1.00 m wide"
+  check
+  expect "shown: no note" not_has "$OUT" "was not shown"
+  # a marker from before stays as it was, though the run removes it as a normal quit does
+  printf '{"state":"off","reason":"helper"}\n' >"$MARK"
+  printf '#!/bin/sh\nrm -f "%s"\n' "$MARK" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  check
+  expect "marker: exit 0" eq "$RC" 0
+  expect "marker as before" eq "$(cat "$MARK" 2>/dev/null)" '{"state":"off","reason":"helper"}'
+}
+
+case_window_check_problems() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  fails() { # fails NAME TEXT
+    check
+    expect "$1: exit 1" eq "$RC" 1
+    expect "$1: Problem" has "$OUT" "Problem: "
+    expect "$1: $2" has "$OUT" "$2"
+    expect "$1: not passed" not_has "$OUT" "Passed"
+    expect "$1: app stopped" wait_for 3 app_gone
+  }
+  applog "helper ready (pid 5, 1280x800)" "helper reports error 6: uploads stopped"
+  fails "helper error" "errors from the overlay"
+  expect "shows the line" has "$OUT" "helper reports error 6"
+  expect "window left off" has "$MARK" '"state":"off"'
+  rm -f "$MARK"
+  applog "helper ready (pid 5, 1280x800)" "helper exited (code null, signal SIGSEGV)"
+  fails "helper crash" "errors from the overlay"
+  applog "helper ready (pid 5, 1280x800)" "helper exited (code 0, signal null)"
+  check
+  expect "a helper that left normally is fine" eq "$RC" 0
+  applog "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes" "the window delivers no frames" "helper: window: shown at 0.00,1.50,-1.20, 1.00 m wide"
+  check
+  expect "a page that was only slow is fine" eq "$RC" 0
+  applog "helper ready (pid 5, 1280x800)" "the window delivers no frames"
+  fails "never a picture" "errors from the overlay"
+  expect "never a picture: shows the line" has "$OUT" "delivers no frames"
+  rm -f "$MARK"
+  applog "helper: VR_Init failed: 108"
+  fails "never connected" "never connected"
+  applog
+  printf 'Thu 2026-01-01 12:00:00 UTC 42 1000 1000 SIGSEGV present /usr/lib/steamvr/bin/vrcompositor 9M\n' >"$FC_VR/core"
+  fails "core dump" "A program crashed during the test: vrcompositor"
+  rm -f "$FC_VR/core" "$MARK"
+  # no line of the overlay at all: nothing was tested, and nothing is known against the window
+  printf 'nothing\n' >"$HOME/record/log"
+  fails "window not started" "nothing was tested"
+  expect "window not started: not marked as off" absent "$MARK"
+  # the app dies, by a signal or by itself, long before the time is up
+  applog
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20
+  for how in KILL SEGV 1 0; do
+    echo "$how" >"$HOME/record/crash"
+    s0=$(date +%s)
+    fails "app ends early ($how)" "Frame Cord ended by itself after"
+    expect "app ends early ($how): soon over" test $(( $(date +%s) - s0 )) -le 12
+    expect "app ends early ($how): marked as off" has "$MARK" '"state":"off"'
+    rm -f "$MARK"
+  done
+  # the compositor gets another process id while the app runs: stopped at once
+  printf '#!/bin/sh\nsleep 1; echo 201 >"%s/vrcompositor"\n' "$FC_VR" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20
+  s0=$(date +%s)
+  fails "compositor restarted" "compositor stopped or started again"
+  expect "stopped early (took $(( $(date +%s) - s0 ))s)" test $(( $(date +%s) - s0 )) -le 10
+  expect "compositor: reason kept" has "$MARK" '"reason":"compositor"'
+}
+
+# Frame Cord started by somebody else while the test runs: the log and the marker are that run's from then on.
+case_window_check_second_start() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  # an app that marks its run as the real one does: "running" while it runs, gone after a normal quit
+  arming_app
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 test -s "$HOME/record/overlay"
+  sleep 0.5
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait "$wc"; rc=$?
+  expect "exit 1" eq "$rc" 1
+  expect "says why" has "$OUT" "started a second time during the test"
+  expect "not passed" not_has "$OUT" "Passed"
+  expect "the other run goes on" app_running
+  expect "with its marker" wait_for 3 test -s "$MARK"
+  sleep 0.3
+  expect "that says running" has "$MARK" '"running"'
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  expect "all closed" wait_for 5 app_gone
+}
+
+# The launcher of the test gets a TERM from somebody else: too short to say anything.
+case_window_check_cut_short() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 test -s "$HOME/record/overlay"
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait "$wc"; rc=$?
+  expect "exit 1" eq "$rc" 1
+  expect "says why" has "$OUT" "The test was stopped after"
+  expect "not marked as off" absent "$MARK"
+  # a second launcher that has closed our run, but waits for the rest of it before it starts its own
+  : >"$HOME/record/overlay"
+  printf '#!/bin/sh\nsleep 1; echo "2026-01-01 00:00:00 launcher: closing a running instance" >>"%s"\n' "$BASE/launcher.log" >"$HOME/record/during"
+  chmod +x "$HOME/record/during"
+  echo 0 >"$HOME/record/crash"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 check
+  expect "closed by another start: exit 1" eq "$RC" 1
+  expect "closed by another start: says so" has "$OUT" "started a second time during the test"
+  expect "closed by another start: not marked as off" absent "$MARK"
+}
+
+# With the window on and Frame Cord running, its marker says "running": that is no bad end to keep.
+case_window_check_running_window() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  arming_app
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  expect "running before" wait_for 5 test -s "$MARK"
+  check
+  expect "exit 0" eq "$RC" 0
+  three() { [ "$(wc -l <"$HOME/record/marks" 2>/dev/null)" -eq 3 ]; }
+  expect "started again" wait_for 5 three
+  expect "no start found a marker of a bad end" eq "$(sort -u "$HOME/record/marks")" clean
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
+  sleep 0.5  # the stand-in's marker goes a moment after its end
+  # without Frame Cord running, a "running" from before is one, and stays
+  printf '{"state":"running"}\n' >"$MARK"
+  check
+  expect "left over: kept" has "$MARK" '"running"'
+  # also when Frame Cord runs, with its window off because of that
+  cat >"$HOME/record/during" <<'SH'
+#!/bin/sh
+[ -z "$FRAME_CORD_OVERLAY" ] || rm -f "$HOME/.config/frame-cord/overlay-run.json"
+SH
+  touch -d '-1 minute' "$MARK"
+  : >"$HOME/record/overlay"
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait_for 5 test -s "$HOME/record/overlay"
+  check
+  expect "left over, Frame Cord open: exit 0" eq "$RC" 0
+  expect "left over, Frame Cord open: kept" has "$MARK" '"running"'
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
+}
+
+# How it is called matters: no terminal any more, a terminal of the KDE desktop, a pactl that does not answer.
+case_window_check_shells() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  FRAME_CORD_WINDOW_CHECK_SECONDS=2
+  mkdir -p "$T/sd"
+  printf '#!/bin/sh\ncase "$*" in *show-environment*) echo DISPLAY=:7; echo XDG_CURRENT_DESKTOP=gamescope ;; esac\nexit 0\n' >"$T/sd/systemctl"
+  chmod +x "$T/sd/systemctl"
+  PATH="$T/sd:$PATH" DISPLAY=:44 XDG_CURRENT_DESKTOP=KDE check
+  expect "KDE terminal: exit 0" eq "$RC" 0
+  expect "KDE terminal: the session's display" has "$HOME/record/last" "display=:7"
+  expect "KDE terminal: gamescope" has "$HOME/record/last" "desktop=gamescope"
+  DISPLAY=:44 XDG_CURRENT_DESKTOP=gamescope check
+  expect "gamescope terminal: left as it is" has "$HOME/record/last" "display=:44"
+  # Frame Cord was running, and whoever read the output is gone: it is started again all the same
+  : >"$HOME/record/overlay"
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait_for 5 test -s "$HOME/record/overlay"
+  bash "$INSTALL" --window-check 2>/dev/null | true
+  three() { [ "$(wc -l <"$HOME/record/overlay")" -eq 3 ] || { [ "$(tail -n 1 "$HOME/record/overlay")" = unset ] && [ "$(wc -l <"$HOME/record/overlay")" -ge 2 ]; }; }
+  expect "output gone: running again" wait_for 10 three
+  expect "output gone: running" wait_for 5 app_running
+  printf '#!/bin/sh\necho "Connection failure" >&2\nexit 1\n' >"$T/vrbin/pactl"
+  check
+  expect "pactl fails: says so" has "$OUT" "Cannot tell whether a call is running"
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
+}
+
+case_window_check_restores() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  # Frame Cord was running: closed for the test, started again after it
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  expect "running before" wait_for 5 app_running
+  wait_for 5 test -s "$HOME/record/overlay"
+  check
+  expect "exit 0" eq "$RC" 0
+  expect "says it restarts" has "$OUT" "Starting Frame Cord again"
+  two_after() { [ "$(wc -l <"$HOME/record/overlay")" -eq 3 ]; }
+  expect "started again (3 starts in all)" wait_for 5 two_after
+  expect "running after" wait_for 3 app_running
+  expect "the restart is a normal start" eq "$(tail -n 1 "$HOME/record/overlay")" unset
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  expect "the restarted launcher can be stopped again" wait_for 5 app_gone
+  # Stopped in the middle (TERM as from a closed session): app stopped, marker back, exit 130
+  printf '{"state":"off","reason":"helper"}\n' >"$MARK"
+  printf '#!/bin/sh\nrm -f "%s"\n' "$MARK" >"$HOME/record/during"; chmod +x "$HOME/record/during"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=30 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 app_running
+  sleep 0.5
+  s0=$(date +%s)
+  kill -HUP "$wc"; wait "$wc"; rc=$?
+  expect "stopped: exit 130" eq "$rc" 130
+  expect "stopped quickly" test $(( $(date +%s) - s0 )) -le 8
+  expect "stopped: app gone" wait_for 3 app_gone
+  expect "stopped: marker as before" eq "$(cat "$MARK" 2>/dev/null)" '{"state":"off","reason":"helper"}'
+}
+
 case_check_report() {
   # Not installed: exit 1, still a report.
   run_install --check
@@ -1352,6 +1681,12 @@ case_version_flag() {
   expect "installed line" has "$OUT" "installed=1.0.0"
   expect "available line" has "$OUT" "available=1.1.0"
   expect "only two lines" eq "$(wc -l <"$OUT")" 2
+  # "latest" is another kind of release: look through the list, as an install does.
+  set_latest 9.9.9
+  echo "1.1.0 1.0.0" >"$MOCK/list"
+  installed --version
+  expect "latest of another kind: still found" has "$OUT" "available=1.1.0"
+  expect "latest of another kind: two lines" eq "$(wc -l <"$OUT")" 2
   FRAME_CORD_API="http://127.0.0.1:1" run_install --version
   expect "offline: exit 0" eq "$RC" 0
   expect "offline: unknown" has "$OUT" "available=unknown"
@@ -1731,6 +2066,261 @@ case_crash_restart_newer_launch() {
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
+case_autostart_kept() {
+  local a="$HOME/.config/autostart/frame-cord.desktop"
+  publish 1.0.0
+  installed
+  expect "a first install starts at login" exists "$a"
+  installed
+  expect "run again: still on" exists "$a"
+  rm -f "$a"   # switched off by hand
+  publish 1.1.0
+  installed
+  expect "plain update run: stays off" absent "$a"
+  expect "it updated" eq "$(cur)" 1.1.0
+  expect "says how to turn it on" has "$OUT" "--autostart"
+  installed --yes
+  expect "--yes: stays off" absent "$a"
+  mktar 1.2.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-1.2.0-arm64.tar.gz"
+  expect "--from: stays off" absent "$a"
+  installed --autostart
+  expect "--autostart turns it on" exists "$a"
+  installed --yes
+  expect "and it stays on" exists "$a"
+}
+
+# --update: the app reads stdout, so keep it apart from stderr.
+run_update() { bash "$INSTALL" --update >"$OUT" 2>"$T/err"; RC=$?; }
+# Only the documented lines, no colours, nothing on stderr unless it failed.
+machine_lines() {
+  local bad
+  bad="$(grep -vE '^(state=(downloading|installed|current) version=[0-9][0-9A-Za-z._+-]*|progress=([0-9]|[1-9][0-9]|100)|error=[A-Z].*\.)$' "$OUT")"
+  [ -z "$bad" ] || { echo "    unexpected line(s): $bad"; return 1; }
+  ! grep -q $'\033' "$OUT"
+}
+no_download_left() { empty_dir "$TMPDIR" && no_unpack; }
+
+case_update_new_version() {
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  FC_PAD=1024 publish 1.1.0
+  echo 0.4 >"$MOCK/slow"
+  : >"$BASE/launcher.log"
+  echo "# old copy" >>"$BASE/install.sh"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "machine lines only" machine_lines
+  expect "first line says what it downloads" eq "$(head -n 1 "$OUT")" "state=downloading version=1.1.0"
+  expect "last line says installed" eq "$(tail -n 1 "$OUT")" "state=installed version=1.1.0"
+  expect "progress reaches 100" has "$OUT" "progress=100"
+  expect "progress in between" test "$(grep -cE '^progress=([1-9]|[1-9][0-9])$' "$OUT")" -ge 2
+  expect "progress only rises" eq "$(sed -n 's/^progress=//p' "$OUT" | tr '\n' ' ')" "$(sed -n 's/^progress=//p' "$OUT" | sort -n -u | tr '\n' ' ')"
+  expect "nothing on stderr" test ! -s "$T/err"
+  expect "installed" eq "$(cur)" 1.1.0
+  expect "previous kept" eq "$(prev)" 1.0.0
+  expect "installer copy refreshed" not_has "$BASE/install.sh" "# old copy"
+  expect "launcher refreshed" has "$BASE/launcher.log" "launcher refreshed"
+  expect "nothing left behind" no_download_left
+  run_install --help
+  expect "help documents --update" has "$OUT" "--update"
+  expect "help documents --autostart" has "$OUT" "--autostart"
+}
+
+case_update_nothing_new() {
+  publish 1.0.0
+  installed
+  : >"$MOCK/requests.log"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "one line: current" eq "$(cat "$OUT")" "state=current version=1.0.0"
+  expect "asked for no download" not_has "$MOCK/requests.log" ".tar.gz"
+  expect "still 1.0.0" eq "$(cur)" 1.0.0
+  # A release older than what is installed is not a downgrade either.
+  publish 0.9.0
+  run_update
+  expect "no downgrade" eq "$(cat "$OUT")" "state=current version=1.0.0"
+}
+
+case_update_rolled_back() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed
+  run_install --rollback
+  expect "rolled back" eq "$(cur)" 1.0.0
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "installs the version asked for" eq "$(tail -n 1 "$OUT")" "state=installed version=1.1.0"
+  expect "on 1.1.0" eq "$(cur)" 1.1.0
+  expect "previous is 1.0.0" eq "$(prev)" 1.0.0
+  expect "skip marker cleared" absent "$BASE/skip-version"
+}
+
+case_update_waits_for_background() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  echo 1 >"$MOCK/delay"   # every request takes a second: the background update holds the lock
+  setsid bash "$BASE/install.sh" --background-update >/dev/null 2>&1 </dev/null &
+  expect "background update started" wait_for 5 grep -q "update check started" "$BASE/launcher.log"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "sees that it is done" eq "$(cat "$OUT")" "state=current version=1.1.0"
+  expect "on 1.1.0" eq "$(cur)" 1.1.0
+  expect "downloaded once" eq "$(grep -c '\.tar\.gz |' "$MOCK/requests.log")" 2
+  settle
+  # A lock that stays taken: give up with one sentence.
+  rm -f "$MOCK/delay"
+  flock "$BASE/.lock" sleep 6 &
+  local holder=$!
+  sleep 0.3
+  FRAME_CORD_TEST_LOCK_WAIT=1 run_update
+  expect "gives up: exit 1" eq "$RC" 1
+  expect "gives up: one sentence" eq "$(cat "$OUT")" "error=Another install is still running."
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+}
+
+case_update_bad_checksum() {
+  publish 1.0.0
+  installed
+  publish 1.1.0 bad
+  run_update
+  expect "exit 1" eq "$RC" 1
+  expect "machine lines only" machine_lines
+  expect "says why" eq "$(tail -n 1 "$OUT")" "error=The download was damaged, so it was not installed."
+  expect "not installed" eq "$(cur)" 1.0.0
+  expect "never reports installed" not_has "$OUT" "state=installed"
+  expect "nothing left behind" no_download_left
+  # Downloads that match their checksum but cannot be used: one plain sentence, no file names.
+  local f="$MOCK/files/frame-cord-1.1.0-arm64.tar.gz"
+  echo "not a tarball" >"$f"
+  (cd "$MOCK/files" && sha256sum "frame-cord-1.1.0-arm64.tar.gz" >"frame-cord-1.1.0-arm64.tar.gz.sha256")
+  run_update
+  expect "broken archive: one sentence" eq "$(tail -n 1 "$OUT")" "error=The downloaded update could not be unpacked."
+  tar -czf "$f" -C "$T" out
+  (cd "$MOCK/files" && sha256sum "frame-cord-1.1.0-arm64.tar.gz" >"frame-cord-1.1.0-arm64.tar.gz.sha256")
+  run_update
+  expect "no app inside: one sentence" eq "$(tail -n 1 "$OUT")" "error=The downloaded update is not complete."
+  expect "broken downloads: unchanged" eq "$(cur)" 1.0.0
+  expect "broken downloads: nothing left behind" no_download_left
+  # Not enough space: said before anything is downloaded.
+  publish 1.2.0
+  FRAME_CORD_TEST_FREE_MB=10 run_update
+  expect "no space: exit 1" eq "$RC" 1
+  expect "no space: one sentence" eq "$(cat "$OUT")" "error=Not enough free space for the update."
+  expect "no space: unchanged" eq "$(cur)" 1.0.0
+}
+
+case_update_offline() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  FRAME_CORD_API="http://127.0.0.1:1" run_update
+  expect "exit 1" eq "$RC" 1
+  expect "one sentence, no progress" eq "$(cat "$OUT")" "error=Could not reach the download server. Check your connection."
+  expect "unchanged" eq "$(cur)" 1.0.0
+  expect "nothing left behind" no_download_left
+}
+
+case_update_cut_off() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  echo 1 >"$MOCK/cut"
+  run_update
+  expect "exit 1" eq "$RC" 1
+  expect "machine lines only" machine_lines
+  expect "says why" eq "$(tail -n 1 "$OUT")" "error=The download did not finish."
+  expect "never 100 %" not_has "$OUT" "progress=100"
+  expect "unchanged" eq "$(cur)" 1.0.0
+  expect "nothing left behind" no_download_left
+  rm -f "$MOCK/cut"
+  run_update
+  expect "trying again works" eq "$(cur)" 1.1.0
+}
+
+case_update_keeps_autostart() {
+  local a="$HOME/.config/autostart/frame-cord.desktop"
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  publish 1.1.0
+  run_update
+  expect "updated" eq "$(cur)" 1.1.0
+  expect "on stays on" exists "$a"
+  rm -f "$a"
+  publish 1.2.0
+  run_update
+  expect "updated again" eq "$(cur)" 1.2.0
+  expect "off stays off" absent "$a"
+}
+
+# A program that runs from version folder $1, as the app's own binary does (/proc/PID/exe points there).
+run_from() {
+  cp "$(command -v sleep)" "$APPS/$1/sleep"
+  setsid "$APPS/$1/sleep" 300 </dev/null >/dev/null 2>&1 &
+  SPAWNED=$!
+  wait_for 5 eval '[ "$(readlink "/proc/$SPAWNED/exe")" = "$(readlink -f "$APPS")/'"$1"'/sleep" ]'
+}
+
+# Two installs while the app runs (the background one, then the button): the running version stays on
+# disk and is what --rollback leads to, not the one in between that never ran.
+case_update_keeps_running_version() {
+  publish 1.0.0
+  installed
+  run_from 1.0.0; local app="$SPAWNED"
+  publish 1.1.0
+  installed
+  publish 1.2.0
+  run_update
+  expect "updated" eq "$(cur)" 1.2.0
+  expect "the running version is still there" exists "$APPS/1.0.0/frame-cord"
+  expect "it is the previous one" eq "$(prev)" 1.0.0
+  expect "the one that never ran is gone" absent "$APPS/1.1.0"
+  run_install --rollback
+  expect "rollback goes to the version that ran" eq "$(cur)" 1.0.0
+  kill "$app" 2>/dev/null
+  # Nothing runs any more: the next install keeps two versions again.
+  wait_for 5 dead "$app"
+  publish 1.3.0
+  installed
+  expect "previous is the outgoing one" eq "$(prev)" 1.0.0
+  expect "only two left" eq "$(cd "$APPS" && ls -d [0-9]* | tr '\n' ' ')" "1.0.0 1.3.0 "
+}
+
+# Rolled back, not restarted: the running version is the one the user left. It stays on disk while it
+# runs, but rollback must not lead back to it.
+case_update_running_was_rolled_back() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed
+  run_from 1.1.0; local app="$SPAWNED"
+  run_install --rollback
+  publish 1.2.0
+  run_update
+  expect "updated" eq "$(cur)" 1.2.0
+  expect "previous is the one rolled back to" eq "$(prev)" 1.0.0
+  expect "the running one is still there" exists "$APPS/1.1.0/frame-cord"
+  kill "$app" 2>/dev/null
+}
+
+# The app quits half way: its end of the pipe closes, the install still finishes.
+case_update_app_quits() {
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  publish 1.1.0
+  echo 0.4 >"$MOCK/slow"
+  bash "$INSTALL" --update 2>/dev/null | head -n 1 >"$OUT"
+  expect "the reader left after one line" eq "$(cat "$OUT")" "state=downloading version=1.1.0"
+  expect "installed all the same" wait_for 15 cur_is 1.1.0
+  expect "got to the end" wait_for 10 grep -q "launcher refreshed" "$BASE/launcher.log"
+  expect "nothing left behind" no_download_left
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1744,6 +2334,11 @@ CASES=(
   check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts get_refuses_links
   crash_restart_with_helper crash_restart_other_processes crash_restart_newer_launch
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
+  autostart_kept update_new_version update_nothing_new update_rolled_back update_waits_for_background
+  update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
+  update_keeps_running_version update_running_was_rolled_back
+  window_check_refuses window_check_passes window_check_problems window_check_restores
+  window_check_second_start window_check_cut_short window_check_running_window window_check_shells
 )
 
 FAILED=0 RAN=0

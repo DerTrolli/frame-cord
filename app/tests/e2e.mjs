@@ -31,7 +31,13 @@ fs.writeFileSync(path.join(work, "aus.json"), JSON.stringify(aus));
 // 2. renderer bundle (real hwStream.ts / streamStats.ts), worker, stub, page
 await esbuild.build({
     entryPoints: [path.join(here, "e2e/entry.ts")], bundle: true, format: "iife", platform: "browser", target: "chrome120",
-    outfile: path.join(work, "bundle.js"), logLevel: "silent", alias: { frame: path.join(src, "src/renderer/frame") }
+    outfile: path.join(work, "bundle.js"), logLevel: "silent",
+    alias: {
+        frame: path.join(src, "src/renderer/frame"),
+        "@vencord/types/utils": path.join(here, "stubs/logger.ts"),
+        "renderer/components/ScreenSharePicker": path.join(here, "stubs/picker.ts"),
+        "renderer/utils": path.join(here, "stubs/utils.ts")
+    }
 });
 fs.copyFileSync(path.join(src, "src/renderer/workers/vaapiH264.js"), path.join(work, "vaapi.js"));
 fs.copyFileSync(path.join(here, "e2e/stub-discord-worker.js"), path.join(work, "stub.js"));

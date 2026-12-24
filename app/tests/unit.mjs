@@ -5,7 +5,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { bundleMain, runFfmpeg, tmpdir } from "./lib.mjs";
+import { bundleMain, loader, runFfmpeg, tmpdir } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const src = path.resolve(process.argv[2] ?? ".");
@@ -16,7 +16,8 @@ const req = createRequire(import.meta.url);
 /** Load the bundle fresh with the given env (module-level consts read env at load). */
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
-        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
+        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_STALL_MS", "FRAME_CORD_HWENC_HEALTHY_MS",
+        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -343,6 +344,269 @@ test("start: restarting while running does not report the killed encoder's exit 
     const stale = target.sent.filter(m => m.ch === "FC_HWENC_ENDED");
     E.stop();
     eq(stale.length, 0, "ENDED sent while the second encoder was still running (would make the renderer fall back)");
+});
+/**
+ * ffmpeg that stops delivering without exiting. plan says what each spawn does in turn:
+ * "stall" (pictures, then silence), "silent" (nothing at all), "ok" (pictures, then a clean exit).
+ */
+async function stallScenario(plan) {
+    const dir = tmpdir();
+    const f = path.join(dir, "ffmpeg-fake.sh");
+    fs.writeFileSync(f, `#!/bin/bash
+# the question whether the camera still delivers (it does) is not an encoder
+case "$*" in *"-f null"*) exec /usr/bin/ffmpeg "$@";; esac
+echo "$*" >> "${dir}/spawns.log"
+plan=(${plan.join(" ")})
+case "\${plan[$(($(wc -l < "${dir}/spawns.log") - 1))]:-ok}" in
+  stall) /usr/bin/ffmpeg "$@"; exec sleep 60;;
+  silent) exec sleep 60;;
+esac
+exec /usr/bin/ffmpeg "$@"
+`, { mode: 0o755 });
+    load({
+        FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: LAVFI, FRAME_CORD_HWENC_CODEC: "libx264",
+        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_SCALER: "cpu",
+        FRAME_CORD_HWENC_WATCHDOG_MS: "1500", FRAME_CORD_HWENC_STALL_MS: "1200"
+    });
+    const E = req(bundlePath).enc;
+    const target = mockTarget();
+    E.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6 });
+    const of = ch => target.sent.filter(m => m.ch === ch);
+    try {
+        await until(() => of("FC_HWENC_ENDED").length, 30000, "FC_HWENC_ENDED");
+        await sleep(2000);
+    } finally { E.stop(); }
+    const spawns = fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
+    return { spawns, aus: of("FC_HWENC_AU"), ended: of("FC_HWENC_ENDED") };
+}
+test("stall: an encoder that stops delivering is restarted once and the stream goes on", async () => {
+    const r = await stallScenario(["stall", "ok"]);
+    eq(r.spawns.length, 2, "spawns");
+    eq(r.spawns[1], r.spawns[0], "the same command again");
+    assert(r.aus.length > 100, "pictures from both: " + r.aus.length);
+    eq(r.ended.length, 1, "ended once, when the second finished");
+    eq(r.ended[0].a[0], 0, "its exit code");
+});
+test("stall: when the restarted encoder stalls too, the stream is reported ended (the page takes the camera)", async () => {
+    const r = await stallScenario(["stall", "stall"]);
+    eq(r.spawns.length, 2, "one restart only");
+    eq(r.ended.length, 1, "ended once");
+});
+test("stall: a restarted encoder that delivers nothing is given up on", async () => {
+    const r = await stallScenario(["stall", "silent"]);
+    eq(r.spawns.length, 2, "spawns");
+    eq(r.ended.length, 1, "ended once");
+    assert(r.aus.length < 80, "only the first one's pictures: " + r.aus.length);
+});
+/**
+ * A camera that can stop delivering: a fake ffmpeg that writes a picture every 50 ms only while the
+ * file "camera" is there, and answers "does the camera deliver?" (-f null) only then. plan says what
+ * each encoder spawn does: "ok" (follows the camera), "stuck" (stops for good after its first pause
+ * in the camera), "brief" (stops for good after 25 pictures), "late" (1 s until it starts).
+ */
+async function cameraScenario(plan, env, script) {
+    const dir = tmpdir();
+    const f = path.join(dir, "ffmpeg-fake.sh");
+    const camera = path.join(dir, "camera");
+    fs.writeFileSync(f, `#!/bin/bash
+echo "\${LD_LIBRARY_PATH:-none}" >> "${dir}/libs.log"
+case "$*" in *"-f null"*)
+  echo "$*" >> "${dir}/asked.log"
+  if [ -e "${dir}/broken" ]; then echo "Device or resource busy" >&2; exit 1; fi
+  while [ ! -e "${camera}" ]; do sleep 0.05; done; exit 0;;
+esac
+echo "$*" >> "${dir}/spawns.log"
+plan=(${plan.join(" ")})
+mode=\${plan[$(($(wc -l < "${dir}/spawns.log") - 1))]:-ok}
+[ "$mode" = late ] && sleep 1
+n=0; paused=0
+while true; do
+  if [ -e "${camera}" ]; then
+    if { [ "$mode" != stuck ] || [ $paused = 0 ]; } && { [ "$mode" != brief ] || [ $n -lt 25 ]; }; then
+      printf '\\x00\\x00\\x00\\x01\\x09\\xf0\\x00\\x00\\x00\\x01\\x65\\x88\\x84'; n=$((n + 1))
+    fi
+  elif [ $n -gt 0 ]; then paused=1
+  fi
+  sleep 0.05
+done
+`, { mode: 0o755 });
+    fs.writeFileSync(camera, "");
+    load({
+        FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: "-i camera", FRAME_CORD_HWENC_SCALER: "cpu",
+        FRAME_CORD_HWENC_WATCHDOG_MS: "1500", FRAME_CORD_HWENC_STALL_MS: "1200", FRAME_CORD_CAMERA_PROBE_MS: "600", ...env
+    });
+    const E = req(bundlePath).enc;
+    const target = mockTarget();
+    const of = ch => target.sent.filter(m => m.ch === ch);
+    const lines = name => {
+        const file = path.join(dir, name);
+        return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
+    };
+    const t = {
+        aus: () => of("FC_HWENC_AU").length,
+        ended: () => of("FC_HWENC_ENDED").length,
+        spawns: () => lines("spawns.log").length,
+        asked: () => lines("asked.log"),
+        libs: () => lines("libs.log"),
+        camera: on => (on ? fs.writeFileSync(camera, "") : fs.rmSync(camera, { force: true })),
+        breakAsking: () => fs.writeFileSync(path.join(dir, "broken"), ""),
+        /** pictures keep coming */
+        flowing: async what => {
+            const before = t.aus();
+            await until(() => t.aus() > before + 10, 8000, what);
+        }
+    };
+    E.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6 });
+    try {
+        await t.flowing("first pictures");
+        await script(t);
+    } finally { E.stop(); }
+}
+test("stall: a camera that pauses is waited for, the stream stays on the hardware encoder", () =>
+    cameraScenario(["ok"], {}, async t => {
+        for (const [pause, spawns] of [[1, 2], [2, 3]]) {
+            t.camera(false); // headset taken off
+            await sleep(6000); // longer than the stall and watchdog times together, several times asked
+            eq([t.spawns(), t.ended()], [spawns - 1, 0], `pause ${pause}: neither restarted nor ended`);
+            t.camera(true);
+            // a fresh process: the old one would repeat its last picture for the whole pause
+            await until(() => t.spawns() === spawns, 8000, `pause ${pause}: a fresh encoder`);
+            await t.flowing(`pause ${pause}: pictures after it`);
+        }
+        assert(t.asked()[0].includes("-frames:v 10"), "asked the camera: " + t.asked());
+        await sleep(2000);
+        eq([t.spawns(), t.ended()], [3, 0], "and nothing after it");
+    }));
+test("stall: the question to the camera gets none of Steam's library paths either", async () => {
+    // with them ffmpeg fails at once, which counts as "the camera delivers": the stream would end up in software
+    const before = process.env.LD_LIBRARY_PATH;
+    process.env.LD_LIBRARY_PATH = "/steam/steamrtarm64";
+    try {
+        await cameraScenario(["ok"], {}, async t => {
+            t.camera(false);
+            await until(() => t.asked().length > 0, 8000, "the question");
+            eq([...new Set(t.libs())], ["none"], "library paths ffmpeg saw");
+        });
+    } finally {
+        if (before === undefined) delete process.env.LD_LIBRARY_PATH; else process.env.LD_LIBRARY_PATH = before;
+    }
+});
+test("the Vesktop version we show is the one we are built on", () => {
+    const upstream = fs.readFileSync(new URL("../UPSTREAM", import.meta.url), "utf8");
+    const shown = fs.readFileSync(path.join(src, "src/shared/vesktopVersion.ts"), "utf8");
+    eq(/VESKTOP_VERSION = "(.+)"/.exec(shown)[1], /^VESKTOP_TAG=v(.+)$/m.exec(upstream)[1], "src/shared/vesktopVersion.ts");
+});
+test("Vencord is told the Vesktop version, not ours: with ours it calls the app severely outdated at every start", async () => {
+    const out = path.join(work, "preload.cjs");
+    const esbuild = loader(src)("esbuild");
+    await esbuild.build({
+        entryPoints: [path.join(src, "src/preload/VesktopNative.ts")], bundle: true, platform: "node", format: "cjs",
+        outfile: out, logLevel: "silent", external: ["electron/renderer"], define: { IS_DEV: "false" }
+    });
+    const { IpcEvents } = load();
+    const ipcRenderer = { on() {}, off() {}, send() {}, invoke: async () => {}, sendSync: ch => (ch === IpcEvents.GET_VERSION ? "0.26.0" : undefined) };
+    const m = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(out, "utf8"), {
+        module: m, exports: m.exports, console, process, Buffer, setTimeout, clearTimeout,
+        require: name => (name === "electron/renderer" ? { ipcRenderer } : req(name))
+    });
+    const { app } = m.exports.VesktopNative;
+    // the comparison Vencord makes (its isVesktop version check), with the oldest versions it asks for
+    const atLeast = v => app.getVersion().localeCompare(v, undefined, { numeric: true }) >= 0;
+    eq([atLeast("1.6.9"), atLeast("1.7.0")], [true, true], "new enough for Vencord: " + app.getVersion());
+    eq(app.getFrameCordVersion(), "0.26.0", "our own number has its own call");
+});
+test("stall: an encoder that stays silent after the camera is back is restarted", () =>
+    cameraScenario(["stuck", "ok"], {}, async t => {
+        t.camera(false);
+        await sleep(3000);
+        eq(t.spawns(), 1, "nothing while the camera is silent");
+        t.camera(true);
+        await until(() => t.spawns() === 2, 8000, "the restart");
+        await t.flowing("pictures from the new encoder");
+        eq(t.ended(), 0, "not ended");
+    }));
+test("stall: a restarted encoder is not given up on while the camera is silent", () =>
+    cameraScenario(["brief", "late"], {}, async t => {
+        await until(() => t.spawns() === 2, 8000, "the restart");
+        t.camera(false); // before the new one has delivered anything
+        await sleep(4000); // past its watchdog
+        eq([t.spawns(), t.ended()], [2, 0], "still there");
+        t.camera(true);
+        await t.flowing("its pictures");
+        eq(t.ended(), 0, "not ended");
+    }));
+test("stall: after a while of healthy pictures a later stall gets a restart again", () =>
+    cameraScenario(["brief", "brief", "ok"], { FRAME_CORD_HWENC_HEALTHY_MS: "600" }, async t => {
+        await until(() => t.spawns() === 3, 15_000, "the second restart");
+        await t.flowing("pictures from the third");
+        eq(t.ended(), 0, "not ended");
+    }));
+test("stall: a camera that cannot be asked is taken to deliver (no frozen picture for ever)", () =>
+    cameraScenario(["brief", "brief"], {}, async t => {
+        t.breakAsking();
+        await until(() => t.ended() === 1, 15_000, "ENDED");
+        eq(t.spawns(), 2, "after one restart");
+    }));
+test("args: asking the camera whether it delivers reads a few pictures from the device and keeps none", async () => {
+    const c = load({});
+    eq(c.cameraProbeArgs("/dev/video99", {}).join(" "),
+        "-hide_banner -loglevel error -f v4l2 -i /dev/video99 -an -frames:v 10 -f null -", "args");
+});
+test("args: 1080p is padded to 1088, cropped back and marked H.264 level 4; 720p is left as the encoder says", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    const bsf = (width, height) => {
+        const a = c.buildFfmpegArgs("/dev/x", { width, height, fps: 30, bitrate: c.streamBitrate(width, height, 30), scaler: "cpu" }, {});
+        return a[a.indexOf("-bsf:v") + 1];
+    };
+    assert(/h264_metadata=aud=insert:level=4:(crop_right=0:)?crop_bottom=8/.test(bsf(1920, 1080)), bsf(1920, 1080));
+    assert(!bsf(1280, 720).includes("level="), bsf(1280, 720));
+    eq(c.streamBitrate(1920, 1080, 30), 4976640, "0.08 bits per pixel and frame");
+    // through the real ffmpeg: what a viewer's decoder is told
+    const env = { FRAME_CORD_HWENC_INPUT: "-f lavfi -i testsrc2=size=1920x1080:rate=72 -t 0.2", FRAME_CORD_HWENC_EXTRA: "-preset ultrafast -level 3.1" };
+    const file = path.join(tmpdir(), "1080.h264");
+    fs.writeFileSync(file, await runFfmpeg(c.buildFfmpegArgs("/dev/x", { width: 1920, height: 1080, fps: 30, bitrate: 5e6, scaler: "cpu" }, env)));
+    const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height,level", "-of", "csv=p=0", file], { encoding: "utf8" });
+    eq(probe.stdout.trim(), "1920,1080,40", "width, height, level");
+});
+test("launch screen: makes way once, as soon as Discord is there, and at the latest after the limit", async () => {
+    const c = load();
+    const run = async (isThere, limitMs = 400) => {
+        let reveals = 0;
+        const t0 = Date.now();
+        let at = 0;
+        c.revealWhen(isThere, () => { reveals++; at = Date.now() - t0; }, { limitMs, pollMs: 20 });
+        await sleep(limitMs + 150);
+        return { reveals, at };
+    };
+    let asked = 0;
+    const there = await run(async () => ++asked >= 3);
+    eq(there.reveals, 1, "once");
+    assert(there.at < 300, "when it is there, not at the limit: " + there.at);
+    eq(asked, 3, "no more polling afterwards");
+    for (const [what, isThere] of [
+        ["never there", async () => false],
+        ["not true, only truthy", async () => "yes"],
+        ["rejects", async () => { throw new Error("no page"); }],
+        ["throws at once", () => { throw new Error("window destroyed"); }],
+        ["no answer", () => new Promise(() => {})]
+    ]) {
+        const r = await run(isThere);
+        eq(r.reveals, 1, what + ": once");
+        assert(r.at >= 390, what + ": at the limit, not before: " + r.at);
+    }
+});
+test("licence: the changed settings icon keeps the line of the people who wrote the file", () => {
+    const head = fs.readFileSync(path.join(src, "src/renderer/components/SettingsIcon.tsx"), "utf8").split("*/")[0];
+    assert(head.includes("Copyright (c) 2026 Vendicated and Vesktop contributors"), head);
+});
+test("run-shortcut: the command the settings show is the installed app's own binary", () => {
+    const read = file => fs.readFileSync(file, "utf8");
+    const installer = read(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../tools/install.sh"));
+    const base = /^BASE="\$HOME([^"]*)"$/m.exec(installer)[1];
+    const app = /^APP="\$BASE([^"]*)"$/m.exec(installer)[1];
+    const shown = /const COMMAND = "([^"]*)";/.exec(read(path.join(src, "src/renderer/globalShortcuts/ShortcutSettings.tsx")))[1];
+    eq(shown, "~" + base + app, "command");
 });
 test("stop(): kills the encoder, no retry", async () => {
     const dir = tmpdir();

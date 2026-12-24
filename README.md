@@ -18,9 +18,18 @@ curl -fsSL https://raw.githubusercontent.com/DerTrolli/frame-cord/main/tools/ins
 Everything goes into your home folder and needs no `sudo`, so a SteamOS update should not remove it.
 
 **What it changes**
-- Adds Frame Cord to the app menu and starts it when the Frame starts (use `--no-autostart` to skip that).
+- Adds Frame Cord to the app menu and starts it when the Frame starts (use `--no-autostart` to skip that). Running the installer again keeps what you chose; `--autostart` turns it on again.
 - If you had Vesktop starting at login, Frame Cord takes its place. `--remove` puts it back.
 - Checks for a new Frame Cord version each time it starts and installs it for the next start.
+
+## Updates
+
+New versions install by themselves and are used from the next start. From 0.26.0 on, Frame Cord also shows it:
+
+- When a newer version is available or ready, a notice at the top of Discord offers **Update** or **Restart now**. Close it and it stays away until the next start.
+- The card **Frame Cord updates** at the top of **Frame Cord Settings** (in Discord's settings) always shows your version, with **Check for updates**.
+- **Update** downloads, installs and restarts Frame Cord. During a call or Go Live it asks first: **Update now** or **After the call**.
+- After `--rollback` the version you left is not announced again; the settings card still offers it.
 
 ## First start
 
@@ -31,20 +40,34 @@ Everything goes into your home folder and needs no `sudo`, so a SteamOS update s
 
 ## Go Live with your game
 
-In a voice channel, press **Go Live** (screen share) and pick **Headset view**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, which costs far less CPU than encoding in software. Choose **720p at 30 fps**: that is the setting we tested on a headset.
+In a voice channel, press **Go Live** (screen share) and pick **Headset view**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, which costs far less CPU than encoding in software. It starts at **720p and 30 fps**, the setting we tested on a headset.
+
+With Nitro, the picker also offers **1080p (test)** at 30 fps. It has not been tried on a headset yet. If it gives no picture, Frame Cord streams at 720p and says so. If a stream has to run without the hardware encoder, Frame Cord says that too, because games may stutter.
+
+## The SteamVR window (beta, not yet tried on a headset)
+
+Discord in its own window in the room, also while a game runs. It is off until you switch it on: in Discord's settings, Frame Cord's section **SteamVR window (beta)**, then **Restart now**.
+
+- Press down on the left D-pad twice to hide or show it. Hold grab to move it. Pull a corner to resize it.
+- It has its own keyboard (English or German), and Mute and Full mute appear on your wrist during a call.
+- Before you use it in the headset, run the start test in Konsole or over SSH, with SteamVR running: `~/.local/share/frame-cord/install.sh --window-check`
+
+The details and the test steps are in [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md).
 
 ## What works today
 
 | Feature | State |
 | --- | --- |
 | Voice chat, mic, speakers, camera | Tested on a Frame |
-| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p and 60 fps are not tested |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p, 60 fps and 1080p are not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
-| Updates | Tested on a Frame |
+| Updates in the background | Tested on a Frame |
+| Update notice and button in the app (from 0.26.0) | Covered by automated tests, not tried on a Frame |
 | Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
+| Frame Cord's own launch screen and settings page | Covered by automated tests, not seen on a Frame yet |
 | Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
-| Discord as a SteamVR dashboard tab | Experimental, off by default (`FRAME_CORD_OVERLAY=1`) |
+| SteamVR window and tab in the SteamVR menu (beta) | Off by default. Tested against a stand-in for SteamVR, not yet tried on a headset |
 
 ## Troubleshooting
 
@@ -55,6 +78,7 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view**. 
   It changes nothing and removes common personal data (your user name, home folder, addresses, e-mail, tokens, invite links). It cannot recognise every name, so read it before you post it: the repository is public.
 - **It got worse after an update:** `~/.local/share/frame-cord/install.sh --rollback` goes back one version.
 - **Remove it completely:** `~/.local/share/frame-cord/install.sh --remove`. Your Discord login stays in `~/.config/frame-cord` until you delete that folder.
+- **The update button reports a problem:** press **Try again**, or update from Konsole with `~/.local/share/frame-cord/install.sh --yes`.
 - **Logs:** `~/.local/share/frame-cord/app.log` (the app) and `launcher.log` (installs and updates).
 - If Frame Cord crashes, for example when SteamVR restarts, it starts again by itself (up to 5 times in a row).
 
@@ -106,7 +130,7 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `FRAME_CORD_UPDATE` | on | `0` stops the launcher from checking for updates |
+| `FRAME_CORD_UPDATE` | on | `0` stops the automatic update checks (launcher and app). **Check for updates** in the settings still works |
 | `FRAME_CORD_RESTARTS` | 5 | Restarts after a crash in a row; `0` turns restarting off |
 | `FRAME_CORD_RESTART_DELAY` | 3 | Seconds before the first restart; it grows with each try |
 | `FRAME_CORD_NICE` | 5 | Launcher runs the app with this `nice` value; `0` disables |
@@ -116,7 +140,8 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
 | `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
-| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab with keyboard and call bar (opt-in, gamescope only, see docs/ARCHITECTURE.md) |
+| `FRAME_CORD_OVERLAY` | the setting | `1` or `0` switches the SteamVR window and menu tab on or off, whatever the setting says (gamescope only, beta, not yet tried on a headset, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
+| `FRAME_CORD_OVERLAY_WRIST`, `_WINDOW`, `_OFFSCREEN` | setting, on, off | Wrist buttons `left`, `right` or `off`; `_WINDOW=0` starts the window hidden; `_OFFSCREEN=1` paints off screen, without the flat window |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |
 | `FRAME_CORD_OVERLAY_BAR_GAP` | 0.14 | Metres between the dashboard tab and the call bar |
 | `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |
@@ -127,7 +152,6 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
 | `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
 | `FRAME_CORD_PROFILE` | auto | `full` or `lite` overrides the power profile |
-| `FRAME_CORD_OVERLAY` | off | `1` shows Discord as a SteamVR dashboard tab (experimental) |
 | `FRAME_CORD_OVERLAY_BIN`, `_SCROLL`, `_BAR_GAP` | built in | Overlay helper path, scroll pixels per step (100), call bar gap in metres (0.14) |
 | `FRAME_CORD_STOP_AFTER` | none | For tests: quit after this many seconds |
 | `FRAME_CORD_LOG` | on | `0` stops the app from setting up `app.log` itself |
