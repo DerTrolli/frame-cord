@@ -22,8 +22,9 @@
 // JSON lines (see docs/ARCHITECTURE.md). The shared memory file layout is fixed (see HDR_* below
 // and src/main/frameOverlayCore.ts). The helper exits when the socket closes.
 // Exit codes: 0 ok (socket closed, SIGTERM, "quit", or SteamVR quit), 2 bad option, 3 VR_Init
-// failed (SteamVR not running), 4 overlay creation failed, 5 no usable Vulkan, 6 uploads stopped
+// failed (SteamVR not running; the helper never starts it), 4 overlay creation failed, 5 no usable Vulkan, 6 uploads stopped
 // after 10 consecutive SetOverlayTexture errors, 7 cannot connect to the socket.
+#include "../../vr-probe/src/vrconnect.hpp"
 #include "bar.hpp"
 #include "vkup.hpp"
 
@@ -38,6 +39,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
@@ -117,6 +119,8 @@ struct Sock {
     std::string buf;
     bool closed = false;
     bool warned = false;
+    std::string out;  // lines the socket did not take yet
+    static constexpr size_t OUT_MAX = 64 * 1024;
 
     bool connect_to(const std::string &path, int tries) {
         for (int i = 0; i < tries && !g_stop; i++) {
@@ -145,11 +149,26 @@ struct Sock {
         va_end(ap);
         if (n <= 0 || n >= (int)sizeof line - 1) return;
         line[n++] = '\n';
-        ssize_t w = send(fd, line, (size_t)n, MSG_NOSIGNAL);
-        if (w < 0 && errno != EAGAIN && errno != EINTR) closed = true;
-        else if (w < n && !warned) {  // slow reader: drop (only input events are sent, never critical ones twice)
+        // Electron reads too slowly: keep the line for flush_out(). Only mouse moves may get lost (the next one replaces
+        // them), never a button release or "visible".
+        if (!out.empty() && (strstr(line, "\"k\":\"move\"") || out.size() > OUT_MAX)) {
+            if (!warned) logf("socket write blocked, dropping mouse moves");
             warned = true;
-            logf("socket write blocked, dropping messages");
+            return;
+        }
+        out.append(line, (size_t)n);
+        flush_out();
+    }
+
+    void flush_out() {
+        while (!out.empty() && fd >= 0 && !closed) {
+            ssize_t w = send(fd, out.data(), out.size(), MSG_NOSIGNAL);
+            if (w > 0) out.erase(0, (size_t)w);
+            else if (w < 0 && errno == EINTR) continue;
+            else {
+                if (w < 0 && errno != EAGAIN) closed = true;
+                break;
+            }
         }
     }
 
@@ -418,6 +437,7 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);  // Frame Cord was started from a terminal that is closed now
     signal(SIGPIPE, SIG_IGN);
     prctl(PR_SET_PDEATHSIG, SIGTERM);  // the socket close is the main signal; this covers a hung peer thread
 
@@ -429,13 +449,14 @@ int main(int argc, char **argv) {
     }
 
     vr::EVRInitError ierr = vr::VRInitError_None;
-    vr::IVRSystem *sys = vr::VR_Init(&ierr, vr::VRApplication_Overlay);
-    if (!sys || ierr != vr::VRInitError_None) {
+    vr::IVRSystem *sys = connect_to_running_steamvr(ierr);  // never starts SteamVR
+    if (!sys) {
         logf("VR_Init failed: %s (%s)", vr::VR_GetVRInitErrorAsSymbol(ierr), vr::VR_GetVRInitErrorAsEnglishDescription(ierr));
         sock.send_line("{\"t\":\"error\",\"code\":3,\"msg\":\"VR_Init failed\"}");
         return 3;
     }
-    logf("VR_Init ok (VRApplication_Overlay), runtime %s", sys->GetRuntimeVersion());
+    const int server_pid = find_vrserver();
+    logf("VR_Init ok (VRApplication_Overlay), runtime %s, vrserver pid %d", sys->GetRuntimeVersion(), server_pid);
     vr::IVROverlay *ov = vr::VROverlay();
     vr::IVRCompositor *vrcomp = vr::VRCompositor();
     if (!ov || !vrcomp) {
@@ -485,6 +506,7 @@ int main(int argc, char **argv) {
     vr::VROverlayHandle_t barh = vr::k_ulOverlayHandleInvalid;
     bool bar_ok = false;
     const float bar_w_m = width_m * bar::W / (float)W, bar_h_m = bar_w_m * bar::H / bar::W;
+    bool bar_made = false;  // the overlay exists and must be hidden and destroyed, even when bar_ok is false
     if (want_bar) {
         vr::EVROverlayError be = ov->CreateOverlay("framecord.callbar", "Frame Cord Call bar", &barh);
         logf("call bar overlay create=%d handle=%llu", (int)be, (unsigned long long)barh);
@@ -497,7 +519,7 @@ int main(int argc, char **argv) {
             ov->SetOverlayFlag(barh, vr::VROverlayFlags_VisibleInDashboard, true);
             ov->SetOverlayFlag(barh, vr::VROverlayFlags_MakeOverlaysInteractiveIfVisible, true);
             ov->SetOverlayFlag(barh, vr::VROverlayFlags_EnableClickStabilization, true);
-            bar_ok = true;
+            bar_ok = bar_made = true;
         }
     }
     const float dash_h_m = width_m * (float)H / (float)W;
@@ -517,7 +539,7 @@ int main(int argc, char **argv) {
     Pending pend;
     bool need_full = true;  // the staging buffer does not hold a complete frame yet
     bool visible = false;
-    bool gave_up = false, shm_warned = false;
+    bool gave_up = false, shm_warned = false, server_lost = false;
     int consec_errors = 0;
     long uploads = 0, torn = 0, notices = 0, last_n = 0;
     std::map<int, long> err_counts;
@@ -532,8 +554,10 @@ int main(int argc, char **argv) {
         bar::render(canvas, bstate, bar_hover, bar_pressed);
         vku::write_rect(gpu, bar_up, canvas.px.data(), (size_t)bar::W * 4, 0, 0, bar::W, bar::H);
         if (!vku::copy_rect(gpu, bar_up, 0, 0, bar::W, bar::H)) {
-            logf("call bar upload failed, no more bar updates");
+            logf("call bar upload failed, no more call bar");
             bar_ok = false;
+            if (bar_shown) ov->HideOverlay(barh);  // or it stays up, with the laser on, after the dashboard closes
+            bar_shown = false;
             return;
         }
         vr::EVROverlayError err = vku::submit(ov, gpu, bar_up);
@@ -750,6 +774,11 @@ int main(int argc, char **argv) {
                 logf("keyboard hidden");
                 return;
             }
+            if (!visible) {  // the page can focus a text box by itself, also while a game runs
+                logf("keyboard not shown: the dashboard tab is hidden");
+                sock.send_line("{\"t\":\"kbd_closed\"}");
+                return;
+            }
             jint(line, "multi", multi);
             jint(line, "max", maxc);
             std::string desc;
@@ -793,8 +822,10 @@ int main(int argc, char **argv) {
         const uint8_t *slot = shm.base + HDR_SIZE + (size_t)pend.slot * shm.stride * H;
         auto t0 = Clock::now();
         vku::write_rect(gpu, main_up, slot + (size_t)y0 * shm.stride + (size_t)x0 * 4, shm.stride, x0, y0, x1 - x0, y1 - y0);
-        uint64_t counter_after = shm.u64(H_COUNTER);
-        if (counter_after >= (uint64_t)pend.n + 2) {  // Electron came around to this slot again while we copied
+        // Electron writes frame n + 2 into this slot while the counter is still n + 1, so any newer frame can mean a mixed
+        // copy. The notice for the newer frame is on its way. The fence keeps the copy above before the counter read.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (shm.u64(H_COUNTER) > (uint64_t)pend.n) {
             torn++;
             need_full = true;
             return;
@@ -831,8 +862,9 @@ int main(int argc, char **argv) {
 
     auto run_t0 = Clock::now();
     while (!g_stop && !quit && !sock.closed && !gave_up) {
-        pollfd pfd = {sock.fd, POLLIN, 0};
+        pollfd pfd = {sock.fd, (short)(sock.out.empty() ? POLLIN : POLLIN | POLLOUT), 0};
         poll(&pfd, 1, visible ? 11 : 100);
+        sock.flush_out();
         for (const std::string &l : sock.read_lines()) handle_line(l);
 
         vr::VREvent_t e;
@@ -856,11 +888,17 @@ int main(int argc, char **argv) {
         auto now = Clock::now();
         if (now - last_visible_check > std::chrono::milliseconds(500)) {  // reconcile in case an event was missed
             last_visible_check = now;
+            if (process_gone(server_pid)) {  // it crashed: no Quit event, and nothing would ever end this loop
+                logf("SteamVR's server (pid %d) is gone", server_pid);
+                server_lost = true;
+                break;
+            }
             set_visible(ov->IsOverlayVisible(dash), "poll");
         }
-        if (bar_ok && bar_shown && now - last_pose_check > std::chrono::milliseconds(200)) {  // the user may move the dashboard
+        if (bar_ok && visible && now - last_pose_check > std::chrono::milliseconds(200)) {  // the user may move the dashboard
             last_pose_check = now;
-            place_bar();
+            if (bar_shown) place_bar();
+            else show_bar(true);  // the pose was not known yet when the tab opened
         }
         if (bar_ok && bar_dirty && (bar_shown || !bar_up.has_texture)) render_bar();
         if (restart_pending && now - restart_at > std::chrono::milliseconds(restart_timeout_ms)) {
@@ -890,18 +928,28 @@ int main(int argc, char **argv) {
     stats("SetOverlayTexture", set_ms);
     stats("GPU upload (rows + copy + fence)", up_ms);
     for (const auto &kv : err_counts) logf("SUMMARY SetOverlayTexture error %d (%s): %ld times", kv.first, ov->GetOverlayErrorNameFromEnum((vr::EVROverlayError)kv.first), kv.second);
+    if (quit) set_visible(false, "SteamVR quits");  // Electron stops painting while this waits below
     sock.send_line("{\"t\":\"bye\"}");
 
     // Shutdown order matters (on the Frame, vrcompositor crashed reading a client's overlay
     // memory after the client left): hide, give the compositor a frame or two, clear and
     // destroy, wait again, then disconnect. Vulkan images stay alive until after VR_Shutdown.
+    // Without a server there is nobody left to tell.
+    if (server_lost) {
+        vr::VR_Shutdown();
+        gpu.destroy();
+        logf("Exit without SteamVR");
+        if (sock.fd >= 0) close(sock.fd);
+        if (g_logfile) fclose(g_logfile);
+        return 0;
+    }
     if (kbd_open) ov->HideKeyboard();
     ov->HideOverlay(dash);
-    if (bar_ok) ov->HideOverlay(barh);
+    if (bar_made) ov->HideOverlay(barh);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     ov->ClearOverlayTexture(dash);
     ov->ClearOverlayTexture(thumb);
-    if (bar_ok) {
+    if (bar_made) {
         ov->ClearOverlayTexture(barh);
         ov->DestroyOverlay(barh);
     }
@@ -910,6 +958,16 @@ int main(int argc, char **argv) {
     vr::VR_Shutdown();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     gpu.destroy();
+    // SteamVR is quitting. Electron starts a new helper about 1 s after this one ends, and a server that is still on its
+    // way out could accept it. Leave only when the server is gone (at most 20 s), so the new helper finds no SteamVR and waits.
+    if (quit) {
+        for (int i = 0; i < 200 && !g_stop && !sock.closed && server_pid > 0 && !process_gone(server_pid); i++) {
+            pollfd pfd = {sock.fd, POLLIN, 0};
+            poll(&pfd, 1, 100);
+            for (const std::string &l : sock.read_lines()) handle_line(l);
+        }
+        if (server_pid > 0) logf("SteamVR's server is %s", process_gone(server_pid) ? "gone" : "still there");
+    }
     if (sock.fd >= 0) close(sock.fd);
     logf("Clean exit");
     if (g_logfile) fclose(g_logfile);

@@ -2,14 +2,9 @@
 
 Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voice calls and Go Live of the game you are playing, with no PC. It is Vesktop (pinned) plus a patch queue, a SteamVR overlay helper in C++, and a bash installer and launcher. The repository is public.
 
-## Your first job (set by the owner, Dec 23)
+## Where to start
 
-Read the entire plan, check that it is feasible, work out what has to be done, and prepare it all. Read everything below before changing anything, including [PERFORMANCE](docs/PERFORMANCE.md) and [OVERLAY-WINDOW](docs/OVERLAY-WINDOW.md) in full. Then:
-
-1. **Check feasibility.** For the window, start with section 6 of [OVERLAY-WINDOW](docs/OVERLAY-WINDOW.md) (decided, verified, assumed, first headset test), then the steps in section 5. Go through both plans and mark each assumption as confirmed, refuted or only testable on the headset. The big open ones are listed in [ROADMAP](docs/ROADMAP.md#unproven-assumptions-to-check).
-2. **Look at the code that is not on `main`** ([which draft holds what](docs/STATUS.md#code-that-is-not-on-main)) and decide how it gets there: order, rebases, patch numbers.
-3. **Write the work plan** (tasks, order, dependencies, what needs the owner or the headset) into ROADMAP on a draft pull request, and show it to the owner with the open choices.
-4. **Prepare** what can be done without the headset: builds, tests, test scripts. No merge, release or headset action without the owner's go-ahead.
+Everything that was open went out as one update, 1.7.3-frame.25, on Dec 24. The owner tests it on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-frame25) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-23-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 
@@ -17,7 +12,7 @@ Read the entire plan, check that it is feasible, work out what has to be done, a
 2. [docs/ROADMAP.md](docs/ROADMAP.md): what comes next, the owner's wishes, what was rejected and why.
 3. [docs/WORKING-RULES.md](docs/WORKING-RULES.md): the owner's standing rules. They apply to every change.
 4. [docs/DEVICE.md](docs/DEVICE.md): **read before anything touches a headset.** Safety rules, how to test, measurements and lessons.
-5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). Both describe code that sits in draft pull requests 9 and 8, not on `main`.
+5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). The speed changes are in frame.25. The window's rules are on `main`, but not wired into the helper.
 6. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
 
 ## Five things that will hurt if you miss them

@@ -7,17 +7,19 @@
 # then runs, from app/tests/overlay/:
 #   core.mjs      pure logic of frameOverlayCore.ts (layout, protocol, backoff, input mapping, keyboard ops, gating)
 #   renderer.mjs  the page side in plain Node: focus tracking for the keyboard, Discord lookups for the call bar
+#   window-test   the floating window's rules (laser, moving, wrist buttons, settings) and its button strips, in
+#                 plain C++ without SteamVR; not wired into the helper yet, see docs/OVERLAY-WINDOW.md
 #   helper.mjs    the helper alone, with a script playing Electron (frames, dirty rectangles, hidden, input,
 #                 keyboard, call bar drawing and clicks, restart, exit order, failure exit codes)
 #   e2e.mjs       real Electron (offscreen window, xvfb) + the helper + the mock: frames arrive, a scripted
 #                 click and scroll reach the page, keyboard show/hide and typed characters, call bar state and
 #                 button actions, restart (also with a hung main process), hidden stops painting, helper death
 #                 -> restart, stop
-# PARTS="core renderer helper e2e" selects parts. FC_OVERLAY_BIN_DIR=<dir> reuses an existing mock build.
+# PARTS="core renderer window helper e2e" selects parts. FC_OVERLAY_BIN_DIR=<dir> reuses an existing mock build.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: overlay.sh <patched vesktop source dir>}" && pwd)
-parts=${PARTS:-"core renderer helper e2e"}
+parts=${PARTS:-"core renderer window helper e2e"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -46,6 +48,15 @@ for p in $parts; do
     case $p in
         core) node "$here/overlay/core.mjs" "$src" || rc=1 ;;
         renderer) node "$here/overlay/renderer.mjs" "$src" || rc=1 ;;
+        window)
+            openvr=$("$here/../vr-probe/fetch-openvr.sh" --no-lib) || { echo "FAIL cannot fetch OpenVR headers"; exit 1; }
+            if g++ -std=c++17 -O1 -Wall -Wextra -isystem "$openvr" "$here/overlay/window-test.cpp" -o "$work/window-test"; then
+                "$work/window-test" || rc=1
+            else
+                echo "FAIL build window-test"
+                rc=1
+            fi
+            ;;
         helper) node "$here/overlay/helper.mjs" "$bin" || rc=1 ;;
         e2e) node "$here/overlay/e2e.mjs" "$src" "$bin" 2>&1 | grep -v -E 'dbus|ERROR:|agent-proxy|redirector.gvt1|Don.t test which|Use the Read tool|If a host that'; [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1 ;;
         *) echo "unknown overlay part $p"; rc=1 ;;

@@ -12,6 +12,14 @@
 #   install.sh --rollback      switch back to the previous version
 #   install.sh --no-autostart  do not start Frame Cord at login
 #   install.sh --remove        remove everything this script added
+#   install.sh --check         health report to paste into a GitHub issue (read-only,
+#                              works offline; common personal data is removed, names can
+#                              remain). Also saved to ~/.local/share/frame-cord/check.txt.
+#                              Exit 1 on a problem.
+#   install.sh --version       print "installed=<version|none>" and "available=<version|unknown>"
+#                              (one quick release check, offline-safe; for the Trolli Tools menu)
+#   install.sh --yes           non-interactive (for the Trolli Tools menu): no banner,
+#                              no next-steps block, never reads stdin
 #
 # While the repository is private, set FRAME_CORD_TOKEN to a GitHub token with
 # read access to it. It is saved (mode 600) so the launcher can check for
@@ -19,11 +27,13 @@
 #   FRAME_CORD_REPO     default DerTrolli/frame-cord
 #   FRAME_CORD_API      default https://api.github.com
 #   FRAME_CORD_UPDATE=0 stop the launcher from checking for updates
+#   NO_COLOR / FRAME_CORD_NO_COLOR=1  plain output (colour is used on a terminal only)
 #
 # Layout under ~/.local/share/frame-cord:
 #   app/<version>/  installed versions    app/current, app/previous  symlinks
 #   install.sh      copy of this script (used by the launcher to update)
 #   token           saved token (mode 600)       launcher.log   log file
+#   check.txt       last --check report
 
 set -u
 export LC_ALL=C
@@ -57,11 +67,45 @@ trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 QUIET=0
-say() { [ "$QUIET" = 1 ] || printf '\033[1m[frame-cord]\033[0m %s\n' "$*"; }
+# Output follows the Trolli Tools terminal style (frame-hand-tests docs/STYLE.md, section 14).
+# The block between the markers is a verbatim copy of frame-hand-tests trolli-tools/lib/style.sh
+# (this installer runs as one file through curl | bash, so it cannot source it). Change it there, then copy.
+TT_TAG=frame-cord
+[ "${FRAME_CORD_NO_COLOR:-}" = 1 ] && TT_NO_COLOR=1
+# >>> trolli-tools style v1
+TT_STYLE_VERSION=1
+: "${TT_TAG:=trolli-tools}"
+
+tt_style_init() {
+  TT_B='' TT_D='' TT_A='' TT_G='' TT_N=''
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TT_NO_COLOR:-0}" != 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+    TT_B=$'\033[1m'; TT_D=$'\033[2m'; TT_N=$'\033[0m'
+    case "${COLORTERM:-}" in
+      truecolor|24bit) TT_A=$'\033[38;2;255;153;51m'; TT_G=$'\033[38;2;62;168;104m' ;;
+      *)               TT_A=$'\033[38;5;215m';        TT_G=$'\033[38;5;71m' ;;   # nearest 256-colour entries
+    esac
+  fi
+}
+tt_style_init
+
+tt_say()  { printf '%s\n' "$*"; }
+tt_head() { printf '%s%s%s%s\n' "$TT_B" "$TT_A" "$*" "$TT_N"; }
+tt_info() { printf '%s[%s]%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$*"; }
+tt_dim()  { printf '%s%s%s\n' "$TT_D" "$*" "$TT_N"; }
+tt_ok()   { printf '%s[%s]%s %sDone:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_G" "$TT_N" "$*"; }
+tt_warn() { printf '%s[%s]%s %sNote:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_A" "$TT_N" "$*" >&2; }
+tt_die()  { printf '%s[%s]%s %s%sProblem:%s %s\n' "$TT_B" "$TT_TAG" "$TT_N" "$TT_B" "$TT_A" "$TT_N" "$*" >&2; exit 1; }
+tt_ask()  { printf '%s%s%s' "$TT_A" "$*" "$TT_N"; }
+# <<< trolli-tools style v1
+: "$TT_STYLE_VERSION"   # read by check-sync tooling; keeps shellcheck quiet outside the block
+ACC="$TT_A" GRN="$TT_G" DIM="$TT_D" RST="$TT_N"
+say() { [ "$QUIET" = 1 ] || tt_info "$*"; }
+ok() { [ "$QUIET" = 1 ] || tt_ok "$*"; }
+warn() { [ "$QUIET" = 1 ] || tt_warn "$*"; }
+dim() { [ "$QUIET" = 1 ] || tt_dim "$*"; }
 die() {
-  printf '\033[1;31m[frame-cord] %s\033[0m\n' "$*" >&2
   log "ERROR: $*"
-  exit 1
+  tt_die "$*"
 }
 log() {
   mkdir -p "$BASE" 2>/dev/null || return 0
@@ -142,9 +186,9 @@ install_tarball() {
   if [ -n "$want" ]; then
     got="$(sha256sum "$tarball" | cut -d' ' -f1)"
     [ "$got" = "$want" ] || die "Checksum mismatch for version $ver, download discarded."
-    say "Checksum OK."
+    ok "Checksum OK."
   else
-    say "Warning: no checksum available, skipping verification."
+    warn "No checksum available, skipping verification."
   fi
   if tar -tzf "$tarball" 2>/dev/null | grep -qE '(^/|(^|/)\.\.(/|$))'; then
     die "Tarball contains unsafe paths, refusing to unpack."
@@ -177,7 +221,7 @@ install_tarball() {
     die "Could not switch to version $ver; kept the old one."
   fi
   [ -z "$aside" ] || rm -rf "$aside"
-  say "Installed version $ver."
+  ok "Installed version $ver."
 }
 
 # ---- GitHub access ----------------------------------------------------------
@@ -200,7 +244,10 @@ gh_get() {
     [ -n "${FRAME_CORD_TOKEN:-}" ] && printf 'header = "Authorization: Bearer %s"\n' "$FRAME_CORD_TOKEN"
   } >"$cfg"
   # 9>&-: a killed installer must not leave its update lock held by a lingering curl
-  curl -fsSL --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null 9>&-
+  # https only (the token header must never go out in clear), http only for a loopback test server
+  local proto="=https"
+  case "$API" in http://127.0.0.1:*|http://localhost:*) proto="=http,https" ;; esac
+  curl -fsSL --proto "$proto" --proto-redir "$proto" --connect-timeout 5 --max-time "$max" -K "$cfg" "$url" -o "$out" 2>/dev/null 9>&-
   local rc=$?
   rm -f "$cfg"
   return $rc
@@ -296,6 +343,10 @@ install_latest() {
       return 0
     fi
   fi
+  if ! need_space; then
+    [ "$mode" = background ] && { log "update check: $NEED_SPACE_MSG"; return 0; }
+    die "$NEED_SPACE_MSG"
+  fi
   say "Downloading version $LATEST_VERSION..."
   log "downloading $LATEST_VERSION (current: ${cur:-none})"
   gh_get "$LATEST_TARBALL_URL" "$tmp/app.tar.gz" "application/octet-stream" 900 \
@@ -323,7 +374,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 5
+# frame-cord-launcher-version: 6
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 BASE="$HOME/.local/share/frame-cord"
@@ -334,31 +385,50 @@ mkdir -p "$BASE"
 # runs via the symlink target, so match the resolved paths as well.
 rx() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 PAT="$(rx "$BASE/app/current/")"
-for l in current previous; do
-  r="$(readlink -f "$BASE/app/$l" 2>/dev/null)"
-  [ -n "$r" ] && PAT="$PAT|$(rx "$r/")"
-done
+add_versions() {
+  local l r
+  for l in current previous; do
+    r="$(readlink -f "$BASE/app/$l" 2>/dev/null)"
+    [ -n "$r" ] || continue
+    r="$(rx "$r/")"
+    case "|$PAT|" in *"|$r|"*) ;; *) PAT="$PAT|$r" ;; esac
+  done
+}
+add_versions
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
 
 # Camera on demand: the app may stop SteamVR's camera feed (steamvr-v4l2cam) while nobody
 # uses it and leaves this marker. The app starts it again when it quits normally; this is the
 # backstop for crashes and kills. Runs on every way out of the launcher, once the app is gone.
 CAM_MARKER="$BASE/camera-stopped"
-# A main app process (not one of a dying instance's --type= helper processes).
+# A main app process. Not one of a dying instance's --type= helper processes or its crash
+# handler, not the overlay helper (it takes a moment to close), our probes or the launcher
+# refresh the app runs at its start.
 other_main_running() {
   local p c
   for p in $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null); do
     c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
-    [ -n "$c" ] || continue
-    case "$c" in *--type=*) ;; *) return 0 ;; esac
+    case "$c" in
+      ''|*--type=*|*crashpad_handler*) ;;
+      */fc-overlay\ *|*/vr-probe\ *|*/fc-input-probe\ *|*/fc-game-probe\ *|*/frame-cord-install.sh\ *) ;;
+      *) return 0 ;;
+    esac
   done
   return 1
+}
+# Of the PIDs given, those that are (still) the overlay helper of an installed version.
+overlay_pids() {
+  local p c
+  for p; do
+    c="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" || continue
+    case "$c" in *--type=*) ;; */fc-overlay\ *) echo "$p" ;; esac
+  done
 }
 TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 20"   # never hang holding launch.lock
 restore_camera() {
   [ -e "$CAM_MARKER" ] || return 0
   # a newer instance is running and manages the camera itself
-  pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1 && return 0
+  other_main_running && return 0
   if command -v systemctl >/dev/null 2>&1; then
     if $TO systemctl --user start steamvr-v4l2cam >/dev/null 2>&1; then
       note "camera: started steamvr-v4l2cam again"
@@ -460,12 +530,20 @@ if [ "${FRAME_CORD_UPDATE:-1}" != 0 ] && [ -x "$BASE/install.sh" ]; then
   ( setsid "$BASE/install.sh" --background-update </dev/null >/dev/null 2>&1 8>&- & ) 2>/dev/null
 fi
 
-# Lower priority (default nice 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
+# Lower priority (default nice level 5) so the game wins CPU; FRAME_CORD_NICE=0 disables.
+# It is the level to reach, not a step: the Restart button starts us from the niced app.
 NICE="${FRAME_CORD_NICE:-5}"
 case "$NICE" in ''|*[!0-9]*) NICE=5 ;; esac
+NICE=$((10#$NICE))
 run_app() {
+  local add=0 now
   if [ "$NICE" != 0 ] && command -v nice >/dev/null 2>&1; then
-    exec nice -n "$NICE" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
+    now="$(nice 2>/dev/null)"
+    case "$now" in ''|*[!0-9-]*) now=0 ;; esac
+    add=$((NICE - now))
+  fi
+  if [ "$add" -gt 0 ]; then
+    exec nice -n "$add" "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
   else
     exec "$APP" --ozone-platform=x11 --enable-logging=file "--log-file=$BASE/app.log" "$@"
   fi
@@ -496,6 +574,7 @@ esac
 tries=0
 while :; do
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
+  add_versions   # an update may have come in since the launcher started
   note "starting $(basename "$(readlink "$BASE/app/current")")"
   # Keep this run's log (and the previous one) where tools/perf-check.sh finds it.
   # Keep the last 5 runs (app.log.1 = previous) so short test runs don't push out the one that matters.
@@ -525,6 +604,9 @@ while :; do
   if [ "$rc" -gt 128 ]; then why="signal $((rc - 128))"; else why="exit status $rc"; fi
   # Killed by a newer launch (it escalates to KILL): that instance owns app.log now.
   if other_main_running; then note "app ended ($why); another instance took over"; exit 0; fi
+  # The dead app's overlay helper may still be closing. Noted now, so a newer instance's is never touched.
+  # shellcheck disable=SC2046 # one word per PID
+  old_helpers="$(overlay_pids $(pgrep -u "$(id -u)" -f "$PAT" 2>/dev/null))"
   [ -f "$BASE/app.log" ] && cp -f "$BASE/app.log" "$BASE/app.crash.log" 2>/dev/null
   [ $(( $(date +%s) - t0 )) -ge 600 ] && tries=0
   tries=$((tries + 1))
@@ -537,8 +619,24 @@ while :; do
   w="$(awk -v d="$DELAY" -v n="$tries" 'BEGIN { print d * n }')"
   sleep "$w" & CHILD=$!; wait "$CHILD"; CHILD=""
   [ "$STOP" = 1 ] && { note "stopped"; exit 0; }
-  # A new launch may have replaced us meanwhile; then leave it be.
-  if pgrep -u "$(id -u)" -f "$PAT" >/dev/null 2>&1; then note "another instance is running"; exit 0; fi
+  # A new launch may have replaced us meanwhile; then leave it be. One that is still closing
+  # things holds the launch lock; we take it until our app is started.
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$BASE/launch.lock"
+    if ! flock -n 8; then note "another launch is in progress"; exit 0; fi
+  fi
+  # Its overlay key would clash with the new one: give the old helper 3 s to leave, then TERM
+  # it and give it 2 s more. A newer instance that shows up closes it itself.
+  for ((i = 0; i < 10; i++)); do
+    other_main_running && break
+    # shellcheck disable=SC2086
+    left="$(overlay_pids $old_helpers)"
+    { [ -n "$left" ] && [ "$STOP" != 1 ]; } || break
+    # shellcheck disable=SC2086
+    [ "$i" != 6 ] || kill -TERM $left 2>/dev/null
+    sleep 0.5
+  done
+  if other_main_running; then note "another instance is running"; exit 0; fi
   [ -x "$APP" ] || { note "no installed version at $APP"; exit 1; }
 done
 LAUNCHER
@@ -735,22 +833,281 @@ do_from() {
     esac
     [ "${#want}" = 64 ] || die "The checksum file $f.sha256 is not valid (need 64 hex digits)."
   fi
+  need_space || die "$NEED_SPACE_MSG"
   install_tarball "$f" "$want" "$ver"
   rm -f "$SKIP_FILE"
 }
 
+# ---- system facts, preflight and --check -------------------------------------
+
+OS_RELEASE="${FRAME_CORD_OS_RELEASE:-/etc/os-release}"
+MIN_FREE_MB=600
+
+# os_field KEY: value of KEY from os-release, without quotes.
+os_field() {
+  [ -r "$OS_RELEASE" ] || return 0
+  sed -n "s/^$1=//p" "$OS_RELEASE" | head -n 1 | sed 's/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/'
+}
+
+# Free megabytes where the app is installed (FRAME_CORD_TEST_FREE_MB overrides, for tests).
+free_mb() {
+  local d="$HOME/.local/share" kb
+  if [ -n "${FRAME_CORD_TEST_FREE_MB:-}" ]; then
+    case "$FRAME_CORD_TEST_FREE_MB" in *[!0-9]*) ;; *) echo "$FRAME_CORD_TEST_FREE_MB"; return 0 ;; esac
+  fi
+  while [ ! -d "$d" ] && [ "$d" != / ]; do d="$(dirname "$d")"; done
+  kb="$(df -Pk "$d" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  case "$kb" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((kb / 1024))
+}
+
+# Friendly one-line checks before installing. $1 = 1 to chat (interactive), 0 to stay quiet.
+# Low disk space is only reported here; need_space stops right before a download or unpack,
+# so a re-run that only repairs the launcher still works on a nearly full disk.
+preflight() {
+  local chat="$1" mb
+  [ "$chat" = 1 ] || return 0
+  [ "$(os_field ID)" = steamos ] || dim "This is not SteamOS ($(os_field PRETTY_NAME || true)). Frame Cord is made for the Steam Frame."
+  if mb="$(free_mb)" && [ "$mb" -lt "$MIN_FREE_MB" ]; then
+    warn "Only $mb MB free. A new version needs $MIN_FREE_MB MB."
+  else
+    ok "System looks ready (${mb:-?} MB free)."
+  fi
+  return 0
+}
+
+# need_space: 0 when there is room for a new version (or the free space cannot be read).
+need_space() {
+  local mb
+  mb="$(free_mb)" || return 0
+  [ "$mb" -ge "$MIN_FREE_MB" ] && return 0
+  NEED_SPACE_MSG="Not enough free space: $mb MB free, $MIN_FREE_MB MB needed. Free some space and run this again."
+  return 1
+}
+
+banner() {
+  tt_head "Frame Cord · Trolli Tools"
+  printf '%sDiscord for your Steam Frame%s\n\n' "$DIM" "$RST"
+}
+
+next_steps() {
+  printf '\n'; tt_head "Next steps"
+  printf '  1. Open Frame Cord from the app menu (or run: frame-cord).\n'
+  printf '  2. Log in with the QR code. Use the Discord app on your phone.\n'
+  printf '  3. To stream your game, click Go Live and pick "Headset view".\n'
+  printf '%sProblems? Run: ~/.local/share/frame-cord/install.sh --check%s\n' "$DIM" "$RST"
+}
+
+# Escape a string for use inside a sed -E regex.
+sed_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|/]/\\&/g'; }
+
+# common_word NAME: true for names that are not personal (default SteamOS names, our own words).
+common_word() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    deck|steamdeck|frame|steamframe|steam|steamos|localhost|linux|user|root|cord|frame-cord) return 0 ;;
+  esac
+  return 1
+}
+
+# Remove common personal data from stdin: paths, user and host names, addresses, mail,
+# tokens and other secrets, URL queries, Discord invites. Other names can remain.
+redact() {
+  local home_re user host script=""
+  home_re="$(sed_escape "$HOME")"
+  user="$(id -un 2>/dev/null || true)"
+  host="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)"
+  host="${host%%.*}"
+  # Secrets first, so nothing below can leave half of one behind.
+  script="s/(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+/<token>/g
+s/github_pat_[A-Za-z0-9_]+/<token>/g
+s/mfa\\.[A-Za-z0-9_-]{20,}/<token>/g
+s/[MNO][A-Za-z0-9_-]{23,28}\\.[A-Za-z0-9_-]{6,7}\\.[A-Za-z0-9_-]{27,}/<token>/g
+s/[A-Za-z0-9+=_-]{32,}/<token>/g
+s/\\b(bearer)([[:space:]]+)[^[:space:]\"',;]+/\\1\\2<hidden>/gI
+s/(authorization[\"']?[[:space:]]*[:=][[:space:]]*[\"']?)((bearer|basic|bot|token)[[:space:]]+)?[^[:space:]\"',;]+/\\1\\2<hidden>/gI
+s/(FRAME_CORD_TOKEN): set\$/\\1\\x01set/
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*\")[^\"]+\"/\\1<hidden>\"/gI
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*')[^']+'/\\1<hidden>'/gI
+s/((token|key|secret|pass(word|wd|phrase|code)?)[\"']?[[:space:]]*[=:][[:space:]]*'?)[^[:space:]\"'<][^[:space:]\"']*/\\1<hidden>/gI
+s/\\x01set/: set/
+s!([a-z][a-z0-9+.-]*://)[^/?#[:space:]\"']+@!\\1<hidden>@!gI
+s!((https?|wss?)://[^[:space:]\"'?#]*)\\?[^[:space:]\"']*!\\1?<query>!gI
+s!(discord\\.gg(/invite)?|discord(app)?\\.com/invite|discord://[^[:space:]\"']*invite)/[A-Za-z0-9_-]+!\\1/<invite>!gI
+s/@([A-Za-z0-9_-]*\\.(service|socket|scope|slice|mount|timer))([^A-Za-z0-9.-]|\\.?\$)/\\x01\\1\\3/g
+s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}/<email>/g
+s/\\x01/@/g"
+  [ -z "$HOME" ] || script="$script
+s/$home_re/~/g"
+  # Names only as whole words (not inside paths or words like frame-cord), and never
+  # common words such as "deck" or "frame", which would make the report unreadable.
+  if [ "${#user}" -ge 2 ] && ! common_word "$user"; then
+    script="$script
+s#/home/$(sed_escape "$user")\\b#~#g
+s/(^|[^[:alnum:]_-])$(sed_escape "$user")([^[:alnum:]_-]|\$)/\\1<user>\\2/gI
+s/(^|[^[:alnum:]_-])$(sed_escape "$user")([^[:alnum:]_-]|\$)/\\1<user>\\2/gI"
+  fi
+  if [ "${#host}" -ge 2 ] && ! common_word "$host"; then
+    script="$script
+s/(^|[^[:alnum:]_-])$(sed_escape "$host")([^[:alnum:]_-]|\$)/\\1<host>\\2/gI
+s/(^|[^[:alnum:]_-])$(sed_escape "$host")([^[:alnum:]_-]|\$)/\\1<host>\\2/gI"
+  fi
+  script="$script
+s/\\b[0-9]{17,20}\\b/<id>/g
+s/(^|[^[:alnum:]])([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}([^[:alnum:]]|\$)/\\1<mac>\\3/g
+s/(^|[^[:alnum:]])([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}([^[:alnum:]]|\$)/\\1<mac>\\3/g
+s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
+s/(^|[^0-9.])([0-9]{1,3}\\.){3}[0-9]{1,3}([^0-9.]|\$)/\\1<ip>\\3/g
+s/(^|[^[:alnum:]:])(([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,7}:([0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})?|::[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6})([^[:alnum:]:]|\$)/\\1<ip>\\8/g"
+  sed -E "$script"
+}
+
+# app.log for --check: an allow list, because the Discord page's console lines carry names,
+# channels and messages, and go on over lines without any prefix. Kept: our own [FrameCord]
+# console lines (first line only), our main process' "[main <time> <level>]" lines and
+# Chromium's own "[pid:date:LEVEL:" lines. Same rule as vlog_public in try-vesktop.sh.
+app_log_public() { # app_log_public FILE
+  tr -d '\000' <"$1" | LC_ALL=C awk '
+    # The end of a console message names its source: a web address is the page, whatever the text says.
+    function ends() { return $0 ~ /", source: .*\([0-9]+\)$/ }
+    function emit() { if (ours != "" && $0 !~ /", source: https?:/) print ours; ours = "" }
+    # inside a message that has not ended yet: nothing of it may pass
+    inmsg { if (ends()) { inmsg = 0; emit() } next }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
+      ours = $0 ~ /^[^]]*\] "\[FrameCord\]/ ? $0 : ""
+      if (ends()) emit(); else inmsg = 1
+      next
+    }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'
+}
+
+# do_check: read-only health report. Exit 1 = Frame Cord cannot run (not installed, launcher
+# missing, not ARM64); everything else marked "!" is a hint for the reader, exit 0.
+do_check() {
+  local report="" problems=0 v prev mb pn vid enc line n f lines title
+  addl() { report="$report$*"$'\n'; }
+  good() { addl "✓ $*"; }
+  bad() { addl "! $*"; }
+
+  v="$(current_version || true)"
+  prev="$(previous_version || true)"
+  if [ -n "$v" ] && [ -x "$APPS/current/frame-cord" ]; then
+    good "Frame Cord version: $v (previous: ${prev:-none})"
+  else
+    bad "Frame Cord is not installed. Run the installer again."
+    problems=1
+  fi
+  if [ -x "$BIN" ]; then good "Launcher: present"; else bad "Launcher: missing ($BIN)"; problems=1; fi
+  if [ -f "$MENU_FILE" ]; then good "Menu entry: present"; else bad "Menu entry: missing"; fi
+  if [ -f "$AUTOSTART_FILE" ]; then good "Start at login: on"; else good "Start at login: off"; fi
+
+  pn="$(os_field PRETTY_NAME)"
+  vid="$(os_field VERSION_ID)"
+  if [ -n "$pn" ]; then good "System: $pn (version $vid)"; else bad "System: unknown (no os-release)"; fi
+  # FRAME_CORD_TEST_ARCH is for the tests only.
+  if [ "${FRAME_CORD_TEST_ARCH:-$(uname -m)}" = aarch64 ]; then good "Architecture: aarch64"; else bad "Architecture: ${FRAME_CORD_TEST_ARCH:-$(uname -m)} (the release is ARM64)"; problems=1; fi
+  good "Kernel: $(uname -r)"
+  if mb="$(free_mb)"; then
+    if [ "$mb" -ge "$MIN_FREE_MB" ]; then good "Free space: $mb MB"; else bad "Free space: $mb MB (low, $MIN_FREE_MB MB needed)"; fi
+  else
+    bad "Free space: unknown"
+  fi
+
+  if have ffmpeg; then
+    good "ffmpeg: found"
+    enc="$(ffmpeg -hide_banner -encoders 2>/dev/null | grep -c h264_v4l2m2m)"
+    if [ "${enc:-0}" -gt 0 ]; then good "Hardware encoder (h264_v4l2m2m): found"; else bad "Hardware encoder (h264_v4l2m2m): not found, streaming may use more CPU"; fi
+  else
+    bad "ffmpeg: not found"
+  fi
+  if have pgrep && pgrep -x pipewire >/dev/null 2>&1; then good "PipeWire: running"; else bad "PipeWire: not running"; fi
+  if have systemctl; then
+    if [ "$(systemctl --user is-active steamvr-v4l2cam 2>/dev/null)" = active ]; then
+      good "steamvr-v4l2cam: active"
+    else
+      bad "steamvr-v4l2cam: not active"
+    fi
+  fi
+
+  n=0
+  for v in $(compgen -v FRAME_CORD_ | sort); do
+    n=$((n + 1))
+    if [ "$v" = FRAME_CORD_TOKEN ]; then good "$v: set"; else good "$v=${!v}"; fi
+  done
+  [ "$n" -gt 0 ] || good "No FRAME_CORD_* settings are set"
+
+  for f in launcher.log app.log; do
+    addl ""
+    if [ ! -f "$BASE/$f" ]; then
+      addl "$f: none yet"
+    elif [ "$f" = app.log ]; then
+      title="Last 30 lines of $f (Discord page console left out):"
+      lines="$(app_log_public "$BASE/$f" 2>/dev/null | tail -n 30)"
+      if [ -n "$lines" ]; then
+        addl "$title"
+        report="$report$(printf '%s\n' "$lines" | sed 's/^/  /')"$'\n'
+      else
+        addl "$f: nothing of ours or Chromium's to show (Discord page console left out)"
+      fi
+    else
+      addl "Last 30 lines of $f:"
+      report="$report$(tail -n 30 "$BASE/$f" 2>/dev/null | tr -d '\000' | sed 's/^/  /')"$'\n'
+    fi
+  done
+
+  report="$(printf '%s' "$report" | redact)"
+  {
+    printf '%sFrame Cord check%s\n' "$ACC" "$RST"
+    printf '%sPaste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting.%s\n\n' "$DIM" "$RST"
+    printf '%s\n' "$report" | while IFS= read -r line; do
+      case "$line" in
+        "✓ "*) printf '%s✓%s %s\n' "$GRN" "$RST" "${line#✓ }" ;;
+        "! "*) printf '%s!%s %s\n' "$ACC" "$RST" "${line#! }" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done
+  }
+  # The only thing --check writes: a plain copy of the report (only if Frame Cord has a data folder).
+  if [ -d "$BASE" ]; then
+    {
+      printf 'Frame Cord check\n'
+      printf 'Paste this into a GitHub issue. Common personal data is removed, but names can remain: read it before posting.\n\n'
+      printf '%s\n' "$report"
+    } >"$BASE/check.txt" 2>/dev/null || true
+  fi
+  return "$problems"
+}
+
+# do_version: machine-readable versions for the Trolli Tools menu. Never fails, and asks
+# GitHub once with a short time limit so a menu never waits long on a bad network.
+do_version() {
+  local cur tmp avail=unknown
+  cur="$(current_version || true)"
+  if have curl && have python3 && tmp="$(mktemp -d)"; then
+    CLEAN_DL="$tmp"
+    load_token
+    if gh_get "$API/repos/$REPO/releases/latest" "$tmp/release.json" "application/vnd.github+json" 4 \
+      && parse_release "$tmp/release.json" 2>/dev/null; then
+      avail="$LATEST_VERSION"
+    fi
+  fi
+  printf 'installed=%s\navailable=%s\n' "${cur:-none}" "$avail"
+}
+
 usage() {
-  if [ -f "$0" ]; then sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; else echo "See the header of tools/install.sh in the repo."; fi
+  if [ -f "$0" ]; then awk 'NR > 1 { if (/^# Layout under/) exit; sub(/^# ?/, ""); print }' "$0"; else echo "See the header of tools/install.sh in the repo."; fi
 }
 
 main() {
-  local mode=install from="" autostart=1
+  local mode=install from="" autostart=1 yes=0 interactive=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --from) [ $# -ge 2 ] || die "--from needs a file."; from="$2"; mode=from; shift ;;
       --rollback) mode=rollback ;;
       --remove) mode=remove ;;
       --no-autostart) autostart=0 ;;
+      --check) mode=check ;;
+      --version) mode=version ;;
+      --yes|-y) yes=1 ;;
       --background-update) mode=background; QUIET=1 ;;
       --refresh-launcher) mode=refresh; QUIET=1 ;;
       -h|--help) usage; exit 0 ;;
@@ -760,8 +1117,19 @@ main() {
   done
 
   [ "$(id -u)" -ne 0 ] || die "Run this as your normal user, not with sudo."
+  # --check is read-only and works offline: report and stop before anything else.
+  if [ "$mode" = check ]; then do_check; exit $?; fi
+  if [ "$mode" = version ]; then do_version; exit 0; fi
   have tar && have sha256sum || die "tar and sha256sum are required."
-  [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || say "Warning: this is not an ARM64 system; the release is the ARM64 build."
+  case "$mode" in install|from) [ "$yes" = 1 ] || interactive=1 ;; esac
+  [ "$interactive" = 0 ] || banner
+  [ "$mode" = remove ] || [ "$(uname -m)" = aarch64 ] || warn "This is not an ARM64 system; the release is the ARM64 build."
+  case "$mode" in
+    install) have curl || die "curl is missing. Install it and run this again."
+             have python3 || die "python3 is missing. Install it and run this again."
+             preflight "$interactive" ;;
+    from) preflight "$interactive" ;;
+  esac
 
   if [ "$mode" = remove ]; then do_remove; exit 0; fi
   # Rewrite only the launcher (used after the installer copy was refreshed, so
@@ -777,6 +1145,7 @@ main() {
   fi
 
   mkdir -p "$BASE" "$APPS"
+  chmod 700 "$BASE" 2>/dev/null || true    # app.log can hold Discord page lines: for your user only
   if have flock; then
     exec 9>"$BASE/.lock"
     if [ "$mode" = background ]; then
@@ -820,12 +1189,17 @@ main() {
     if fetch_self; then
       :
     elif [ ! -x "$SELF_COPY" ]; then
-      say "Note: could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
+      warn "Could not keep a copy of this script, so automatic updates are off. Download install.sh to a file and run it again."
     fi
   fi
   write_launcher || die "The new launcher failed its syntax check; kept the old one."
   write_entries "$autostart"
-  say "Done. Start Frame Cord from the menu or run: $BIN"
+  if [ "$interactive" = 1 ]; then
+    ok "Frame Cord is installed."
+    next_steps
+  else
+    say "Done. Start Frame Cord from the menu or run: $BIN"
+  fi
 }
 
 main "$@"

@@ -4,9 +4,28 @@ Research of 2026-12-23, against release frame.24. It answers three questions: ca
 
 How to read it: **measured** means measured on the headset, with the date. **From the code** means read in source code, not seen on the headset. **Expected** means nobody has measured it yet.
 
+## Feasibility check (Dec 23)
+
+Every claim below was checked against the sources named, and what runs without a headset was run. **Verdict: the plan holds.** Corrections are worked into the text. What changed:
+
+| Claim | Verdict |
+| --- | --- |
+| 480p is garbled today, padding cures it | **Very likely.** ffmpeg and driver sources agree, and the hand-recording work measured the same fault (12.4 to 12.5 dB at a width of 1056) and the same cure. Headset: step 1 |
+| 720p works today | Right layout, but the encoder is given 16 lines past the picture, and ffmpeg sets a negative crop in the driver. Patch 0036 removes both |
+| The colours are right | **Refuted**, see [wrong colours](#wrong-colours). New |
+| The new 720p default reaches everybody | **Refuted.** The picker stores the default the first time, and a stored value wins. Needs a one-time switch |
+| 60 fps works | **Doubtful.** ffmpeg tells the encoder the frame rate only on its input side, so it is told 30. Whether bitrate and speed hold is for step 1 |
+| `-maxrate` and `-bufsize` limit the stream | **Refuted**: they do nothing for this encoder (from the code) |
+| Changing the quality of a running stream works | **Refuted** for the hardware path: ffmpeg keeps its settings, and going from 60 to 30 probably leaves it stuttering (from the code). ffmpeg must be restarted then |
+| ffmpeg cannot make keyframes on request | **Refuted**: it can, over its input commands (tried with ffmpeg 6.1 and a software encoder). But the Linux 7.2 driver source has no such control for this encoder. Step 1 asks the device |
+| framecorder's path works "without copies" | One copy on the GPU remains. No copies through the CPU |
+| framecorder's 5 to 7 % applies to us | **Not comparable**: another source (the panels), HEVC and sound. Step 2 |
+| Throttling the hidden window helps (to-do 8) | **Refuted as written**: on Linux a covered window does not count as hidden, and the app asks to stay unthrottled |
+| `tools/stream-cost.py` can clear patch 0036 | It could not: its picture check always failed. **Fixed** in this repository |
+
 ## Short answers
 
-1. **There is no 480p limit in frame.24.** 480p at 30 fps is only the default. The Go Live picker also offers 720p and 60 fps, plugged in and on battery alike. Anything above 720p is cut to 720p (`clampQuality` in `src/renderer/frame/sources.ts`). Open PR 4 would add a real limit: 480p30 for streams started on battery (its patch `0030-Frame-Cord-Lite-caps-...`). The findings below argue against that limit.
+1. **There is no 480p limit in frame.24.** 480p at 30 fps is only the default. The Go Live picker also offers 720p and 60 fps, plugged in and on battery alike. Anything above 720p is cut to 720p (`clampQuality` in `src/renderer/frame/sources.ts`). PR 4 had a real limit, 480p30 for streams started on battery. The findings below argue against it, so it was taken out there on Dec 23.
 2. **Scaling down to 480p saves next to nothing compared with 720p.** SteamVR always delivers 1920x1080, and the picture has to be converted for the encoder whatever size is sent. At 30 fps both sizes also use the same 2.5 Mbit/s. 720p should be the default.
 3. **1080p is possible later, but not proven.** The encoder hung on 1080p in our only try. By Discord's own table 1080p also needs a paid plan.
 4. **The 480p stream is probably garbled on the headset today** (from the code, see below). Patch 0036 fixes it. The first step of the measurement plan checks it.
@@ -67,16 +86,33 @@ No. The encoder does not take RGB: it takes NV12 or a compressed form of it ([ke
 - 720p has the right row length (1280 = 10 x 128) and a full song streamed fine. But the driver asks for 736 lines, and ffmpeg copies 736 lines of a 720 line picture, so it reads past the end of the picture. Harmless so far, but not safe.
 - **Fix, patch 0036**: pad to 896x480, 1280x736 or 1920x1088 before the encoder, and write the crop into the H.264 header, so viewers still get 854x480, 1280x720 or 1920x1080. Tested here with a software encoder; not on the headset.
 
+### Wrong colours
+
+**Found Dec 23, by running it.** ffmpeg's `scale_vulkan` takes the colour matrix from its input. For an RGB picture that is "none", so the encoder gets green as brightness instead of a real conversion, while viewers convert back with BT.709.
+
+| Picture | Should be sent (Y, Cb, Cr) | Is sent | Viewers see |
+| --- | --- | --- | --- |
+| red 255,0,0 | 63, 102, 240 | 16, 128, 240 | 201,0,0 |
+| green 0,255,0 | 173, 42, 26 | 235, 16, 16 | 54,255,18 |
+| blue 0,0,255 | 32, 240, 118 | 16, 240, 128 | 0,0,237 |
+| any grey | same | same | right |
+
+ffmpeg also marks that picture as full range. Whether the Frame's encoder writes this into the stream, which would shift the brightness too, is not verified. Patch 0037 names the range as well.
+
+- Run with FFmpeg 8.1.4 on software Vulkan. The headset has 8.0.1, whose source does the same. The last column is calculated. **Nobody has reported it from the headset**, and the Discord camera path is not affected.
+- **Fix:** `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`. With it, all four pictures come out exactly right. The stream header should also name the matrix (`h264_metadata`), so that viewers need not guess. Built as patch 0037, in frame.25. The CPU scaler fallback has a smaller fault: it converts with the older BT.601 matrix (red gives 81, 90, 240) and does not say so. `out_color_matrix=bt709` cures it (also run here).
+- `tools/stream-cost.py encoder` checks both on the headset.
+
 ### 1080p
 
 - Dec 14: ffmpeg gave no frames for 1920x1080 and hung. 1080 is not a multiple of 32, 1088 is. Whether padding cures the hang is **not verified**.
 - framecorder records 1920x1080 on the same encoder by asking for the real size and setting a crop (`src/encoder.rs`, `set_crop`), so the hardware can do it.
-- Discord's [caps page](https://support.discord.com/hc/en-us/articles/33694251638295-Discord-Account-Caps-Server-Caps-and-More) lists 720p30 for free accounts in Go Live, 1080p60 for Nitro Basic and source quality for Nitro. Vesktop offers higher sizes to everyone. Whether Discord's servers reject them is not verified. We should offer 1080p only as far as the account allows it.
+- Discord's [caps page](https://support.discord.com/hc/en-us/articles/33694251638295-Discord-Account-Caps-Server-Caps-and-More) lists 720p30 for free accounts in Go Live, 1080p60 for Nitro Basic and source quality for Nitro. (The Nitro Basic value could not be confirmed a second time on Dec 23.) Vesktop offers higher sizes to everyone. Whether Discord's servers reject them is not verified. We should offer 1080p only as far as the account allows it.
 
 ### Quality at the same bitrate
 
 - We send a full keyframe every second, so that new viewers and viewers who lost data recover quickly. Discord's [encoder article](https://discord.com/blog/from-blocky-to-brilliant-improving-video-quality-on-discord-go-live-on-amd-gpus) aims for one a minute and says a keyframe is 6 to 10 times as big as a normal frame. Fewer keyframes would give a visibly better picture for the same data (**expected**).
-- That needs keyframes on request: the browser tells us when a viewer needs one (`keyframerequest` in [WebRTC Encoded Transform](https://www.w3.org/TR/2026/WD-webrtc-encoded-transform-20260611/); support in our Electron 45 not checked). ffmpeg cannot pass such a request to this encoder while it runs. An encoder helper of our own can (framecorder's `force_keyframe`).
+- That needs keyframes on request: the browser tells us when a viewer needs one (`keyframerequest` in [WebRTC Encoded Transform](https://www.w3.org/TR/2026/WD-webrtc-encoded-transform-20260611/); support in our Electron 45 not checked). ffmpeg can pass on such a request, but the driver source of Linux 7.2, the kernel last seen on the headset, has no control for it on this encoder. Step 1 asks the device. Without it, a longer distance between keyframes means a viewer who lost data sees a frozen picture for that long.
 - The bitrate is fixed for the whole stream (from the code). Chromium's own bandwidth control only steers the placeholder. On weak Wi-Fi the stream does not get smaller. An own helper can change the bitrate live (`set_bitrate`).
 
 ## Existing projects
@@ -85,7 +121,7 @@ Dates and licences were read from the repositories on 2026-12-23 unless marked. 
 
 | Project | What it solves for us | Activity, licence | Use |
 | --- | --- | --- | --- |
-| [framecorder](https://github.com/coah80/framecorder) | Steam Frame recorder. GPU picture straight to the encoder, no camera feed, no copies. Its docs give 5 to 7 % of a core at 1080p **72 fps including audio** (their measurement) | 0.2.1, 29 Nov 2026, MIT | **Reuse code**, see below |
+| [framecorder](https://github.com/coah80/framecorder) | Steam Frame recorder. GPU picture straight to the encoder, no camera feed, no copies through the CPU. Its docs give 5 to 7 % of a core at 1080p **72 fps including audio** (their measurement) | 0.2.1, 29 Nov 2026, MIT | **Reuse code**, see below |
 | [frame-perf-overlay](https://github.com/sasaken1102r/frame-perf-overlay) | Reads frame time, dropped frames, GPU load and power rails on the Frame, also without its panel (`--dump-metrics --vr`). We had no GPU load or frame time so far | 13 Dec 2026, MIT | **Use as a tool** for measuring |
 | [Vesktop](https://github.com/Vencord/Vesktop) | Our base. Its worker for hardware-encoded streams is where we swap frames | 1.7.2, 27 Nov 2026, GPL-3.0 | Already used |
 | [Poyo's Frame Utils](https://github.com/Poyotoron/Frame-Utils) | Reads and sets SteamOS performance profiles over D-Bus | 9 Dec 2026, MIT | Idea only |
@@ -106,11 +142,15 @@ Discord is also rewriting its desktop app in Rust. An early Windows build showed
 
 Plan for a helper `fc-stream`:
 
-1. Take `gpu.rs`, `gpu_copy.rs`, `headset_view.rs`, `encoder.rs`, `openvr.rs`, the flat part of `lut.rs` and `shaders/convert.comp`. Keep the MIT notice in THIRD-PARTY-NOTICES (that file comes with PR 4).
-2. H.264 only, 720p or 1080p, output on stdout in the format that `AnnexBSplitter` already reads. Commands on stdin: keyframe, bitrate, stop. Audio is not needed, venmic does that.
+Alternative worth a look before starting: write it in C++ beside `fc-overlay`, whose SteamVR and Vulkan code we already have and test. Then only the encoder part comes from framecorder.
+
+1. Take `tiles.rs`, `gpu.rs`, `gpu_copy.rs`, `headset_view.rs`, `encoder.rs`, `openvr.rs`, the flat part of `lut.rs` and `shaders/convert.comp`. Keep the MIT notice in THIRD-PARTY-NOTICES (that file is on `main`).
+2. H.264 only, 720p or 1080p, output on stdout. framecorder writes mp4, mkv or MPEG-TS without the markers our `AnnexBSplitter` looks for, so the helper should send each frame with its length in front. Commands on stdin: keyframe, bitrate, stop. Audio is not needed, venmic does that.
 3. The app starts it instead of ffmpeg. ffmpeg stays as the fallback, with the same watchdog.
 4. It must check that SteamVR runs before connecting. framecorder's README warns that an overlay app can otherwise start SteamVR's server and leave the headset stuck on passthrough.
-5. It should be paced to 30 fps, as SteamVR draws the view for whoever records.
+5. It should be paced to 30 fps, as SteamVR draws the view for whoever records. framecorder takes its pace and its picture buffer from the display, which we have to replace.
+6. End it with SIGTERM and wait. A killed process that still holds SteamVR's picture is a risk we do not take.
+7. The picker's preview and the ffmpeg fallback still need the camera feed.
 
 framecorder states that SteamVR ignores requests for another size of this view on the Frame, so a smaller source picture is not possible.
 
@@ -133,7 +173,7 @@ Idle costs only 0.4 W (measured), so streams and calls matter more.
 
 ## Measurement plan
 
-Tool: `tools/stream-cost.py`, tried here with stand-ins for the headset, not yet on it. It needs only python3 and ffmpeg, which the headset has. CPU numbers are percent of one core.
+Tool: `tools/stream-cost.py`, run here from start to end with stand-ins (FFmpeg 8.1 on software Vulkan, a software encoder, a test picture as camera), not yet on the headset. It needs only python3 and ffmpeg, which the headset has. CPU numbers are percent of one core. Steps 1 and 2 together are [session A](DEVICE.md#session-a-encoder-and-capture-nobody-wears-the-headset).
 
 ### Step 1: encoder check, nobody wears the headset, about 4 minutes
 
@@ -145,20 +185,25 @@ ssh frame 'timeout -s TERM 480 python3 /tmp/stream-cost.py encoder'
 ssh frame 'pgrep -a ffmpeg; systemctl --user is-active steamvr-v4l2cam'   # no ffmpeg, feed as before
 ```
 
-First come the picture checks, then the costs forwards and backwards.
+First come the padded pictures and the colours, then the costs forwards and backwards, and last the pictures without padding, because those may read past the end of a frame.
 
 | Line | Good | Then |
 | --- | --- | --- |
-| `PICTURE 854x480 as in frame.24` | If far below the padded line (the simulation gave 9.8 dB): 480p is garbled today | Release patch 0036 soon |
-| `PICTURE 854x480 padded`, `1280x720 padded` | 60 of 60 frames, above 30 dB, right size | Patch 0036 may be merged. If not, do not merge it |
-| `PICTURE 1920x1080 padded` | Same | 1080p is possible, see to-do 6 |
+| `KEYFRAME ON REQUEST` | yes | Fewer keyframes are possible with ffmpeg (to-do 9). No: only with a restart of the encoder |
+| `PICTURE 854x480` and `1280x720 at 30 fps, padded` | `OK`: right size, 60 of 60 frames, over 20 dB (the garbled ones were at 10 to 13) | Patch 0036 may be merged. If not, do not merge it |
+| `PICTURE 1920x1080 at 30 fps, padded` | `OK` | 1080p is possible, see to-do 6 |
+| `PICTURE 1280x720 at 60 fps, padded` | `OK`, near 4.4 Mbit/s | 60 fps can stay. If the bitrate is far off, fix it first |
+| `COLOURS as in frame.24` / `with the BT.709 fix` | `WRONG` / `OK` | Patch 0037 does what it should |
 | `COST 480p30` against `COST 720p30` | Within the noise of the two passes | Confirms short answer 2. If 480p is clearly cheaper, keep it for battery |
+| `PICTURE 854x480 at 30 fps, as in frame.24` | `GARBLED` is what we expect | 480p was broken up to frame.24, patch 0036 fixes it |
+
+One failed picture is repeated once by itself: this encoder drops a frame now and then (hand-recording work: 1 of 70 takes, and 2 of 14 failed at 16 Mbit/s).
 
 The mirror picture is still while nobody wears the headset, so the costs are a lower bound.
 
 ### Step 2: framecorder trial, nobody wears the headset, 2 minutes
 
-Shows what the new path costs before we build anything. This runs a third-party program without installing it and without root. Do not run its installer.
+Shows what the new path costs before we build anything. This runs a third-party program without installing it and without root. Do not run its installer. It needs the headset **awake with its panels on** and opens the display device; if no picture comes, the packet count is 0. Its headset source can cost the game some frames, so never run it during one. Note the compositor's process id before and after.
 
 ```bash
 ssh frame 'set -e; mkdir -p /tmp/fcr; cd /tmp/fcr
@@ -198,21 +243,24 @@ Ranked by expected benefit against effort and risk.
 
 | # | What | Benefit | Effort, risk | State |
 | --- | --- | --- | --- | --- |
-| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so step 1 must pass first | Built, draft |
-| 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | Built, draft |
-| 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p | Small. Decide after step 1 | Open, Trolli's decision |
-| 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | Built, draft |
+| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-frame25) | In frame.25 |
+| 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | In frame.25 |
+| 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done, the cap never shipped |
+| 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | In frame.25 |
+| 3b | Move a stored 480p30 to 720p once (patch 0038) | The new default reaches everybody | Small, low | In frame.25 |
+| 3c | Restart ffmpeg when the quality of a running stream changes | Today the choice does nothing until the next stream | Small, medium: touches the running stream | To do |
+| 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | In frame.25 |
 | 5 | Own capture and encode helper from framecorder | Removes camera feed and copies; allows keyframes on request and live bitrate | Large: Rust helper, CI build, fallback. Medium risk: talks to SteamVR | After step 2 |
 | 6 | Offer 1080p, as far as the account allows | Sharper for viewers | Small once step 1 passes, more bitrate and encoder work | After step 1 |
 | 7 | Slim down the renderer | Unknown until step 3 | Unknown | After step 3 |
-| 8 | Throttle the hidden window | Unknown | Medium: must not touch calls or streams | Test needed |
-| 9 | Fewer keyframes, on request | Better picture at the same bitrate | Comes with 5 | After 5 |
+| 8 | Throttle the hidden window | None as written, see the check above | | Dropped |
+| 9 | Fewer keyframes, on request | Better picture at the same bitrate | With ffmpeg if the device has the control, else with 5 | After step 1 |
 | 10 | Memory switches | Probably small | Small, but only with before and after numbers | Low priority |
 
 Dropped: software scaling (three times the CPU, measured), HEVC (crashes in ffmpeg, and the swap only handles H.264), AV1 (no hardware encoder), other Discord clients, anything that needs the user's token.
 
 ## Notes for whoever continues
 
-- Patches: `main` ends at 0030. PR 4 has its own 0030, 0031 and 0032 and needs a rebase. The overlay work uses 0040. This branch uses 0035 and 0036; both also apply on top of PR 4's 480p patch.
-- `app/VERSION` is unchanged here, so merging this does not publish a release. Patches reach the headset with the next version bump.
+- Patch numbers: [work plan](ROADMAP.md#how-the-drafts-got-to-main).
+- When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler, and a failed Vulkan scaler is tried again on every stream (from the code).
 - The cloud environment could not reach the npm registry, so `app/build.sh --check` only runs in CI (`app.yml`, on every push to a branch).

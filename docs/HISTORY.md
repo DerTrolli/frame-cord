@@ -13,7 +13,7 @@ The dated log that used to be in STATUS.md, oldest first. It records what was be
 - Video: gamescope publishes a PipeWire Video/Source node (BGRx/NV12, 1920x1080 seen while idle). xdg-desktop-portal-gamescope and -holo run; ScreenCast portal v5, source types 3.
 - v4l2loopback is loaded (SteamVR passthrough camera forwarder uses it). Hardware video codec: qcom_iris (V4L2 M2M encoder and decoder).
 - GPU: Adreno 750, Turnip, Vulkan 1.4, GL 4.3 via Zink. 16 GB RAM, about 6 GB free while idle. Desktop apps are pinned to 5 cores (affinity 0xf8).
-- FUSE, Flatpak + Flathub (aarch64), python3, jq, cmake, gcc, ffmpeg (no H.264 encoders), GStreamer (no pipewiresrc) are present; node/npm are not.
+- FUSE, Flatpak + Flathub (aarch64), python3, jq, cmake, gcc, ffmpeg (this probe listed no H.264 encoders; later runs used its `h264_v4l2m2m`), GStreamer (no pipewiresrc) are present; node/npm are not.
 - Babble is registered as an external SteamVR driver in ~/.config/openvr/openvrpaths.vrpath. XSOverlay was installed then; it is no longer installed.
 - Vesktop 1.6.7 ARM64 bundles venmic-arm64.node, so screenshare audio should work without compiling.
 

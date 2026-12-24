@@ -14,7 +14,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-#include <openvr.h>
+#include "vrconnect.hpp"
 
 #include <dlfcn.h>
 
@@ -571,11 +571,12 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);  // the terminal or SSH session was closed
 
     logf("vr-probe starting, %d s", seconds);
     vr::EVRInitError ierr = vr::VRInitError_None;
-    vr::IVRSystem *sys = vr::VR_Init(&ierr, vr::VRApplication_Overlay);
-    if (!sys || ierr != vr::VRInitError_None) {
+    vr::IVRSystem *sys = connect_to_running_steamvr(ierr);
+    if (!sys) {
         logf("VR_Init failed: %s (%s)", vr::VR_GetVRInitErrorAsSymbol(ierr), vr::VR_GetVRInitErrorAsEnglishDescription(ierr));
         return 3;
     }

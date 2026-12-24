@@ -27,8 +27,8 @@
 set -u
 export LC_ALL=C
 
-VESKTOP_VERSION="1.7.2"
-VESKTOP_SHA256="a6927995840369edb940b31a0a1ec1c5e3fff8628692627547a9b6bf0122b8eb"
+VESKTOP_VERSION="1.7.3"
+VESKTOP_SHA256="6dc256a0fcb9473bf4fadcd35a6f534bff9c0ce595f2e339f865de9e29a11f61"
 VESKTOP_URL="https://github.com/Vencord/Vesktop/releases/download/v${VESKTOP_VERSION}/vesktop-${VESKTOP_VERSION}-arm64.tar.gz"
 
 BASE="$HOME/.local/share/frame-cord"
@@ -115,9 +115,15 @@ redact() {
   # factory default names (e.g. "frame") say nothing about you and would garble "frame-cord"
   case "$h" in frame|steamdeck|steamos|localhost) h="" ;; esac
   sed -i -E 's/([0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}/<mac>/g' "$REPORT"
+  # email addresses (not systemd units such as user@1000.service), Discord invites, Bearer values
+  sed -i -E 's/@([A-Za-z0-9_-]*\.(service|socket|scope|slice|mount|timer))([^A-Za-z0-9.-]|\.?$)/\x01\1\3/g; s/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/<email>/g; s/\x01/@/g' "$REPORT"
+  sed -i -E 's#(discord\.gg(/invite)?|discord(app)?\.com/invite|discord://[^[:space:]"]*invite)/[A-Za-z0-9_-]+#\1/<invite>#gI; s/\b(bearer)([[:space:]]+)[^[:space:]",;]+/\1\2<hidden>/gI' "$REPORT"
   if [ -n "$u" ] && [ "$u" != "root" ]; then
     u="$(printf '%s' "$u" | sed 's/[][\.*^$/]/\\&/g')"
     sed -i -E "s#/home/$u\b#/home/<user>#g; s#\b(user|User|USER)[=: ]+$u\b#\1 <user>#g" "$REPORT"
+    # every other whole-word use too (loginctl and ps print the bare name), except the factory default names,
+    # which say nothing about you and would garble "steamos-readonly" and the like
+    case "$u" in steamos|deck) ;; *) sed -i -E "s#\b$u\b#<user>#g" "$REPORT" ;; esac
   fi
   if [ -n "$h" ]; then
     h="$(printf '%s' "$h" | sed 's/[][\.*^$/]/\\&/g')"
@@ -752,13 +758,35 @@ PYV4L2
   wait "$MON_PID" 2>/dev/null
   {
     printf '\n===== Vesktop exited with code %s at %s =====\n' "$rc" "$(date -u '+%H:%M:%S')"
-    printf '\n===== Vesktop log (errors and warnings, last 300 lines) =====\n'
-    grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox|FrameCord' "$LOG" | tail -300
-    printf '\n===== Vesktop log, last 60 lines =====\n'
-    tail -60 "$LOG"
+    # The Discord page's console lines can name channels, people and media: only the lines
+    # vlog_public lets through go into the report.
+    printf '\n===== Vesktop log (errors and warnings, last 300 lines, Discord page console left out) =====\n'
+    vlog_public | grep -aiE 'error|warn|fail|fatal|crash|signal|pipewire|portal|screen|capture|venmic|audio|gpu|vaapi|v4l2|camera|video|sandbox|FrameCord' | tail -300
+    printf '\n===== Vesktop log, last 60 lines (Discord page console left out) =====\n'
+    vlog_public | tail -60
   } >>"$REPORT"
   redact
   say "Report written to: $REPORT"
+}
+
+# The Vesktop log without the Discord page's console output (see the report step). An allow
+# list, the same as app_log_public in install.sh: our [FrameCord] console lines (first line
+# only), "[main ...]" lines and Chromium's own "[pid:date:LEVEL:" lines. Page messages go on
+# over lines without any prefix, so everything else is dropped.
+vlog_public() {
+  { tr -d '\000' <"$LOG" | LC_ALL=C awk '
+    # The end of a console message names its source: a web address is the page, whatever the text says.
+    function ends() { return $0 ~ /", source: .*\([0-9]+\)$/ }
+    function emit() { if (ours != "" && $0 !~ /", source: https?:/) print ours; ours = "" }
+    # inside a message that has not ended yet: nothing of it may pass
+    inmsg { if (ends()) { inmsg = 0; emit() } next }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:CONSOLE[:(]/ {
+      ours = $0 ~ /^[^]]*\] "\[FrameCord\]/ ? $0 : ""
+      if (ends()) emit(); else inmsg = 1
+      next
+    }
+    /^\[[0-9]+:([0-9]+:)?[0-9]+\/[0-9.]+:[A-Z]+[0-9]*:/ || /^\[main [0-9][0-9TZ:.-]* (log|info|warn|error)\] / { print }'
+  } 2>/dev/null || true
 }
 
 case "${1:-}" in

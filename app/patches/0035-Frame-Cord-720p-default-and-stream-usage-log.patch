@@ -1,0 +1,254 @@
+From 64f504a35d9ec8bb12a4447dea3099c40c6cb8d2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 20:47:00 +0000
+Subject: [PATCH] Frame Cord: 720p Go Live by default, log what a stream costs
+ per process
+
+- 720p30 is the default on the Frame: the camera always delivers 1080p and the bitrate at
+  30 fps is the same as for 480p. A saved choice is kept.
+- While a hardware Go Live runs, one [FrameCord] usage line every 10 s: CPU (percent of one
+  core) and resident MB for our processes, ffmpeg and SteamVR's camera feed.
+---
+ src/main/frameEncoder.ts      |  5 +++
+ src/main/frameUsage.ts        | 83 +++++++++++++++++++++++++++++++++++
+ src/main/frameUsageCore.ts    | 79 +++++++++++++++++++++++++++++++++
+ src/renderer/frame/sources.ts |  6 ++-
+ 4 files changed, 171 insertions(+), 2 deletions(-)
+ create mode 100644 src/main/frameUsage.ts
+ create mode 100644 src/main/frameUsageCore.ts
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index e184193..c1e69ac 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -25,6 +25,7 @@ import {
+     streamBitrate
+ } from "./frameEncoderCore";
+ import { onSenderGone } from "./frameSenders";
++import { startUsageLog, stopUsageLog } from "./frameUsage";
+ import { handle } from "./utils/ipcWrappers";
+ 
+ const FFMPEG = process.env.FRAME_CORD_FFMPEG || "ffmpeg";
+@@ -118,6 +119,7 @@ function stopProcess() {
+ export function stop() {
+     currentId = undefined;
+     owner = null;
++    stopUsageLog();
+     stopProcess();
+     releaseHeldCamera();
+ }
+@@ -169,6 +171,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         // an encoder replaced by a newer start() must not end the newer stream
+         if (current !== me) return;
+         current = null;
++        stopUsageLog();
+         releaseHeldCamera();
+         if (!target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_ENDED, code, errTail.trim(), o.streamId);
+     });
+@@ -210,6 +213,8 @@ export function registerFrameEncoder() {
+             bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps),
+             streamId: currentId
+         });
++        // asked at every sample: a retry with CPU scaling is a new process
++        startUsageLog(() => current?.proc.pid);
+         return true;
+     });
+     handle(IpcEvents.FRAME_HWENC_STOP, (_e, id?: string) => {
+diff --git a/src/main/frameUsage.ts b/src/main/frameUsage.ts
+new file mode 100644
+index 0000000..02f1acc
+--- /dev/null
++++ b/src/main/frameUsage.ts
+@@ -0,0 +1,83 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// While a hardware Go Live runs, logs every 10 s how much CPU and memory each part uses: our own
++// processes, ffmpeg and SteamVR's camera feed. So any normal stream shows where the CPU goes,
++// without a separate measuring session. Nothing runs while no stream is live.
++
++import { readdirSync, readFileSync } from "fs";
++
++import { app } from "electron";
++
++import { parseProcRss, parseProcStat, ProcessSample, UsageMeter } from "./frameUsageCore";
++
++const INTERVAL_MS = 10_000;
++/** SteamVR's camera feed; it only works while a stream (or another camera user) needs it. */
++const CAMERA_FEED = /v4l2cam/i;
++
++let timer: ReturnType<typeof setInterval> | null = null;
++
++function read(file: string) {
++    try {
++        return readFileSync(file, "utf8");
++    } catch {
++        return null; // the process ended
++    }
++}
++
++function fromProc(pid: number, type: string): ProcessSample {
++    return {
++        pid,
++        type,
++        cpuSeconds: parseProcStat(read(`/proc/${pid}/stat`)) ?? undefined,
++        residentKb: parseProcRss(read(`/proc/${pid}/status`))
++    };
++}
++
++function findCameraFeed() {
++    try {
++        return readdirSync("/proc")
++            .filter(d => /^\d+$/.test(d))
++            .map(Number)
++            .filter(pid => CAMERA_FEED.test(read(`/proc/${pid}/comm`) ?? ""));
++    } catch {
++        return [];
++    }
++}
++
++/** Starts the log for a stream; a second call replaces the first. encoderPid is asked at every sample. */
++export function startUsageLog(encoderPid: () => number | undefined) {
++    stopUsageLog();
++    const meter = new UsageMeter();
++    const camera = findCameraFeed();
++    const sample = () => {
++        try {
++            const processes: ProcessSample[] = app.getAppMetrics().map(m => ({
++                pid: m.pid,
++                type: m.type,
++                name: m.name,
++                cpuSeconds: m.cpu.cumulativeCPUUsage,
++                residentKb: m.memory.workingSetSize
++            }));
++            const pid = encoderPid();
++            if (pid) processes.push(fromProc(pid, "ffmpeg"));
++            camera.forEach(p => processes.push(fromProc(p, "camera feed")));
++            const report = meter.sample(processes, Date.now());
++            if (report) console.log(`[FrameCord] usage ${JSON.stringify(report)}`);
++        } catch (e) {
++            console.log("[FrameCord] usage log stopped", String(e));
++            stopUsageLog();
++        }
++    };
++    timer = setInterval(sample, INTERVAL_MS);
++    timer.unref();
++    sample();
++}
++
++export function stopUsageLog() {
++    if (timer) clearInterval(timer);
++    timer = null;
++}
+diff --git a/src/main/frameUsageCore.ts b/src/main/frameUsageCore.ts
+new file mode 100644
+index 0000000..4cc77c8
+--- /dev/null
++++ b/src/main/frameUsageCore.ts
+@@ -0,0 +1,79 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// What a hardware Go Live costs, per process (pure logic, no Electron; see frameUsage.ts).
++// All CPU numbers are percent of ONE core, averaged over the time since the previous sample.
++
++/** The part of Electron's ProcessMetric we use. */
++export interface ProcessSample {
++    pid: number;
++    type: string;
++    /** For utility processes, e.g. "Audio Service". */
++    name?: string;
++    /** Seconds of CPU since the process started. */
++    cpuSeconds?: number;
++    /** Resident memory in KB. Counts shared pages in every process. */
++    residentKb: number;
++}
++
++export interface UsageReport {
++    /** Length of the window in seconds. */
++    s: number;
++    /** Percent of one core, by process kind. */
++    cpu: Record<string, number>;
++    /** Sum of cpu. */
++    total: number;
++    /** Resident MB, by process kind. */
++    mb: Record<string, number>;
++}
++
++/** CPU seconds (user + system) from the text of /proc/<pid>/stat; null when it can't be parsed. */
++export function parseProcStat(stat: string | null, ticksPerSecond = 100): number | null {
++    if (!stat) return null;
++    // the command name is in brackets and may itself contain spaces and brackets
++    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
++    const ticks = Number(fields[11]) + Number(fields[12]);
++    return Number.isFinite(ticks) ? ticks / ticksPerSecond : null;
++}
++
++/** Resident memory in KB from the text of /proc/<pid>/status; 0 when missing. */
++export function parseProcRss(status: string | null): number {
++    return Number(/^VmRSS:\s+(\d+) kB/m.exec(status ?? "")?.[1] ?? 0);
++}
++
++const round = (n: number) => Math.round(n * 10) / 10;
++
++export class UsageMeter {
++    private last = new Map<number, number>();
++    private lastAt: number | null = null;
++
++    /** Returns null for the first sample, which only sets the starting point. */
++    sample(processes: ProcessSample[], nowMs: number): UsageReport | null {
++        const seconds = this.lastAt === null ? 0 : (nowMs - this.lastAt) / 1000;
++        const next = new Map<number, number>();
++        const cpu: Record<string, number> = {};
++        const mb: Record<string, number> = {};
++        let total = 0;
++        for (const p of processes) {
++            const kind = p.type === "Utility" && p.name ? p.name : p.type;
++            mb[kind] = (mb[kind] ?? 0) + p.residentKb / 1024;
++            if (p.cpuSeconds === undefined) continue;
++            next.set(p.pid, p.cpuSeconds);
++            const before = this.last.get(p.pid);
++            // a process seen for the first time has no window yet: count it from the next sample on
++            if (before === undefined || seconds <= 0) continue;
++            const percent = (Math.max(0, p.cpuSeconds - before) / seconds) * 100;
++            cpu[kind] = (cpu[kind] ?? 0) + percent;
++            total += percent;
++        }
++        this.last = next;
++        this.lastAt = nowMs;
++        if (seconds <= 0) return null;
++        for (const k in cpu) cpu[k] = round(cpu[k]);
++        for (const k in mb) mb[k] = Math.round(mb[k]);
++        return { s: round(seconds), cpu, total: round(total), mb };
++    }
++}
+diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
+index 48dce5a..77f6ea4 100644
+--- a/src/renderer/frame/sources.ts
++++ b/src/renderer/frame/sources.ts
+@@ -19,12 +19,14 @@ export function isFrame(): boolean {
+ }
+ 
+ /**
+- * Go Live options offered on the Frame. Higher sizes make games lag and 15 fps is
++ * Go Live options offered on the Frame. The hardware encoder hung on 1080p input and 15 fps is
+  * unwatchable, so only these are offered and anything else is clamped to them.
++ * 720p is the default: the camera always sends 1080p and the bitrate at 30 fps is the same,
++ * so 480p saves next to nothing (docs/PERFORMANCE.md).
+  */
+ export const FRAME_RESOLUTIONS = ["480", "720"] as const;
+ export const FRAME_FPS = ["30", "60"] as const;
+-export const DEFAULT_QUALITY = { resolution: "480", frameRate: "30" } as const;
++export const DEFAULT_QUALITY = { resolution: "720", frameRate: "30" } as const;
+ 
+ /** Vesktop's own options and default, used off the Frame. */
+ export const VESKTOP_RESOLUTIONS = ["480", "720", "1080", "1440", "2160", "0"] as const;
+-- 
+2.43.0
+

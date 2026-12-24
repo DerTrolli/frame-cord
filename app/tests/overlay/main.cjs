@@ -19,7 +19,7 @@ async function waitFor(fn, ms, what) {
     for (;;) {
         const v = await fn();
         if (v) return v;
-        if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+        if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + (typeof what === "function" ? await what() : what));
         await sleep(25);
     }
 }
@@ -158,7 +158,15 @@ app.whenReady().then(async () => {
         await sleep(500);
         assert(hides() === h0, "no HideKeyboard between two fields");
         script("char 61"); script("char 0a"); script("char 62"); script("char 63"); script("char 08");
-        await waitFor(async () => (await js("ta.value")) === "a\nb", 5000, "textarea text a, newline, b: " + (await js("JSON.stringify(ta.value)")));
+        const text = async () => "textarea text a, newline, b: " + (await js("JSON.stringify(ta.value)"));
+        await waitFor(async () => (await js("ta.value")) === "a\nb", 5000, text);
+    });
+
+    await test("keyboard: typed as fast as it goes, letters never overtake Enter or Backspace", async () => {
+        await js("ta.value = ''");
+        const rounds = 40;
+        for (let i = 0; i < rounds; i++) for (const c of ["61", "0a", "62", "63", "08"]) script("char " + c);
+        await waitFor(async () => (await js("ta.value")) === "a\nb".repeat(rounds), 15000, async () => "every letter in its place: " + (await js("JSON.stringify(ta.value)")));
     });
 
     await test("keyboard: contenteditable (Slate-like) box: multi line, aria-label, text typed, Enter is a key (sends), Backspace edits", async () => {
@@ -277,7 +285,7 @@ app.whenReady().then(async () => {
         assert(pid, "helper pid");
         await js('window.__setVoice({ mute: true, ch: "9" })');  // the new helper must be told
         const t = tex();
-        const inits = () => (mock().match(/VR_InitInternal2/g) || []).length;
+        const inits = () => (mock().match(/VR_InitInternal2 type=2/g) || []).length;
         assert(inits() === 1, "one VR_Init so far");
         process.kill(pid, "SIGKILL");
         await waitFor(() => !overlay.status().connected, 5000, "disconnected");
@@ -297,7 +305,7 @@ app.whenReady().then(async () => {
     });
 
     await test("stop: helper leaves cleanly (exit 0, safe order), socket and shared memory removed", async () => {
-        const starts = () => (mock().match(/VR_InitInternal2/g) || []).length;
+        const starts = () => (mock().match(/VR_InitInternal2 type=2/g) || []).length;
         await overlay.stop();
         assert(logs.some(l => /helper exited \(code 0, signal null\)/.test(l)), "exit code 0\n" + logs.join("\n"));
         const m = mock();

@@ -138,6 +138,14 @@ OPENVR_MOCK_INITFAIL=1 "$probe" --seconds 2 >"$work/out4.txt" 2>&1
 rc=$?
 [ "$rc" -eq 3 ] && ok "exit code 3 when VR_Init fails" || bad "exit code $rc when VR_Init fails"
 has "$work/out4.txt" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp' "VR_Init error reported"
+for t in vr-probe fc-input-probe "fc-game-probe --read legacy"; do
+    : >"$m"
+    # shellcheck disable=SC2086
+    OPENVR_MOCK_NOSERVER=1 "$work/b/bin/"$t --seconds 2 >"$work/noserver.txt" 2>&1
+    rc=$?
+    [ "$rc" -eq 3 ] && ok "$t: exit code 3 when SteamVR does not run" || bad "$t: exit code $rc when SteamVR does not run"
+    hasnt "$m" 'SERVER STARTED' "$t: does not start SteamVR"
+done
 "$probe" --bogus >/dev/null 2>&1
 [ "$?" -eq 2 ] && ok "exit code 2 for a bad option" || bad "exit code for a bad option"
 hasnt "$work/out4.txt" 'SUMMARY' "no summary without VR"
@@ -222,6 +230,66 @@ done
 OPENVR_MOCK_INITFAIL=1 "$ip" --seconds 1 >"$work/ip4.out" 2>&1; rc=$?
 [ "$rc" -eq 3 ] && ok "VR_Init failure: exit code 3" || bad "VR_Init failure: exit code $rc"
 has "$work/ip4.out" 'VR_Init failed: VRInitError_Init_NoServerForBackgroundApp' "VR_Init failure explained"
+
+echo "--- fc-game-probe and tools/game-probe.py: buttons, aim and laser during a game"
+gp="$work/b/bin/fc-game-probe"
+readelf -d "$gp" | grep -q 'libstdc++' && bad "fc-game-probe: libstdc++ is linked statically" || ok "fc-game-probe: libstdc++ is linked statically"
+for args in "" "--read legacy --panel" "--read action --seconds 301" "--read x"; do
+    # shellcheck disable=SC2086
+    "$gp" $args >/dev/null 2>&1; rc=$?
+    [ "$rc" -eq 2 ] && ok "rejects '$args'" || bad "'$args': exit code $rc"
+done
+py="$here/../../tools/game-probe.py"
+python3 "$py" --bin "$work/b/bin" >"$work/gp0.out" 2>&1; rc=$?
+[ "$rc" -eq 3 ] && ok "game-probe.py: exit code 3 when SteamVR does not run" || bad "game-probe.py without SteamVR: exit code $rc"
+cp "$(command -v sleep)" "$work/vrserver"
+"$work/vrserver" 60 & server=$!
+: >"$work/ws.script"; : >"$work/events"; : >"$m"; mkdir -p "$work/gptmp"
+python3 "$here/fake-vrserver.py" "$work/port" "$work/ws.script" & ws=$!
+cpids="$cpids $server $ws"
+wait_for() { for _ in $(seq 100); do grep -Eq -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; bad "timed out waiting for: $2"; return 1; }
+wait_for "$work/port" '^[0-9]+$'
+TMPDIR="$work/gptmp" OPENVR_MOCK_HANDS=1 OPENVR_MOCK_NOQUIT=1 OPENVR_MOCK_EVENTS="$work/events" FC_VRSERVER_PORT="$(cat "$work/port")" \
+    python3 "$py" --panel --seconds 30 --bin "$work/b/bin" --out "$work/gp.log" >"$work/gp.out" 2>&1 & gpid=$!
+cpids="$cpids $gpid"
+wait_for "$work/gp.log" 'PANEL shown'; wait_for "$work/gp.log" 'web +left hand'; wait_for "$work/gp.log" 'legacy +CTX'
+sleep 1.3   # the left hand's first subscription is ignored, so the script has to ask again
+press() { echo "btn $1 $2 1" >>"$work/events"; echo "$1 $3 1" >>"$work/ws.script"; sleep 0.15; echo "btn $1 $2 0" >>"$work/events"; echo "$1 $3 0" >>"$work/ws.script"; sleep 0.45; }
+echo "scene 4242" >>"$work/events"; sleep 0.1
+press left show /input/dpad_down/click
+press left show /input/dpad_down/click
+press right trigger /input/index_pinch/click
+echo "aim left 1" >>"$work/events"; wait_for "$work/gp.log" 'LASER on left'
+echo "actions 0" >>"$work/events"; press left show /input/dpad_down/click      # the laser has the input: actions go quiet
+printf 'panel move 5 5\npanel down 10 20\npanel up 10 20\naim left 0\nactions 1\n' >>"$work/events"; wait_for "$work/gp.log" 'LASER off'
+kill -TERM "$gpid"; wait "$gpid"; rc=$?
+g="$work/gp.out"
+[ "$rc" -eq 0 ] && ok "SIGTERM: both probes stop, exit code 0" || { bad "game-probe.py: exit code $rc"; cat "$g"; }
+has "$g" '^  in the game +left D-pad down .* 2 +2 +0$' "in the game: 2 presses on web socket and actions, none on legacy"
+has "$g" '^  in the game +right trigger .* 1 +1 +0$' "the tracked hand's pinch counts as the trigger"
+has "$g" '^  in the game, laser on +left D-pad down .* 1 +0 +0$' "with the laser on only the web socket sees the press"
+has "$g" '^Web socket: connected$' "web socket state in the summary"
+has "$g" '^Aim: AIM works, left hand, ray from the pose action' "aim: hit found, source of the ray named"
+has "$g" 'SUMMARY panel: laser 1 times, .* 1 mouse moves, 1 presses' "laser and panel events counted"
+has "$work/gp.log" 'PANEL press button=1 .*at 10,20' "press on the panel logged"
+hasnt "$work/gp.log" 'SECRET-SERIAL|MOCK-[0-9]' "no serial number in the log"
+has "$m" 'UpdateActionState .*priority=0' "actions at normal priority: the game keeps its buttons"
+[ "$(grep -c '^SetActionManifestPath' "$m")" -eq 1 ] && ok "the legacy process never loads an action manifest" || bad "action manifest loaded $(grep -c '^SetActionManifestPath' "$m") times"
+has "$m" 'SetOverlayFlag handle=[0-9]+ flag=65536 on=1' "laser switched on for the panel"
+hasnt "$m" '^SetOverlayRaw' "SetOverlayRaw is never called"
+hasnt "$m" 'CreateDashboardOverlay' "no dashboard tab"
+c1=$(lastline 'SetOverlayFlag handle=[0-9]+ flag=65536 on=0'); d1=$(lastline '^DestroyOverlay'); v1=$(lastline '^VR_ShutdownInternal')
+[ -n "$c1" ] && [ -n "$d1" ] && [ "$c1" -lt "$d1" ] && [ "$d1" -lt "$v1" ] && ok "laser off, panel gone, then disconnect" || bad "teardown order ($c1 $d1 $v1)"
+[ -z "$(ls -A "$work/gptmp")" ] && ok "manifest files removed" || bad "left files behind: $(ls "$work/gptmp")"
+
+echo "--- fc-game-probe: SteamVR's server dies"
+TMPDIR="$work/gptmp" OPENVR_MOCK_HANDS=1 OPENVR_MOCK_NOQUIT=1 "$gp" --read action --panel --seconds 20 >"$work/gp2.out" 2>&1 & p=$!
+cpids="$cpids $p"
+wait_for "$work/gp2.out" 'PANEL shown'
+kill "$server"; wait "$server" 2>/dev/null; wait "$p"; rc=$?
+[ "$rc" -eq 0 ] && ok "exit code 0" || bad "exit code $rc"
+has "$work/gp2.out" "server is gone" "noticed and logged"
+kill "$ws" 2>/dev/null
 
 [ "$fail" -eq 0 ] && echo "vr-probe: all checks passed" || echo "vr-probe: FAILED"
 exit "$fail"

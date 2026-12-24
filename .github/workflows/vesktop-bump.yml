@@ -16,7 +16,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check for a new Vesktop release
         id: bump
-        run: echo "version=$(tools/bump-vesktop.sh)" >> "$GITHUB_OUTPUT"
+        # Two lines on purpose: inside echo "...$(...)" a failure of the script would be lost and the job stay green
+        run: |
+          version=$(tools/bump-vesktop.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Open pull request
         if: steps.bump.outputs.version != ''
         env:

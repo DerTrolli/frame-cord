@@ -1,14 +1,15 @@
 name: app
 # Frame Cord app = Vesktop at the pin in app/UPSTREAM + the patch queue in app/patches.
 #   push / PR touching app/**  -> app/build.sh --check (patches apply, upstream lint + types)
+#   PR                         -> also the full ARM64 build with its launch test; publishes nothing
 #   push to main touching app/** or manual run -> full build; publishes release
 #   app-v<app/VERSION> unless it already exists (bump app/VERSION to release)
 on:
   push:
     branches: ["**"]
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/app.yml"]
+    paths: ["app/**", "tools/install.sh", "LICENSE", "THIRD-PARTY-NOTICES.md", ".github/workflows/app.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,13 +33,32 @@ jobs:
           npx playwright install --with-deps chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
       - run: app/build.sh --check
+      # The helper and the probes against the real ARM64 OpenVR library. Without this they were first compiled that way on
+      # main. The archive holds what the headset tests in docs/DEVICE.md need; nothing here is published as a release.
+      - name: Headset test tools
+        run: |
+          t="$RUNNER_TEMP/frame-cord-test-tools"
+          app/vr-probe/build.sh "$t"
+          app/fc-overlay/build.sh "$t"
+          cp tools/game-probe.py tools/stream-cost.py "$t/"
+          rc=0; "$t/fc-game-probe" --read legacy --seconds 1 || rc=$?
+          [ "$rc" -eq 3 ] || { echo "expected exit code 3 without SteamVR, got $rc"; exit 1; }
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/frame-cord-test-tools.tar.gz" frame-cord-test-tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-cord-test-tools
+          path: ${{ runner.temp }}/frame-cord-test-tools.tar.gz
+          if-no-files-found: error
   build:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
+    # Read-only: this job runs upstream install scripts. Only the small release job below can write.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -61,14 +81,31 @@ jobs:
             app/out/*.tar.gz
             app/out/*.sha256
           if-no-files-found: error
+  release:
+    needs: build
+    # Never from a pull request
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: app/VERSION
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frame-cord-app
+          path: app/out
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="app-v$(cat app/VERSION)"
-          if gh release view "$tag" >/dev/null 2>&1; then
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; bump app/VERSION to publish a new one."
             exit 0
           fi
-          gh release create "$tag" app/out/*.tar.gz app/out/*.sha256 \
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" app/out/*.tar.gz app/out/*.sha256 \
             --target "$GITHUB_SHA" --title "Frame Cord app ${tag#app-v}" --generate-notes

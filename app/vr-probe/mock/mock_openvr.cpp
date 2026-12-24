@@ -11,9 +11,13 @@
 // SetOverlayTexture records type, handle, format and size; $OPENVR_MOCK_TEXTURE_ERROR=<code> makes it return
 // that EVROverlayError. A "TOTAL ..." line with the call counts is written at VR_ShutdownInternal.
 // $OPENVR_MOCK_INITFAIL=1 makes VR_InitInternal2 fail with VRInitError_Init_NoServerForBackgroundApp.
+// $OPENVR_MOCK_NOSERVER=1: SteamVR does not run. A background app gets that same error; any other app type starts the
+// server, as openvr.h allows, which is recorded as "SERVER STARTED" (a test failure for everything we ship).
 // $OPENVR_MOCK_HANDS=1 (for fc-input-probe): two hand devices with poses, controller types and legacy state, plus an
 // IVRInput whose left skeleton curls into a fist (see FakeInput). Without it no tracked device exists and IVRInput is absent.
 //
+//   With $OPENVR_MOCK_EVENTS also for fc-game-probe: "btn left show 1", "aim left 1", "scene 1234", "actions 0" and
+//   "panel down 10 10".
 // Scripted input for fc-overlay ($OPENVR_MOCK_EVENTS=<file>): the dashboard overlay then gets no canned
 // script. Instead every line appended to that file (after VR_Init) is replayed as an event for it:
 //   shown | hidden | move X Y | down X Y [button] | up X Y [button] | scroll DX DY | quit
@@ -26,7 +30,7 @@
 // ShowKeyboardForOverlay/HideKeyboard are only recorded in events mode (no canned characters).
 // GetTransformForOverlayCoordinates answers for a fake dashboard plane (centre 0.3,1.2,-1.5, yawed 20 degrees about Y,
 // width/height from SetOverlayWidthInMeters and the mouse scale) with the rotation turned 180 degrees about Y, like the
-// "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error, $OPENVR_MOCK_XFORM_UNITS=norm
+// "-Z points out of the overlay" convention. $OPENVR_MOCK_XFORM_FAIL=1 makes it return an error ($OPENVR_MOCK_XFORM_FAILS=<n>: only the first n calls), $OPENVR_MOCK_XFORM_UNITS=norm
 // makes it treat the coordinates as 0..1 (so that pixel coordinates give nonsense). SetOverlayTransformAbsolute and
 // SetOverlayTransformTrackedDeviceRelative log the full matrix (m=...).
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
@@ -43,6 +47,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 using namespace vr;
 
@@ -51,6 +56,7 @@ namespace {
 std::recursive_mutex g_mu;
 FILE *g_log = nullptr;
 bool g_inited = false;
+EVRApplicationType g_type = VRApplication_Other;
 
 bool hands_mode() { return getenv("OPENVR_MOCK_HANDS") != nullptr; }
 
@@ -88,6 +94,11 @@ bool g_fc_visible = false, g_bar_visible = false;
 std::map<VROverlayHandle_t, float> g_width;
 std::map<VROverlayHandle_t, HmdVector2_t> g_scale;
 long g_events_pos = 0;
+// fc-game-probe: its test panel, the running game, actions ("left show" etc.) and which hand points at the panel
+VROverlayHandle_t g_panel = 0;
+uint32_t g_scene = 0;
+bool g_actions_active = true, g_aim[2] = {false, false};
+std::map<std::string, bool> g_btn;
 
 long file_size(const char *p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
@@ -106,7 +117,7 @@ VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
 
 void pump_events() {
     const char *path = getenv("OPENVR_MOCK_EVENTS");
-    if (!path || !g_fc_dash) return;
+    if (!path || (!g_fc_dash && !hands_mode())) return;
     std::ifstream f(path, std::ios::binary);
     if (!f) return;
     f.seekg(g_events_pos);
@@ -122,6 +133,18 @@ void pump_events() {
             to_bar = true;
             if (!(is >> c)) continue;
         }
+        bool to_panel = c == "panel";
+        if (to_panel && !(is >> c)) continue;
+        if (c == "btn" || c == "aim" || c == "scene" || c == "actions") {  // fc-game-probe
+            std::string side, name;
+            int v = 0;
+            if (c == "btn" && is >> side >> name >> v) g_btn[name + "_" + side] = v;
+            else if (c == "aim" && is >> side >> v) g_aim[side == "right"] = v;
+            else if (c == "scene" && is >> v) g_scene = (uint32_t)v;
+            else if (c == "actions" && is >> v) g_actions_active = v;
+            rec("EVENTS script: %s", line.c_str());
+            continue;
+        }
         float a = 0, b = 0;
         unsigned btn = 1;
         std::string hex;
@@ -131,8 +154,8 @@ void pump_events() {
             if (!(is >> btn)) btn = 1;
         }
         std::lock_guard<std::recursive_mutex> l(g_mu);
-        if (to_bar && !g_fc_bar) continue;
-        auto &q = g_ov[to_bar ? g_fc_bar : g_fc_dash].events;
+        if ((to_bar && !g_fc_bar) || (to_panel && !g_panel)) continue;
+        auto &q = g_ov[to_bar ? g_fc_bar : to_panel ? g_panel : g_fc_dash].events;
         if (c == "shown") {
             g_fc_visible = true;
             q.push_back(ev(VREvent_OverlayShown));
@@ -223,6 +246,7 @@ public:
         g_global.pop_front();
         return true;
     }
+    bool IsInputAvailable() override { return g_scene == 0; }
     void AcknowledgeQuit_Exiting() override { rec("AcknowledgeQuit_Exiting"); }
     // Hands mode ($OPENVR_MOCK_HANDS=1): 0 HMD, 1 left hand (type mock_hand), 2 right controller
     // (type mock_controller). Otherwise no device exists, like the generated stubs answered before.
@@ -272,6 +296,8 @@ public:
     }
 };
 
+FakeSystem g_sys;
+
 uint32_t copy_str(const char *env, char *buf, uint32_t n) {
     const char *v = getenv(env);
     std::string s = v ? v : "";
@@ -306,11 +332,29 @@ public:
     }
     EVRInputError GetActionHandle(const char *name, VRActionHandle_t *h) override {
         rec("GetActionHandle %s", name);
-        *h = strstr(name, "left") ? 1 : 2;
+        const char *last = strrchr(name, '/');
+        if (!strncmp(last, "/skel", 5)) *h = strstr(name, "left") ? 1 : 2;
+        else names.push_back(last + 1), *h = 9 + names.size();
+        return VRInputError_None;
+    }
+    std::vector<std::string> names;  // actions of fc-game-probe, handle 10 and up
+    EVRInputError GetDigitalActionData(VRActionHandle_t a, InputDigitalActionData_t *d, uint32_t, VRInputValueHandle_t) override {
+        *d = {};
+        d->bActive = g_actions_active;
+        d->bState = g_actions_active && g_btn[names.at(a - 10)];
+        return VRInputError_None;
+    }
+    // the hand's own pose; ComputeOverlayIntersection tells the hands apart by it
+    EVRInputError GetPoseActionDataRelativeToNow(VRActionHandle_t a, ETrackingUniverseOrigin o, float, InputPoseActionData_t *d, uint32_t, VRInputValueHandle_t) override {
+        *d = {};
+        TrackedDevicePose_t p[3];
+        g_sys.GetDeviceToAbsoluteTrackingPose(o, 0, p, 3);
+        d->bActive = g_actions_active;
+        d->pose = p[names.at(a - 10) == "tip_left" ? 1 : 2];
         return VRInputError_None;
     }
     EVRInputError UpdateActionState(VRActiveActionSet_t *sets, uint32_t size, uint32_t count) override {
-        if (updates++ == 0) rec("UpdateActionState set=%llu size=%u count=%u", (unsigned long long)sets[0].ulActionSet, size, count);
+        if (updates++ == 0) rec("UpdateActionState set=%llu size=%u count=%u priority=%d", (unsigned long long)sets[0].ulActionSet, size, count, sets[0].nPriority);
         return size == sizeof(VRActiveActionSet_t) ? VRInputError_None : VRInputError_InvalidParam;
     }
     EVRInputError GetSkeletalSummaryData(VRActionHandle_t a, EVRSummaryType, VRSkeletalSummaryData_t *s) override {
@@ -326,6 +370,13 @@ public:
     }
 };
 FakeInput g_input;
+
+class FakeApplications : public IVRApplications {
+public:
+#include "stubs_applications.inc"
+    uint32_t GetCurrentSceneProcessId() override { return g_scene; }
+};
+FakeApplications g_apps;
 
 class FakeCompositor : public IVRCompositor {
 public:
@@ -348,6 +399,7 @@ public:
         *h = g_next++;
         g_ov[*h].key = key;
         if (getenv("OPENVR_MOCK_EVENTS") && !strcmp(key, "framecord.callbar")) g_fc_bar = *h;
+        if (!strcmp(key, "framecord.probe.panel")) g_panel = *h;
         rec("CreateOverlay key=%s name=%s handle=%llu", key, name, (unsigned long long)*h);
         // world overlays only get "shown"
         g_ov[*h].events.push_back(ev(VREvent_OverlayShown));
@@ -462,9 +514,17 @@ public:
         return VROverlayError_None;
     }
     bool IsOverlayVisible(VROverlayHandle_t h) override { return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible); }
+    bool IsDashboardVisible() override { return g_fc_visible; }
+    bool ComputeOverlayIntersection(VROverlayHandle_t h, const VROverlayIntersectionParams_t *p, VROverlayIntersectionResults_t *r) override {
+        *r = {};
+        r->fDistance = 1;
+        return h == g_panel && g_aim[p->vSource.v[0] > 0.8f];  // the right hand is at x 1.1, the left one at 0.5
+    }
     EVROverlayError GetTransformForOverlayCoordinates(VROverlayHandle_t h, ETrackingUniverseOrigin o, HmdVector2_t c, HmdMatrix34_t *m) override {
         rec("GetTransformForOverlayCoordinates handle=%llu origin=%d at=%.1f,%.1f", (unsigned long long)h, (int)o, c.v[0], c.v[1]);
         if (getenv("OPENVR_MOCK_XFORM_FAIL")) return VROverlayError_InvalidParameter;
+        static int fails_left = getenv("OPENVR_MOCK_XFORM_FAILS") ? atoi(getenv("OPENVR_MOCK_XFORM_FAILS")) : 0;
+        if (fails_left > 0) return fails_left--, VROverlayError_InvalidParameter;
         float w = g_width.count(h) ? g_width[h] : 1.0f;
         HmdVector2_t sc = g_scale.count(h) ? g_scale[h] : HmdVector2_t{{1280, 800}};
         float hm = w * sc.v[1] / sc.v[0];
@@ -504,7 +564,6 @@ public:
     void HideKeyboard() override { rec("HideKeyboard"); }
 };
 
-FakeSystem g_sys;
 FakeCompositor g_comp;
 FakeOverlay g_overlay;
 
@@ -516,6 +575,14 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
         *e = VRInitError_Init_NoServerForBackgroundApp;
         return 0;
     }
+    if (getenv("OPENVR_MOCK_NOSERVER")) {
+        if (t == VRApplication_Background) {
+            *e = VRInitError_Init_NoServerForBackgroundApp;
+            return 0;
+        }
+        rec("SERVER STARTED by application type %d", (int)t);
+    }
+    g_type = t;
     g_inited = true;
     g_fc_dash = 0;
     g_fc_visible = false;
@@ -524,6 +591,11 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError *e, EVRApplicati
     return 42;
 }
 VR_INTERFACE void VR_CALLTYPE VR_ShutdownInternal() {
+    if (g_type == VRApplication_Background) {  // the "does SteamVR run?" check before the real connection
+        rec("background check disconnected");
+        g_inited = false;
+        return;
+    }
     rec("VR_ShutdownInternal");
     rec("TOTAL SetOverlayTexture=%d errors=%d ClearOverlayTexture=%d SetOverlayRaw=%d", g_tex_calls, g_tex_errors, g_clear_calls, g_raw_calls);
     g_inited = false;
@@ -538,6 +610,7 @@ VR_INTERFACE void *VR_CALLTYPE VR_GetGenericInterface(const char *v, EVRInitErro
     if (!strcmp(v, IVROverlay_Version)) return &g_overlay;
     if (!strcmp(v, IVRCompositor_Version)) return &g_comp;
     if (!strcmp(v, IVRInput_Version) && hands_mode()) return &g_input;
+    if (!strcmp(v, IVRApplications_Version) && hands_mode()) return &g_apps;
     *e = VRInitError_Init_InterfaceNotFound;
     return nullptr;
 }

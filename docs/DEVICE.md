@@ -20,7 +20,7 @@ The owner authorized installs, updates, script runs, restarts and log pulls over
 ## Looking at a device
 
 ```bash
-~/.local/share/frame-cord/install.sh --version   # only on frame.25 or later; not on main
+~/.local/share/frame-cord/install.sh --version   # frame.25 or later
 readlink ~/.local/share/frame-cord/app/current    # installed version, any release
 tail -n 60 ~/.local/share/frame-cord/app.log      # app log, the last 5 runs are app.log.1..5
 tail -n 40 ~/.local/share/frame-cord/launcher.log
@@ -46,9 +46,9 @@ Start what the owner should see from Konsole in VR.
 
 ## Putting a test build on the headset
 
-Pull request checks upload no build, so build on a machine that can (`app/build.sh`, see [TESTING](TESTING.md)). Then:
+Take the artifact `frame-cord-app` from the `app` run of a pull request, or build on a machine that can (`app/build.sh`, see [TESTING](TESTING.md)). Then:
 
-1. Rename the tarball and its `.sha256` to a test version that sorts below the next release, for example `frame-cord-1.7.2-frame.24.test1-arm64.tar.gz`. The installer takes the version from the file name. (The app's own log still shows the version from `app/VERSION`.)
+1. Rename the tarball and its `.sha256` to a test version that sorts below the next release, for example `frame-cord-1.7.3-frame.25.test1-arm64.tar.gz`. The installer takes the version from the file name. (The app's own log still shows the version from `app/VERSION`.)
 2. Do not keep the released number: that overwrites the release and leaves nothing to roll back to. Do not use the next number: the real release would never install.
 3. Copy both files over and run `~/.local/share/frame-cord/install.sh --from <tarball>`.
 4. Smoke test as above.
@@ -56,7 +56,97 @@ Pull request checks upload no build, so build on a machine that can (`app/build.
 
 This procedure was written from the installer's code and has **not been run** on the headset.
 
-**Overlay only:** do not start it unless SteamVR is already running. Connecting may start SteamVR's server and leave the headset stuck on passthrough (reported by [framecorder](https://github.com/coah80/framecorder#readme), not verified by us).
+**Overlay only:** do not start it unless SteamVR is already running. Up to frame.24 connecting may start SteamVR's server and leave the headset stuck on passthrough (reported by [framecorder](https://github.com/coah80/framecorder#readme), not verified by us). Later versions check first, but that check has not been tried on a headset.
+
+## Test round for frame.25
+
+The owner does this after the release, in this order. One step at a time; stop at the first step that is clearly wrong and note what was on screen. Steps 1 to 7 are the update. 8 to 10 can wait.
+
+| # | Do this | Should happen | Why it is tested |
+| --- | --- | --- | --- |
+| 1 | Start Frame Cord, leave it open for two minutes, close it, start it again. Then in Konsole: `~/.local/share/frame-cord/install.sh --version` | `installed=1.7.3-frame.25`. You are still logged in, no welcome screen | Update from a real release |
+| 2 | Join a call with somebody | You hear each other | 1.7.3 has new permission rules |
+| 3 | Turn the camera on in the call, turn it off again | The other person sees the headset view, right colours | Same, and the camera feed on demand |
+| 4 | Go Live, pick Headset view. Look at the choices before you start | 720p and 30 fps are preselected | New default, once also for an old 480p |
+| 5 | Stream a game for five minutes. The viewer looks at strong red, green and blue, and at the edges of the picture | Colours as in the headset. No stripes, no green or black bar, no stutter | **The most important step:** colours and padding were never seen on a headset |
+| 6 | Stop, then stream one minute at 480p 30 fps and one minute at 720p 60 fps (stop in between: a running stream does not change) | A clean picture both times | Never tested with the hardware encoder |
+| 7 | Close Frame Cord. Use passthrough and a game | Everything as before | Clean quit, camera feed restored |
+| 8 | `~/.local/share/frame-cord/install.sh --check` in Konsole | A readable report, no red, no names or addresses in it | First run on the real system |
+| 9 | Welcome screen with a throwaway profile, steps in [TESTING](TESTING.md#what-only-the-device-can-check) | Readable, all buttons work | Only new users see it |
+| 10 | SteamVR tab: first the smoke test over SSH from the owner's PC, then in the headset ([steps](OVERLAY-WINDOW.md#7-testing)) | The tab shows Discord, laser and keyboard work | Never used by hand. Off by default |
+
+**After step 5, before you close the app:** a picture alone proves nothing. If the encoder refuses the new settings, Go Live switches to software encoding within 8 s without a word, and that picture is right too, only much heavier. So look in Konsole:
+
+```bash
+grep -E 'streaming with the hardware encoder|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
+```
+
+Good: only `streaming with the hardware encoder`. Any other line means the new hardware path did not work, even if the stream looked fine.
+
+**If only the stream is wrong,** close Frame Cord and start it from Konsole without the hardware encoder. This lasts until it is closed:
+
+```bash
+FRAME_CORD_HWENC=0 ~/.local/bin/frame-cord
+```
+
+**If something is wrong:** `~/.local/share/frame-cord/install.sh --rollback`, then start Frame Cord again. That goes back to frame.24, and frame.25 is not installed again by itself. The app's log of the bad run is `~/.local/share/frame-cord/app.log`; after the next start it is `app.log.1`.
+
+The floating window is not part of this: its rules are in the code, but the app does not use them yet.
+
+## The next two sessions
+
+They give the numbers behind the test round above: the encoder's exact picture and colours, and what works during a game. Both need the owner's go-ahead and nobody else on the headset (rule 1). Nothing is installed: everything runs from `/tmp` and stops by itself. `frame` stands for the owner's SSH name of the headset. Run them from a session on the owner's PC.
+
+The programs come from CI: open the `app` run of the newest commit that touched `app/`, download the artifact `frame-cord-test-tools`, unpack the zip, then:
+
+```bash
+ssh frame 'mkdir -p /tmp/fct && tar xz -C /tmp/fct --strip-components=1' < frame-cord-test-tools.tar.gz
+```
+
+Before and after each session, and compare:
+
+```bash
+ssh frame 'pgrep -x vrserver; pgrep -x vrcompositor; readlink ~/.local/share/frame-cord/app/current; coredumpctl list --since today | tail -5'
+```
+
+### Session A: encoder and capture, nobody wears the headset
+
+Awake on the desk, SteamVR running, no game, no stream. This also reads the installed version, which nobody has checked since frame.23.
+
+1. Encoder, colours and cost, about 4 minutes. What each line means: [PERFORMANCE, step 1](PERFORMANCE.md#step-1-encoder-check-nobody-wears-the-headset-about-4-minutes).
+
+```bash
+ssh frame 'timeout -s TERM 480 python3 /tmp/fct/stream-cost.py encoder'
+```
+
+2. The probe without a game, 15 s. It must connect, list the controllers and end by itself. This is the smoke check for session B.
+
+```bash
+ssh frame 'cd /tmp/fct && python3 game-probe.py --seconds 15 --panel; pgrep -x vrcompositor'
+```
+
+3. framecorder trial: [PERFORMANCE, step 2](PERFORMANCE.md#step-2-framecorder-trial-nobody-wears-the-headset-2-minutes). The panels must be on.
+
+### Session B: buttons and laser in a game, worn once
+
+Only after session A, step 2 passed. The owner starts a game (Beat Saber's menu is enough at first), says "ready", and only then:
+
+```bash
+ssh frame 'cd /tmp/fct && python3 game-probe.py --seconds 90 --panel'
+```
+
+What the owner does: left D-pad down five times, slowly; left and right grip five times each; both triggers. Then look at the grey panel ahead, point at it for a second, press the trigger on it, move the stick, point away, and use the game again.
+
+| Question | Read it from |
+| --- | --- |
+| Which way sees the buttons in a game? | The table at the end: `web`, `action` and `legacy` for "in the game" and "in the game, laser on" |
+| Does the laser come on and work? | `LASER on`, `PANEL press`, `PANEL first scroll`, and what the owner saw |
+| Does the game get its controllers back? | The owner, after `LASER off` |
+| Which way aims the laser? | `Aim: ... ray from the pose action` or `render model` |
+
+One more look while the headset is on: is Frame Cord in SteamVR's "Launch a program" list? If time allows, repeat with hand tracking (ring pinch, fist, index pinch).
+
+Afterwards copy `/tmp/fct/game-probe-*.log` and `~/fc-stream-cost-encoder.txt` back, delete `/tmp/fct`, and write the results into OVERLAY-WINDOW section 6, PERFORMANCE and STATUS.
 
 ## Device facts
 

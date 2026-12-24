@@ -13,14 +13,15 @@ Run everything for the app with `app/build.sh --check`. It clones Vesktop, appli
 
 ### `app/tests/run.sh <patched-source-dir>`
 
-Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Five parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
+Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Six parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
 
 | Part | File | What it checks |
 | --- | --- | --- |
 | `headset` | `app/tests/run.mjs`, `cases.js` | Headset view in Playwright Chromium with a fake camera: picker entries, thumbnail, preview closed before the picker, stream size and frame rate, quality options, cancel and error paths, stream stats |
+| `firstlaunch` | `app/tests/firstlaunch.mjs` | The Frame Cord welcome screen (patch 0032) in Playwright Chromium: no "Vesktop" in visible text except the credit, Vesktop's old options gone, one Rich Presence toggle off by default, fits 720x620, nothing important under 28 px, Quit sends `cancel`, Start sends `form:{}` or `richPresence` only when toggled, Trolli Tools colours and no red. `FC_SHOT=<png>` saves a screenshot |
 | `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, encoder retry and watchdog, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
 | `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder |
-| `probe` | `app/tests/vr-probe.sh` | `app/vr-probe` against a mock `libopenvr_api.so`: overlay creation, events, keyboard, clean exit, `--seconds`, init failure; `fc-input-probe` with mock hands (finger curls into a fist, legacy buttons, head-relative positions, poll rate, signals, bad options). No headset needed |
+| `probe` | `app/tests/vr-probe.sh` | `app/vr-probe` against a mock `libopenvr_api.so`: overlay creation, events, keyboard, clean exit, `--seconds`, init failure; `fc-input-probe` with mock hands (finger curls into a fist, legacy buttons, head-relative positions, poll rate, signals, bad options); `fc-game-probe` and `tools/game-probe.py` with scripted presses and a fake SteamVR web socket (`fake-vrserver.py`): the comparison table, laser on and off, no serial numbers in the log. No headset needed. Do not run it at the same time as `overlay`: both start a stand-in process called `vrserver` and would watch each other's |
 | `overlay` | `app/tests/overlay.sh`, `app/tests/overlay/` | The SteamVR overlay phases 1 and 2. Phase 2 adds: `renderer.mjs` (focus tracking and the Discord lookups of the call bar, in plain Node with fakes, including missing and throwing Vencord internals); in `helper.mjs` the keyboard (arguments of `ShowKeyboardForOverlay`, hex characters back, closed events, `HideKeyboard`), the call bar (second overlay, 512x96 texture, pose under the dashboard against an independent calculation, headset fallback, drawn states read from a PPM dump, hover/press colours, click hit tests, drags and gaps), restart (acknowledged: no launcher; unanswered for 5 s: detached fake launcher; missing launcher) and the extended exit order; in `e2e.mjs` clicks into an input, a textarea and a contenteditable box show the keyboard with the right mode, typed characters, Backspace and Enter reach the page, blur hides it, the bar buttons run stubbed Discord actions and the new state is drawn, Restart runs a fake launcher once, and with Electron's main process blocked for 3.2 s the helper runs it itself. Phase 1 part: `core.mjs`: pure logic of `frameOverlayCore.ts` (shared memory layout, protocol, backoff, input mapping, opt-in gating). `helper.mjs`: `fc-overlay` against the mock libopenvr and lavapipe with a script playing Electron (frames, dirty rectangles, hidden/shown, input with flipped y, exit order, failure exit codes). `e2e.mjs`: real Electron (offscreen window, xvfb) + real helper + mock: textures of 1280x800 reach the helper, a scripted click (also double click) and scroll reach the page, hidden stops painting and submits, helper death restarts it, stop leaves SteamVR in the safe order. Select with `PARTS="core renderer helper e2e" app/tests/overlay.sh <dir>`; `E2E_SCREEN=1280x800x24` tries an X screen that clamps the page to 1279x799 |
 
 `e2e` skips with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
@@ -31,7 +32,7 @@ Launch test of a built app, on an ARM64 host with `xvfb-run`. It starts the app 
 
 ### `tests/install.test.sh [name-substring ...]`
 
-Tests `tools/install.sh` against a mocked GitHub API, in a temp directory with a temp `HOME`. Your real home is never touched. As root it re-runs itself as `nobody`, because the installer refuses to run as root.
+Tests `tools/install.sh` against a mocked GitHub API, in a temp directory with a temp `HOME`. Your real home is never touched. As root it re-runs itself as `nobody`, because the installer refuses to run as root. Besides install, update, rollback and remove it covers the friend-facing parts: colours only on a terminal and never red (`NO_COLOR`, `FRAME_CORD_NO_COLOR`), the banner and next steps, the free-space check right before a download, so a repair re-run works on a full disk (`FRAME_CORD_TEST_FREE_MB` fakes the free space, `FRAME_CORD_TEST_ARCH` the architecture, `FRAME_CORD_OS_RELEASE` the OS), `--yes` never reading stdin, `--check` (exit 1 only when Frame Cord cannot run: not installed, launcher missing, not ARM64; redaction of home path, user and host names (not common words like "deck" or "frame"), version numbers kept, IP and MAC addresses, tokens and Discord ids, read-only apart from `check.txt`, offline) and `--version`.
 
 ### Shell checks
 
@@ -54,8 +55,8 @@ tests/install.test.sh
 
 `app.yml` (when `app/**` changes), on an ARM64 runner:
 
-- Branches and pull requests: `app/build.sh --check` (patches apply, upstream lint, format and types, all four parts of `run.sh`).
-- `main`: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, including the launch test of the real ARM64 build. The release is published only if all of it passes.
+- Branches and pull requests: `app/build.sh --check` (patches apply, upstream lint, format and types, all parts of `run.sh`). Then the helper and the probes are built against the real ARM64 OpenVR library, `fc-game-probe` must end with exit code 3 because no SteamVR runs there, and everything the headset tests need is kept as the artifact `frame-cord-test-tools`.
+- Pull requests and `main`: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, including the launch test of the real ARM64 build. It is kept as the artifact `frame-cord-app`. Only on `main` a release is published, and only if all of it passes.
 
 ## What only the device can check
 
@@ -68,6 +69,11 @@ CI has no Steam Frame. These need a person with a headset:
 - `systemctl --user` in the session and `/dev/video99` while the camera feed is stopped (camera on demand).
 - Launcher restart after a real SteamVR restart.
 - Updates and rollback from a real GitHub release.
+- The welcome screen on first start and `install.sh --check` on the real system. In this order, with the rules in [DEVICE.md](DEVICE.md):
+  1. SSH: `install.sh --version` prints the installed and the available version. `install.sh --check` ends with 0, and the report holds no user or host name, no address and no home folder path.
+  2. SSH, only while Frame Cord is closed (the launcher closes a running one), with a throwaway profile so that the real login stays untouched: `FRAME_CORD_UPDATE=0 FRAME_CORD_STOP_AFTER=60 XDG_CONFIG_HOME=$(mktemp -d) ~/.local/bin/frame-cord`. `app.log` shows the welcome screen.
+  3. In the headset, also with a fresh profile: the welcome screen is readable at arm's length, the switch and both buttons work with the laser, Start opens Discord with the QR code.
+  4. In Konsole on the Frame: the installer's colours look right (orange prefix, green ticks, no red).
 - The overlay measurements from `vr-probe` on the real runtime.
 - The Frame Cord overlay itself (`FRAME_CORD_OVERLAY=1`): dashboard tab, picture, pointer position, click, scroll, frame rate and CPU, SteamVR restart. Steps are in OVERLAY-WINDOW.md (see above).
 
