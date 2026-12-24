@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
  src/main/frameOverlay.ts                      |  19 +-
  src/main/frameRestart.ts                      |  24 ++
  src/main/frameUpdate.ts                       | 175 +++++++++
- src/main/frameUpdateCore.ts                   | 335 ++++++++++++++++++
+ src/main/frameUpdateCore.ts                   | 338 ++++++++++++++++++
  src/main/main.ts                              |  28 +-
  src/preload/VesktopNative.ts                  |  12 +
  .../components/settings/FrameUpdate.tsx       |  46 +++
@@ -31,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
  src/renderer/frame/updateStore.ts             | 239 +++++++++++++
  src/renderer/index.ts                         |   1 +
  src/shared/IpcEvents.ts                       |   5 +
- 15 files changed, 1037 insertions(+), 68 deletions(-)
+ 15 files changed, 1040 insertions(+), 68 deletions(-)
  create mode 100644 src/main/frameRestart.ts
  create mode 100644 src/main/frameUpdate.ts
  create mode 100644 src/main/frameUpdateCore.ts
@@ -321,10 +321,10 @@ index 0000000..503e6bf
 +}
 diff --git a/src/main/frameUpdateCore.ts b/src/main/frameUpdateCore.ts
 new file mode 100644
-index 0000000..b796751
+index 0000000..6ce1b78
 --- /dev/null
 +++ b/src/main/frameUpdateCore.ts
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,338 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -379,10 +379,13 @@ index 0000000..b796751
 +/** The same rule as valid_version in tools/install.sh, with a length limit. */
 +export const validVersion = (v: string) => /^\d[0-9A-Za-z._+-]{0,63}$/.test(v) && !v.includes("..");
 +
-+/** Version order as `sort -V` has it for our names: runs of digits count as numbers (frame.9 < frame.10). */
++/** Up to 1.7.3-frame.25 the name began with Vesktop's version. Our own count goes on after it: frame.N is 0.N.0. */
++const versionKey = (v: string) => v.replace(/^.*-frame\.(\d+)$/, "0.$1.0");
++
++/** The same order as version_gt in tools/install.sh: runs of digits count as numbers (0.9.0 < 0.10.0). */
 +export function compareVersions(a: string, b: string) {
-+    const x: string[] = a.match(/\d+|\D+/g) ?? [];
-+    const y: string[] = b.match(/\d+|\D+/g) ?? [];
++    const x: string[] = versionKey(a).match(/\d+|\D+/g) ?? [];
++    const y: string[] = versionKey(b).match(/\d+|\D+/g) ?? [];
 +    for (let i = 0; i < Math.min(x.length, y.length); i++) {
 +        if (x[i] === y[i]) continue;
 +        const n = Number(x[i]);

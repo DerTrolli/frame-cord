@@ -53,7 +53,7 @@ function createPage(show) {
     return new BrowserWindow({ show, width: 900, height: 600, webPreferences: { preload: cfg.preload, contextIsolation: true, sandbox: false, backgroundThrottling: false, spellcheck: false } });
 }
 
-const V = n => `1.7.3-frame.${n}`;
+const V = n => (n <= 25 ? `1.7.3-frame.${n}` : `0.${n}.0`); // our own count starts at 0.26.0
 
 const modes = {
     async full() {

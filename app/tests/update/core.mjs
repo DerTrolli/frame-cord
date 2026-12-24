@@ -30,8 +30,8 @@ const test = (name, fn) => tests.push({ name, fn });
 
 // ---- versions, installer output, installer choice ---------------------------------------------------
 
-test("version order: frame numbers as numbers, the Vesktop version first", () => {
-    const ordered = ["1.7.2-frame.9", "1.7.2-frame.10", "1.7.2-frame.24", "1.7.3", "1.7.3-frame.1", "1.7.3-frame.25", "1.7.10-frame.1"];
+test("version order: frame.25, then our own numbers from 0.26.0", () => {
+    const ordered = ["1.7.2-frame.9", "1.7.2-frame.10", "1.7.2-frame.24", "1.7.3-frame.25", "0.26.0", "0.26.1", "0.27.0", "0.100.0", "1.0.0"];
     for (let i = 1; i < ordered.length; i++) {
         assert.equal(c.compareVersions(ordered[i - 1], ordered[i]), -1, `${ordered[i - 1]} < ${ordered[i]}`);
         assert.equal(c.compareVersions(ordered[i], ordered[i - 1]), 1);
@@ -40,7 +40,7 @@ test("version order: frame numbers as numbers, the Vesktop version first", () =>
 });
 
 test("versions are validated", () => {
-    for (const v of ["1.0.0", "1.7.3-frame.26", "2.0.0+x_1"]) assert.ok(c.validVersion(v), v);
+    for (const v of ["0.26.0", "1.7.3-frame.25", "2.0.0+x_1"]) assert.ok(c.validVersion(v), v);
     for (const v of ["", "v1", ".1", "1/2", "1..2", "1 2", "1;rm", "1\n2", "1".repeat(80)])
         assert.ok(!c.validVersion(v), JSON.stringify(v));
 });

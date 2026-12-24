@@ -2,8 +2,8 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
-## 1.7.3-frame.26 (not released yet)
-- Frame Cord tells you about a new version and updates with one click (patch 0039): a notice at the top of Discord and a card in Frame Cord Settings with Check for updates, Update and Restart now. During a call or Go Live it asks first, or waits until the call has ended. Covered by automated tests; not tried on a Frame.
+## 0.26.0 (not released yet)
+- Frame Cord tells you about a new version and updates with one click (patch 0040): a notice at the top of Discord and a card in Frame Cord Settings with Check for updates, Update and Restart now. During a call or Go Live it asks first, or waits until the call has ended. Covered by automated tests; not tried on a Frame.
 
 Installer. This part reaches headsets as soon as it is on `main`, without waiting for a release:
 - `install.sh --update`: an update without questions, with machine-readable output, for the app's button.

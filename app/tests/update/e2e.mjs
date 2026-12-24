@@ -93,7 +93,7 @@ async function run(mode, env = {}) {
         const stillOld = installed() === RUNNING;
         fs.writeFileSync(path.join(fake, "gate"), "");
         for (let i = 0; i < 100 && !fs.existsSync(path.join(fake, "finished")); i++) await new Promise(r => setTimeout(r, 100));
-        const ok = stillOld && fs.existsSync(path.join(fake, "finished")) && installed() === "1.7.3-frame.26";
+        const ok = stillOld && fs.existsSync(path.join(fake, "finished")) && installed() === "0.26.0";
         results.push({ name: "an install that has started finishes after the app quit", ok, err: `before: ${stillOld}, now: ${installed()}` });
     }
     for (const r of results) {

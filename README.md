@@ -24,7 +24,7 @@ Everything goes into your home folder and needs no `sudo`, so a SteamOS update s
 
 ## Updates
 
-New versions install by themselves and are used from the next start. From 1.7.3-frame.26 Frame Cord also shows it:
+New versions install by themselves and are used from the next start. From 0.26.0 on, Frame Cord also shows it:
 
 - When a newer version is available or ready, a notice at the top of Discord offers **Update** or **Restart now**. Close it and it stays away until the next start.
 - The card **Frame Cord updates** at the top of **Frame Cord Settings** (in Discord's settings) always shows your version, with **Check for updates**.
@@ -50,7 +50,7 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view**. 
 | Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p and 60 fps are not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates in the background | Tested on a Frame |
-| Update notice and button in the app (from 1.7.3-frame.26) | Covered by automated tests, not tried on a Frame |
+| Update notice and button in the app (from 0.26.0) | Covered by automated tests, not tried on a Frame |
 | Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
 | Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
