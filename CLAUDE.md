@@ -4,7 +4,7 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 
 ## Where to start
 
-Everything that was open went out as one update, 1.7.3-frame.25, on Dec 24. The owner tests it on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-frame25) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-23-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
+One big update, 0.26.0, went out on Dec 24: floating SteamVR window (off by default), update button, Frame Cord's own look, new Go Live choices. The owner tests it on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-0260) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-24-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 
@@ -12,7 +12,7 @@ Everything that was open went out as one update, 1.7.3-frame.25, on Dec 24. The 
 2. [docs/ROADMAP.md](docs/ROADMAP.md): what comes next, the owner's wishes, what was rejected and why.
 3. [docs/WORKING-RULES.md](docs/WORKING-RULES.md): the owner's standing rules. They apply to every change.
 4. [docs/DEVICE.md](docs/DEVICE.md): **read before anything touches a headset.** Safety rules, how to test, measurements and lessons.
-5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). The speed changes are in frame.25. The window's rules are on `main`, but not wired into the helper.
+5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). The speed changes are in frame.25, the window is in 0.26.0. Neither has been seen in a headset.
 6. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
 
 ## Five things that will hurt if you miss them

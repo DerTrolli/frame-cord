@@ -247,7 +247,7 @@ Ranked by expected benefit against effort and risk.
 
 | # | What | Benefit | Effort, risk | State |
 | --- | --- | --- | --- | --- |
-| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-frame25) | In frame.25 |
+| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-0260) | In frame.25 |
 | 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | In frame.25 |
 | 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done, the cap never shipped |
 | 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | In frame.25 |

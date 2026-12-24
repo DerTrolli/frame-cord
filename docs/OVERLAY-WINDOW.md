@@ -6,7 +6,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 
 ## 1. Where we stand
 
-**Is it still locked to the SteamVR menu? In the released frame.25, yes.** It is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open. The window is now built in the helper and in the app (beta, off until switched on) and works against a mock of SteamVR. **Nobody has seen it in a headset yet.**
+**Is it still locked to the SteamVR menu? Up to frame.25, yes.** It is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open. The window is now built in the helper and in the app (beta, off until switched on) and works against a mock of SteamVR. **Nobody has seen it in a headset yet.**
 
 | Part | State |
 |---|---|
