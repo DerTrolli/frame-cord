@@ -57,12 +57,14 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 1. **480p streams were probably garbled up to frame.24.** 854x480 does not fit the encoder's steps of 128. Read from the code and simulated, never seen on the headset ([details](PERFORMANCE.md#480p-is-probably-garbled-from-the-code-not-seen)). frame.25 pads the picture (patch 0036) and makes 720p the default. **To confirm on the headset.**
 2. **Wrong colours in hardware Go Live from frame.6 to frame.24.** Pure red arrived as 201,0,0, green and blue shifted, greys were right. Reproduced with the same filter on a PC ([details](PERFORMANCE.md#wrong-colours)). Fixed in frame.25 (patch 0037). **To confirm on the headset.**
 3. **SteamVR tab only, fixed in frame.25, not tried on a headset:** the helper could start SteamVR (another project reports that this can leave the headset stuck on passthrough), it gave up silently when it could not start, a crashed app was not started again, Restart lowered the app's priority each time, and a letter typed quickly could overtake Enter or Backspace.
-4. A failed Vulkan scaler is retried on every Go Live (6 s delay each time). The installer's self-update comes from `main` without a checksum.
-5. **The renderer's current cost is unknown.** The often quoted 53 % of a core was measured on frame.6; frame.7 then shrank what it processes, and nobody has measured since.
-6. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
-7. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.
-8. The bump pull requests that CI opens get no checks of their own (GitHub does not start workflows for them); run `app/build.sh --check` on the branch.
-9. Do not start the SteamVR tab of frame.24 or older unless SteamVR runs (see 3).
-10. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.
-11. **Changing the quality of a running hardware stream does nothing**, and going from 60 to 30 fps probably makes it stutter until it is restarted (from the code).
-12. A helper that has given up leaves no visible window, and a button held while the tab closes stays pressed in the page (from the code, overlay only).
+4. **Go Live hides a broken hardware encoder:** it falls back to software encoding and says so only in `app.log` ([what to look for](DEVICE.md#test-round-for-frame25)). If ffmpeg stops giving pictures in the middle of a stream without ending, viewers keep a frozen picture until Go Live is restarted. Both seen with a fake ffmpeg on Dec 24, the same in frame.24.
+5. A failed Vulkan scaler is retried on every Go Live (6 s delay each time). The installer's self-update comes from `main` without a checksum.
+6. **The renderer's current cost is unknown.** The often quoted 53 % of a core was measured on frame.6; frame.7 then shrank what it processes, and nobody has measured since.
+7. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
+8. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.
+9. The bump pull requests that CI opens get no checks of their own (GitHub does not start workflows for them); run `app/build.sh --check` on the branch.
+10. Do not start the SteamVR tab of frame.24 or older unless SteamVR runs (see 3).
+11. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.
+12. **Changing the quality of a running hardware stream does nothing**, and going from 60 to 30 fps probably makes it stutter until it is restarted (from the code).
+13. Running `install.sh` by hand (after a rollback, or with `--yes`) turns start-at-login back on for somebody who had switched it off. The background update keeps the choice. Seen with stand-ins, in older versions too.
+14. A helper that has given up leaves no visible window, and a button held while the tab closes stays pressed in the page (from the code, overlay only).

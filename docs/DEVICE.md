@@ -75,6 +75,20 @@ The owner does this after the release, in this order. One step at a time; stop a
 | 9 | Welcome screen with a throwaway profile, steps in [TESTING](TESTING.md#what-only-the-device-can-check) | Readable, all buttons work | Only new users see it |
 | 10 | SteamVR tab: first the smoke test over SSH from the owner's PC, then in the headset ([steps](OVERLAY-WINDOW.md#7-testing)) | The tab shows Discord, laser and keyboard work | Never used by hand. Off by default |
 
+**After step 5, before you close the app:** a picture alone proves nothing. If the encoder refuses the new settings, Go Live switches to software encoding within 8 s without a word, and that picture is right too, only much heavier. So look in Konsole:
+
+```bash
+grep -E 'streaming with the hardware encoder|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
+```
+
+Good: only `streaming with the hardware encoder`. Any other line means the new hardware path did not work, even if the stream looked fine.
+
+**If only the stream is wrong,** close Frame Cord and start it from Konsole without the hardware encoder. This lasts until it is closed:
+
+```bash
+FRAME_CORD_HWENC=0 ~/.local/bin/frame-cord
+```
+
 **If something is wrong:** `~/.local/share/frame-cord/install.sh --rollback`, then start Frame Cord again. That goes back to frame.24, and frame.25 is not installed again by itself. The app's log of the bad run is `~/.local/share/frame-cord/app.log`; after the next start it is `app.log.1`.
 
 The floating window is not part of this: its rules are in the code, but the app does not use them yet.

@@ -35,6 +35,8 @@ Patch commit messages: a short subject (for example "Frame Cord: headset camera 
 
 `tools/install.sh` reaches installed headsets as soon as it is on `main`: each app start fetches it from there and runs `--refresh-launcher`. The only checks on the device are `bash -n` and `--help`, and `install.sh --rollback` does not undo it. Run `tests/install.test.sh` and treat a merge like a release. If you change the launcher text inside it, raise `frame-cord-launcher-version` so the app also refreshes old launchers from the copy it ships with.
 
+**Never revert it to an older launcher version.** The app ships its own copy and puts a newer launcher back, so the two would replace each other at every start (seen with stand-ins on Dec 24). Take a bad launcher back with a fixed one and a higher number.
+
 ## Releasing
 
 CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>` and the version looks like `1.7.3-frame.25` (Vesktop version, then our counter).
