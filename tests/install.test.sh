@@ -64,8 +64,8 @@ def release(ver, port):
     base = "http://127.0.0.1:%d/assets/" % port
     names = ["frame-cord-%s-arm64.tar.gz" % ver, "frame-cord-%s-arm64.tar.gz.sha256" % ver]
     return {"tag_name": "app-v" + ver, "draft": False, "prerelease": False,
-            "assets": [{"name": n, "url": base + n} for n in names
-                       if os.path.exists(os.path.join(MOCK, "files", n))]}
+            "assets": [{"name": n, "url": base + n, "size": os.path.getsize(os.path.join(MOCK, "files", n))}
+                       for n in names if os.path.exists(os.path.join(MOCK, "files", n))]}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -94,7 +94,24 @@ class H(BaseHTTPRequestHandler):
             p = os.path.join(MOCK, "files", os.path.basename(path))
             if not os.path.exists(p):
                 return self.send(404)
-            return self.send(200, open(p, "rb").read(), "application/octet-stream")
+            body = open(p, "rb").read()
+            if path.endswith(".tar.gz") and (read("cut") or read("slow")):
+                # "cut": the connection breaks half way. "slow": the file arrives in five pieces.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if read("cut"):
+                    self.wfile.write(body[:len(body) // 2])
+                    self.close_connection = True
+                    return
+                step = len(body) // 5 + 1
+                for i in range(0, len(body), step):
+                    self.wfile.write(body[i:i + step])
+                    self.wfile.flush()
+                    time.sleep(float(read("slow")))
+                return
+            return self.send(200, body, "application/octet-stream")
         if path == "/repos/%s/contents/tools/install.sh" % REPO:
             if accept != "application/vnd.github.raw":
                 return self.send(415, b'{"message":"wrong Accept"}')
@@ -166,6 +183,8 @@ APP
   chmod +x "$st/vesktop-$ver-arm64/frame-cord"
   printf 'PNGFAKE' >"$st/vesktop-$ver-arm64/frame-cord.png"
   [ -z "$marker" ] || echo "$marker" >"$st/vesktop-$ver-arm64/marker"
+  # FC_PAD=KB: random ballast, for cases that need a download that takes more than one piece
+  [ -z "${FC_PAD:-}" ] || head -c "$((FC_PAD * 1024))" /dev/urandom >"$st/vesktop-$ver-arm64/pad"
   tar -czf "$out/frame-cord-$ver-arm64.tar.gz" -C "$st" "vesktop-$ver-arm64"
   rm -rf "$st"
 }
@@ -191,7 +210,7 @@ newenv() {
   T="$(mktemp -d "$ROOT/case.XXXXXX")"
   export HOME="$T/home" TMPDIR="$T/tmp"
   mkdir -p "$HOME" "$TMPDIR"
-  rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log"
+  rm -rf "$MOCK/files" "$MOCK/list" "$MOCK/latest" "$MOCK/delay" "$MOCK/requests.log" "$MOCK/cut" "$MOCK/slow" "$MOCK/install.sh"
   mkdir -p "$MOCK/files"
   unset FRAME_CORD_TOKEN FRAME_CORD_UPDATE FC_TEST_VAR NO_COLOR FRAME_CORD_NO_COLOR FRAME_CORD_OS_RELEASE
   export FRAME_CORD_TEST_FREE_MB=5000 FRAME_CORD_TEST_ARCH=aarch64   # disk-space check must not depend on the test machine
@@ -535,9 +554,9 @@ case_no_autostart() {
   expect "no autostart entry" absent "$HOME/.config/autostart/frame-cord.desktop"
   expect "menu entry still there" exists "$HOME/.local/share/applications/frame-cord.desktop"
   expect "launcher still there" test -x "$LAUNCHER"
-  # Turning autostart on, then off again.
-  installed
-  expect "autostart on by default" exists "$HOME/.config/autostart/frame-cord.desktop"
+  # Turning autostart on again, then off again.
+  installed --autostart
+  expect "--autostart turns it on" exists "$HOME/.config/autostart/frame-cord.desktop"
   installed --no-autostart
   expect "--no-autostart removes it again" absent "$HOME/.config/autostart/frame-cord.desktop"
   # --no-autostart must not touch Vesktop's own autostart.
@@ -1731,6 +1750,199 @@ case_crash_restart_newer_launch() {
   unset FRAME_CORD_UPDATE FRAME_CORD_RESTART_DELAY
 }
 
+case_autostart_kept() {
+  local a="$HOME/.config/autostart/frame-cord.desktop"
+  publish 1.0.0
+  installed
+  expect "a first install starts at login" exists "$a"
+  installed
+  expect "run again: still on" exists "$a"
+  rm -f "$a"   # switched off by hand
+  publish 1.1.0
+  installed
+  expect "plain update run: stays off" absent "$a"
+  expect "it updated" eq "$(cur)" 1.1.0
+  expect "says how to turn it on" has "$OUT" "--autostart"
+  installed --yes
+  expect "--yes: stays off" absent "$a"
+  mktar 1.2.0 "$T/dl"
+  run_install --from "$T/dl/frame-cord-1.2.0-arm64.tar.gz"
+  expect "--from: stays off" absent "$a"
+  installed --autostart
+  expect "--autostart turns it on" exists "$a"
+  installed --yes
+  expect "and it stays on" exists "$a"
+}
+
+# --update: the app reads stdout, so keep it apart from stderr.
+run_update() { bash "$INSTALL" --update >"$OUT" 2>"$T/err"; RC=$?; }
+# Only the documented lines, no colours, nothing on stderr unless it failed.
+machine_lines() {
+  local bad
+  bad="$(grep -vE '^(state=(downloading|installed|current) version=[0-9][0-9A-Za-z._+-]*|progress=([0-9]|[1-9][0-9]|100)|error=[A-Z].*\.)$' "$OUT")"
+  [ -z "$bad" ] || { echo "    unexpected line(s): $bad"; return 1; }
+  ! grep -q $'\033' "$OUT"
+}
+no_download_left() { empty_dir "$TMPDIR" && no_unpack; }
+
+case_update_new_version() {
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  FC_PAD=1024 publish 1.1.0
+  echo 0.4 >"$MOCK/slow"
+  : >"$BASE/launcher.log"
+  echo "# old copy" >>"$BASE/install.sh"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "machine lines only" machine_lines
+  expect "first line says what it downloads" eq "$(head -n 1 "$OUT")" "state=downloading version=1.1.0"
+  expect "last line says installed" eq "$(tail -n 1 "$OUT")" "state=installed version=1.1.0"
+  expect "progress reaches 100" has "$OUT" "progress=100"
+  expect "progress in between" test "$(grep -cE '^progress=([1-9]|[1-9][0-9])$' "$OUT")" -ge 2
+  expect "progress only rises" eq "$(sed -n 's/^progress=//p' "$OUT" | tr '\n' ' ')" "$(sed -n 's/^progress=//p' "$OUT" | sort -n -u | tr '\n' ' ')"
+  expect "nothing on stderr" test ! -s "$T/err"
+  expect "installed" eq "$(cur)" 1.1.0
+  expect "previous kept" eq "$(prev)" 1.0.0
+  expect "installer copy refreshed" not_has "$BASE/install.sh" "# old copy"
+  expect "launcher refreshed" has "$BASE/launcher.log" "launcher refreshed"
+  expect "nothing left behind" no_download_left
+  run_install --help
+  expect "help documents --update" has "$OUT" "--update"
+  expect "help documents --autostart" has "$OUT" "--autostart"
+}
+
+case_update_nothing_new() {
+  publish 1.0.0
+  installed
+  : >"$MOCK/requests.log"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "one line: current" eq "$(cat "$OUT")" "state=current version=1.0.0"
+  expect "asked for no download" not_has "$MOCK/requests.log" ".tar.gz"
+  expect "still 1.0.0" eq "$(cur)" 1.0.0
+  # A release older than what is installed is not a downgrade either.
+  publish 0.9.0
+  run_update
+  expect "no downgrade" eq "$(cat "$OUT")" "state=current version=1.0.0"
+}
+
+case_update_rolled_back() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  installed
+  run_install --rollback
+  expect "rolled back" eq "$(cur)" 1.0.0
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "installs the version asked for" eq "$(tail -n 1 "$OUT")" "state=installed version=1.1.0"
+  expect "on 1.1.0" eq "$(cur)" 1.1.0
+  expect "previous is 1.0.0" eq "$(prev)" 1.0.0
+  expect "skip marker cleared" absent "$BASE/skip-version"
+}
+
+case_update_waits_for_background() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  echo 1 >"$MOCK/delay"   # every request takes a second: the background update holds the lock
+  setsid bash "$BASE/install.sh" --background-update >/dev/null 2>&1 </dev/null &
+  expect "background update started" wait_for 5 grep -q "update check started" "$BASE/launcher.log"
+  run_update
+  expect "exit 0" eq "$RC" 0
+  expect "sees that it is done" eq "$(cat "$OUT")" "state=current version=1.1.0"
+  expect "on 1.1.0" eq "$(cur)" 1.1.0
+  expect "downloaded once" eq "$(grep -c '\.tar\.gz |' "$MOCK/requests.log")" 2
+  settle
+  # A lock that stays taken: give up with one sentence.
+  rm -f "$MOCK/delay"
+  flock "$BASE/.lock" sleep 6 &
+  local holder=$!
+  sleep 0.3
+  FRAME_CORD_TEST_LOCK_WAIT=1 run_update
+  expect "gives up: exit 1" eq "$RC" 1
+  expect "gives up: one sentence" eq "$(cat "$OUT")" "error=Another install is still running."
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+}
+
+case_update_bad_checksum() {
+  publish 1.0.0
+  installed
+  publish 1.1.0 bad
+  run_update
+  expect "exit 1" eq "$RC" 1
+  expect "machine lines only" machine_lines
+  expect "says why" eq "$(tail -n 1 "$OUT")" "error=Checksum mismatch for version 1.1.0, download discarded."
+  expect "not installed" eq "$(cur)" 1.0.0
+  expect "never reports installed" not_has "$OUT" "state=installed"
+  expect "nothing left behind" no_download_left
+  # Not enough space: said before anything is downloaded.
+  publish 1.2.0
+  FRAME_CORD_TEST_FREE_MB=10 run_update
+  expect "no space: exit 1" eq "$RC" 1
+  expect "no space: one sentence" eq "$(cat "$OUT")" "error=Not enough free space for the update."
+  expect "no space: unchanged" eq "$(cur)" 1.0.0
+}
+
+case_update_offline() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  FRAME_CORD_API="http://127.0.0.1:1" run_update
+  expect "exit 1" eq "$RC" 1
+  expect "one sentence, no progress" eq "$(cat "$OUT")" "error=Could not reach the download server, check your connection."
+  expect "unchanged" eq "$(cur)" 1.0.0
+  expect "nothing left behind" no_download_left
+}
+
+case_update_cut_off() {
+  publish 1.0.0
+  installed
+  publish 1.1.0
+  echo 1 >"$MOCK/cut"
+  run_update
+  expect "exit 1" eq "$RC" 1
+  expect "machine lines only" machine_lines
+  expect "says why" eq "$(tail -n 1 "$OUT")" "error=The download did not finish."
+  expect "never 100 %" not_has "$OUT" "progress=100"
+  expect "unchanged" eq "$(cur)" 1.0.0
+  expect "nothing left behind" no_download_left
+  rm -f "$MOCK/cut"
+  run_update
+  expect "trying again works" eq "$(cur)" 1.1.0
+}
+
+case_update_keeps_autostart() {
+  local a="$HOME/.config/autostart/frame-cord.desktop"
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  publish 1.1.0
+  run_update
+  expect "updated" eq "$(cur)" 1.1.0
+  expect "on stays on" exists "$a"
+  rm -f "$a"
+  publish 1.2.0
+  run_update
+  expect "updated again" eq "$(cur)" 1.2.0
+  expect "off stays off" absent "$a"
+}
+
+# The app quits half way: its end of the pipe closes, the install still finishes.
+case_update_app_quits() {
+  publish 1.0.0
+  installed
+  cp "$INSTALL" "$MOCK/install.sh"
+  publish 1.1.0
+  echo 0.4 >"$MOCK/slow"
+  bash "$INSTALL" --update 2>/dev/null | head -n 1 >"$OUT"
+  expect "the reader left after one line" eq "$(cat "$OUT")" "state=downloading version=1.1.0"
+  expect "installed all the same" wait_for 15 cur_is 1.1.0
+  expect "got to the end" wait_for 10 grep -q "launcher refreshed" "$BASE/launcher.log"
+  expect "nothing left behind" no_download_left
+}
+
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
@@ -1744,6 +1956,8 @@ CASES=(
   check_app_log vesktop_log_filter check_redaction_more report_redaction_scripts get_refuses_links
   crash_restart_with_helper crash_restart_other_processes crash_restart_newer_launch
   launcher_version_bumped refresh_old_exec_launcher term_main_before_helpers remove_term_main_before_helpers session_env_and_time_box icon_and_entries
+  autostart_kept update_new_version update_nothing_new update_rolled_back update_waits_for_background
+  update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
 )
 
 FAILED=0 RAN=0

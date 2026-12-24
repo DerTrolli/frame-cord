@@ -11,6 +11,13 @@
 #                              (uses FILE.sha256 next to it, if present)
 #   install.sh --rollback      switch back to the previous version
 #   install.sh --no-autostart  do not start Frame Cord at login
+#   install.sh --autostart     start Frame Cord at login again (a first install does that anyway;
+#                              later runs keep your choice)
+#   install.sh --update        what the app's Update button runs: not interactive, no colours, keeps
+#                              your autostart choice, also installs a version you rolled back from.
+#                              Prints "state=downloading version=X", "progress=0..100",
+#                              "state=installed version=X", "state=current version=X" or
+#                              "error=<sentence>"; exit 0 or 1.
 #   install.sh --remove        remove everything this script added
 #   install.sh --check         health report to paste into a GitHub issue (read-only,
 #                              works offline; common personal data is removed, names can
@@ -63,12 +70,15 @@ CLEAN_UNPACK=""
 cleanup() {
   [ -n "$CLEAN_DL" ] && rm -rf "$CLEAN_DL"
   [ -n "$CLEAN_UNPACK" ] && rm -rf "$CLEAN_UNPACK"
+  [ -n "$METER_PID" ] && kill "$METER_PID" 2>/dev/null
   return 0
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 QUIET=0
+UPDATE=0       # --update: the app reads stdout, see emit()
+METER_PID=""   # the progress printer of --update
 # Output follows the Trolli Tools terminal style (frame-hand-tests docs/STYLE.md, section 14).
 # The block between the markers is a verbatim copy of frame-hand-tests trolli-tools/lib/style.sh
 # (this installer runs as one file through curl | bash, so it cannot source it). Change it there, then copy.
@@ -105,9 +115,13 @@ say() { [ "$QUIET" = 1 ] || tt_info "$*"; }
 ok() { [ "$QUIET" = 1 ] || tt_ok "$*"; }
 warn() { [ "$QUIET" = 1 ] || tt_warn "$*"; }
 dim() { [ "$QUIET" = 1 ] || tt_dim "$*"; }
+# A line for the app (--update). The app may be gone: a failed write must not end the install.
+emit() { printf '%s\n' "$*" 2>/dev/null; return 0; }
+# die MESSAGE [SENTENCE]: SENTENCE is what --update reports when MESSAGE names a path or is longer.
 die() {
-  log "ERROR: $*"
-  tt_die "$*"
+  log "ERROR: $1"
+  [ "$UPDATE" = 1 ] && emit "error=${2:-$1}"
+  tt_die "$1"
 }
 log() {
   mkdir -p "$BASE" 2>/dev/null || return 0
@@ -206,7 +220,7 @@ install_tarball() {
     die "Tarball contains unsafe paths, refusing to unpack."
   fi
   mkdir -p "$APPS"
-  tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS."
+  tmp="$(mktemp -d "$APPS/.unpack.XXXXXX")" || die "Cannot create a temporary directory in $APPS." "Frame Cord could not write to its folder."
   CLEAN_UNPACK="$tmp"
   tar -xzf "$tarball" -C "$tmp" || die "Could not unpack the tarball."
   top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -281,7 +295,7 @@ fetch_self() {
   return 1
 }
 
-# Fill LATEST_TAG, LATEST_TARBALL_URL, LATEST_SHA_URL for the newest app-v release.
+# Fill LATEST_VERSION, LATEST_TARBALL_URL, LATEST_SHA_URL, LATEST_SIZE for the newest app-v release.
 find_latest() {
   local dir="$1" max="$2" rel
   rel="$dir/release.json"
@@ -310,26 +324,62 @@ for r in rels:
         continue
     ver = tag[5:]
     tar = sha = ""
+    size = 0
     for a in r.get("assets", []):
         if a.get("name") == "frame-cord-%s-arm64.tar.gz" % ver:
             tar = a.get("url", "")
+            size = a.get("size") if isinstance(a.get("size"), int) else 0
         elif a.get("name") == "frame-cord-%s-arm64.tar.gz.sha256" % ver:
             sha = a.get("url", "")
     if tar:
-        print(ver); print(tar); print(sha)
+        print(ver); print(tar); print(sha); print(size)
         sys.exit(0)
 sys.exit(1)
 ' "$1")" || return 1
   LATEST_VERSION="$(printf '%s\n' "$out" | sed -n 1p)"
   LATEST_TARBALL_URL="$(printf '%s\n' "$out" | sed -n 2p)"
   LATEST_SHA_URL="$(printf '%s\n' "$out" | sed -n 3p)"
+  LATEST_SIZE="$(printf '%s\n' "$out" | sed -n 4p)"
   valid_version "$LATEST_VERSION"
 }
 
+# --update: print "progress=N" (0..99) while FILE grows towards TOTAL bytes.
+progress_meter() {
+  local file="$1" total="$2" got p last=""
+  while kill -0 "$$" 2>/dev/null; do
+    got="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+    p=$((got * 100 / total))
+    [ "$p" -le 99 ] || p=99
+    [ "$p" = "$last" ] || { emit "progress=$p"; last="$p"; }
+    sleep 0.3
+  done
+}
+
+# Download the release tarball to $1, with progress lines for --update.
+download_tarball() {
+  local out="$1" rc size="${LATEST_SIZE:-0}"
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+  if [ "$UPDATE" = 1 ] && [ "$size" -gt 0 ]; then
+    progress_meter "$out" "$size" 9>&- &
+    METER_PID=$!
+  fi
+  gh_get "$LATEST_TARBALL_URL" "$out" "application/octet-stream" 900
+  rc=$?
+  if [ -n "$METER_PID" ]; then
+    kill "$METER_PID" 2>/dev/null
+    wait "$METER_PID" 2>/dev/null
+    METER_PID=""
+    [ "$rc" != 0 ] || emit "progress=100"
+  fi
+  return $rc
+}
+
 # Download and install the latest release. $1 = max seconds for the metadata call.
-# $2 = "background" for quiet mode (returns instead of exiting on "no network").
+# $2 = "background" for quiet mode (returns instead of exiting on "no network"), "update" for --update.
+# Sets INSTALL_RESULT (installed or current) and INSTALL_VERSION.
 install_latest() {
   local meta_max="$1" mode="$2" tmp want cur prev
+  INSTALL_RESULT="" INSTALL_VERSION=""
   have curl || die "curl is missing."
   have python3 || die "python3 is missing."
   load_token
@@ -340,12 +390,14 @@ install_latest() {
       log "update check: no release information (offline, no access, or none published)"
       return 0
     fi
-    die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN."
+    die "Could not read the latest release of $REPO. If it is private, set FRAME_CORD_TOKEN." \
+      "Could not reach the download server, check your connection."
   fi
   cur="$(current_version || true)"
   if [ -n "$cur" ] && ! version_gt "$LATEST_VERSION" "$cur"; then
     say "Already up to date ($cur; latest release is $LATEST_VERSION)."
     log "update check: on $cur, latest is $LATEST_VERSION, nothing newer"
+    INSTALL_RESULT=current INSTALL_VERSION="$cur"
     return 0
   fi
   if [ "$mode" = background ]; then
@@ -357,16 +409,17 @@ install_latest() {
   fi
   if ! need_space; then
     [ "$mode" = background ] && { log "update check: $NEED_SPACE_MSG"; return 0; }
-    die "$NEED_SPACE_MSG"
+    die "$NEED_SPACE_MSG" "Not enough free space for the update."
   fi
   say "Downloading version $LATEST_VERSION..."
+  [ "$UPDATE" != 1 ] || emit "state=downloading version=$LATEST_VERSION"
   log "downloading $LATEST_VERSION (current: ${cur:-none})"
-  gh_get "$LATEST_TARBALL_URL" "$tmp/app.tar.gz" "application/octet-stream" 900 \
-    || { [ "$mode" = background ] && { log "download failed"; return 0; }; die "Download failed."; }
+  download_tarball "$tmp/app.tar.gz" \
+    || { [ "$mode" = background ] && { log "download failed"; return 0; }; die "Download failed." "The download did not finish."; }
   want=""
   if [ -n "$LATEST_SHA_URL" ]; then
     gh_get "$LATEST_SHA_URL" "$tmp/app.sha256" "application/octet-stream" 60 \
-      || { [ "$mode" = background ] && { log "checksum download failed"; return 0; }; die "Checksum download failed."; }
+      || { [ "$mode" = background ] && { log "checksum download failed"; return 0; }; die "Checksum download failed." "The checksum could not be downloaded."; }
     want="$(awk 'NF{print tolower($1); exit}' "$tmp/app.sha256")"
     case "$want" in
       *[!0-9a-f]*|'') die "The checksum file is not valid." ;;
@@ -374,10 +427,22 @@ install_latest() {
     [ "${#want}" = 64 ] || die "The checksum file is not valid."
   else
     [ "$mode" = background ] && { log "no checksum asset, not installing"; return 0; }
-    die "The release has no .sha256 asset."
+    die "The release has no .sha256 asset." "The release has no checksum, so it was not installed."
   fi
   install_tarball "$tmp/app.tar.gz" "$want" "$LATEST_VERSION"
   rm -f "$SKIP_FILE"
+  INSTALL_RESULT=installed INSTALL_VERSION="$LATEST_VERSION"
+}
+
+# After an update in the background or from the app: keep the installer copy and the launcher
+# current too (fixes reach existing installs).
+refresh_self_and_launcher() {
+  if fetch_self 5; then
+    log "installer copy refreshed"
+    "$SELF_COPY" --refresh-launcher </dev/null >/dev/null 2>&1 9>&- && log "launcher refreshed"
+  else
+    log "installer copy not refreshed"
+  fi
 }
 
 # ---- launcher and desktop entries ------------------------------------------
@@ -1117,13 +1182,15 @@ usage() {
 }
 
 main() {
-  local mode=install from="" autostart=1 yes=0 interactive=0
+  local mode=install from="" autostart="" yes=0 interactive=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --from) [ $# -ge 2 ] || die "--from needs a file."; from="$2"; mode=from; shift ;;
       --rollback) mode=rollback ;;
       --remove) mode=remove ;;
       --no-autostart) autostart=0 ;;
+      --autostart) autostart=1 ;;
+      --update) mode=update; UPDATE=1; QUIET=1; trap '' PIPE ;;
       --check) mode=check ;;
       --version) mode=version ;;
       --yes|-y) yes=1 ;;
@@ -1169,6 +1236,10 @@ main() {
     exec 9>"$BASE/.lock"
     if [ "$mode" = background ]; then
       flock -n 9 || { log "update check: another installer is running"; exit 0; }
+    elif [ "$mode" = update ]; then
+      # A background update may be downloading this very version: wait for it (15 minutes at most
+      # for its download), then see that it is done. FRAME_CORD_TEST_LOCK_WAIT is for the tests.
+      flock -w "${FRAME_CORD_TEST_LOCK_WAIT:-1000}" 9 || die "Another install is still running."
     else
       flock -w 120 9 || die "Another install is running."
     fi
@@ -1178,13 +1249,15 @@ main() {
     background)
       log "update check started"
       install_latest 5 background
-      # Keep the installer itself current too (fixes reach existing installs)
-      if fetch_self 5; then
-        log "installer copy refreshed"
-        "$SELF_COPY" --refresh-launcher </dev/null >/dev/null 2>&1 && log "launcher refreshed"
-      else
-        log "installer copy not refreshed"
-      fi
+      refresh_self_and_launcher
+      exit 0
+      ;;
+    update)
+      log "update from the app started"
+      install_latest 30 update
+      refresh_self_and_launcher
+      # last: the app restarts on this, so the launcher is already the new one
+      emit "state=$INSTALL_RESULT version=$INSTALL_VERSION"
       exit 0
       ;;
     rollback) do_rollback; exit 0 ;;
@@ -1197,6 +1270,16 @@ main() {
       install_latest 30 interactive
       ;;
   esac
+
+  # A first install starts at login; over an existing one the present choice stays (look before
+  # the launcher is written).
+  if [ -z "$autostart" ]; then
+    autostart=1
+    if [ -f "$BIN" ] && [ ! -f "$AUTOSTART_FILE" ]; then
+      autostart=0
+      say "Start at login stays off (--autostart turns it on)."
+    fi
+  fi
 
   # Keep a copy of this script so the launcher can update itself.
   if [ -r "$0" ] && [ -f "$0" ]; then

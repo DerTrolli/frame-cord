@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frame Cord update test page</title>
+<style>
+    /* roughly Discord's dark theme: only so that screenshots and hit targets look like the real thing */
+    :root { --background-modifier-accent: #4e5058; --brand-500: #5865f2; }
+    body { margin: 0; background: #313338; color: #dbdee1; font: 16px/1.375 "Noto Sans", "DejaVu Sans", sans-serif; }
+    .notice { background: #5865f2; color: #fff; text-align: center; font-weight: 500; font-size: 15px; height: 36px; line-height: 36px; position: relative; }
+    .notice-x { position: absolute; right: 8px; top: 0; bottom: 0; width: 44px; background: none; border: 0; color: #fff; font-size: 22px; }
+    .notice-button { margin-left: 12px; border: 1px solid #fff; border-radius: 3px; background: none; color: #fff; font: inherit; font-size: 14px; padding: 0 12px; height: 24px; vertical-align: middle; }
+    #settings { padding: 24px; max-width: 660px; }
+    .vc-card { border: 1px solid #47484f; border-radius: 8px; background: #2b2d31; }
+    .vc-card h4 { margin: 0; font-size: 18px; color: #f2f3f5; }
+    .vc-card p { margin: 0; }
+    .vc-btn { border: 0; border-radius: 8px; padding: 7px 15px; min-height: 38px; font: 500 16px/1.25 "Noto Sans", "DejaVu Sans", sans-serif; }
+    .vc-btn-primary { background: #5865f2; color: #fff; }
+    .vc-btn-secondary { background: #4e5058; color: #fff; }
+    .vc-btn:disabled { opacity: .5; }
+    .modal-back { position: fixed; inset: 0; background: rgba(0, 0, 0, .7); display: flex; align-items: center; justify-content: center; }
+    .modal { position: relative; width: 440px; background: #313338; border: 1px solid #47484f; border-radius: 12px; padding: 24px; }
+    .modal h2 { margin: 0 0 12px; font-size: 20px; color: #f2f3f5; }
+    .modal p { margin: 0 0 20px; }
+    .modal-x { position: absolute; right: 12px; top: 12px; width: 44px; height: 44px; background: none; border: 0; color: #b5bac1; font-size: 24px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 12px; }
+</style>
+<link rel="stylesheet" href="bundle.css">
+<div id="notice"></div>
+<div id="settings"></div>
+<div id="modal"></div>
+<script src="bundle.js"></script>

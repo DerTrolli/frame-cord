@@ -2,6 +2,13 @@
 
 Frame Cord versions are `<Vesktop version>-frame.<n>`; each is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 1.7.3-frame.26 (not released yet)
+- Frame Cord tells you about a new version and updates with one click (patch 0039): a notice at the top of Discord and a card in Frame Cord Settings with Check for updates, Update and Restart now. During a call or Go Live it asks first, or waits until the call has ended. Covered by automated tests; not tried on a Frame.
+
+Installer. This part reaches headsets as soon as it is on `main`, without waiting for a release:
+- `install.sh --update`: an update without questions, with machine-readable output, for the app's button.
+- Running the installer again no longer turns start-at-login back on for somebody who had switched it off. `--autostart` turns it on.
+
 ## 1.7.3-frame.25 (Dec 24)
 - Vesktop 1.7.3 with Electron 45.8.2: upstream's security fixes for who may call into the app and which permissions a page gets.
 - Go Live: 720p at 30 fps is the default (patch 0035), also for people who still have the old 480p default stored (0038, once; choose 480p again and it stays). Correct picture at 480p (0036) and right colours (0037; pure red arrived as 201,0,0). A stream logs what it costs, one line every 10 s.
