@@ -38,7 +38,7 @@ In a voice channel, press **Go Live** (screen share) and pick **Headset view**. 
 | Feature | State |
 | --- | --- |
 | Voice chat, mic, speakers, camera | Tested on a Frame |
-| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Colours are probably slightly off. 480p and 60 fps are not tested |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p and 60 fps are not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates | Tested on a Frame |
 | Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |

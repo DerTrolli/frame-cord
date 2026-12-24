@@ -56,7 +56,7 @@ tests/install.test.sh
 `app.yml` (when `app/**` changes), on an ARM64 runner:
 
 - Branches and pull requests: `app/build.sh --check` (patches apply, upstream lint, format and types, all parts of `run.sh`). Then the helper and the probes are built against the real ARM64 OpenVR library, `fc-game-probe` must end with exit code 3 because no SteamVR runs there, and everything the headset tests need is kept as the artifact `frame-cord-test-tools`.
-- `main`: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, including the launch test of the real ARM64 build. The release is published only if all of it passes.
+- Pull requests and `main`: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, including the launch test of the real ARM64 build. It is kept as the artifact `frame-cord-app`. Only on `main` a release is published, and only if all of it passes.
 
 ## What only the device can check
 

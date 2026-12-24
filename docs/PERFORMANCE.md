@@ -100,7 +100,7 @@ No. The encoder does not take RGB: it takes NV12 or a compressed form of it ([ke
 ffmpeg also marks that picture as full range. Whether the Frame's encoder writes this into the stream, which would shift the brightness too, is not verified. Patch 0037 names the range as well.
 
 - Run with FFmpeg 8.1.4 on software Vulkan. The headset has 8.0.1, whose source does the same. The last column is calculated. **Nobody has reported it from the headset**, and the Discord camera path is not affected.
-- **Fix:** `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`. With it, all four pictures come out exactly right. The stream header should also name the matrix (`h264_metadata`), so that viewers need not guess. Built as patch 0037 in PR 9. The CPU scaler fallback has a smaller fault: it converts with the older BT.601 matrix (red gives 81, 90, 240) and does not say so. `out_color_matrix=bt709` cures it (also run here).
+- **Fix:** `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`. With it, all four pictures come out exactly right. The stream header should also name the matrix (`h264_metadata`), so that viewers need not guess. Built as patch 0037, in frame.25. The CPU scaler fallback has a smaller fault: it converts with the older BT.601 matrix (red gives 81, 90, 240) and does not say so. `out_color_matrix=bt709` cures it (also run here).
 - `tools/stream-cost.py encoder` checks both on the headset.
 
 ### 1080p
@@ -144,7 +144,7 @@ Plan for a helper `fc-stream`:
 
 Alternative worth a look before starting: write it in C++ beside `fc-overlay`, whose SteamVR and Vulkan code we already have and test. Then only the encoder part comes from framecorder.
 
-1. Take `tiles.rs`, `gpu.rs`, `gpu_copy.rs`, `headset_view.rs`, `encoder.rs`, `openvr.rs`, the flat part of `lut.rs` and `shaders/convert.comp`. Keep the MIT notice in THIRD-PARTY-NOTICES (that file comes with PR 4).
+1. Take `tiles.rs`, `gpu.rs`, `gpu_copy.rs`, `headset_view.rs`, `encoder.rs`, `openvr.rs`, the flat part of `lut.rs` and `shaders/convert.comp`. Keep the MIT notice in THIRD-PARTY-NOTICES (that file is on `main`).
 2. H.264 only, 720p or 1080p, output on stdout. framecorder writes mp4, mkv or MPEG-TS without the markers our `AnnexBSplitter` looks for, so the helper should send each frame with its length in front. Commands on stdin: keyframe, bitrate, stop. Audio is not needed, venmic does that.
 3. The app starts it instead of ffmpeg. ffmpeg stays as the fallback, with the same watchdog.
 4. It must check that SteamVR runs before connecting. framecorder's README warns that an overlay app can otherwise start SteamVR's server and leave the headset stuck on passthrough.
@@ -193,9 +193,9 @@ First come the padded pictures and the colours, then the costs forwards and back
 | `PICTURE 854x480` and `1280x720 at 30 fps, padded` | `OK`: right size, 60 of 60 frames, over 20 dB (the garbled ones were at 10 to 13) | Patch 0036 may be merged. If not, do not merge it |
 | `PICTURE 1920x1080 at 30 fps, padded` | `OK` | 1080p is possible, see to-do 6 |
 | `PICTURE 1280x720 at 60 fps, padded` | `OK`, near 4.4 Mbit/s | 60 fps can stay. If the bitrate is far off, fix it first |
-| `COLOURS as in frame.24` / `with the BT.709 fix` | `WRONG` / `OK` | Patch 0037 may be merged |
+| `COLOURS as in frame.24` / `with the BT.709 fix` | `WRONG` / `OK` | Patch 0037 does what it should |
 | `COST 480p30` against `COST 720p30` | Within the noise of the two passes | Confirms short answer 2. If 480p is clearly cheaper, keep it for battery |
-| `PICTURE 854x480 at 30 fps, as in frame.24` | `GARBLED` is what we expect | 480p is broken today: release patch 0036 soon |
+| `PICTURE 854x480 at 30 fps, as in frame.24` | `GARBLED` is what we expect | 480p was broken up to frame.24, patch 0036 fixes it |
 
 One failed picture is repeated once by itself: this encoder drops a frame now and then (hand-recording work: 1 of 70 takes, and 2 of 14 failed at 16 Mbit/s).
 
@@ -243,13 +243,13 @@ Ranked by expected benefit against effort and risk.
 
 | # | What | Benefit | Effort, risk | State |
 | --- | --- | --- | --- | --- |
-| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so step 1 must pass first | Built, draft |
-| 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | Built, draft |
-| 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done in PR 4 as a commit of its own, Trolli's decision |
-| 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | Built, draft |
-| 3b | Move a stored 480p30 to 720p once (patch 0038) | The new default reaches everybody | Small, low | Built, draft, Trolli's decision |
+| 1 | Pad the encoder input (patch 0036) | Correct 480p, no read past the picture at 720p | Small. Also changes the working 720p path, so look at the picture in the [test round](DEVICE.md#test-round-for-frame25) | In frame.25 |
+| 2 | 720p30 as default (patch 0035) | Sharper picture, same bitrate | Small, low | In frame.25 |
+| 3 | Drop the 480p cap on battery from PR 4 | Battery users keep 720p, and are not moved onto the garbled size | Small | Done, the cap never shipped |
+| 3a | Right colours (new patch 0037) | Viewers see the game's real colours | Small, low | In frame.25 |
+| 3b | Move a stored 480p30 to 720p once (patch 0038) | The new default reaches everybody | Small, low | In frame.25 |
 | 3c | Restart ffmpeg when the quality of a running stream changes | Today the choice does nothing until the next stream | Small, medium: touches the running stream | To do |
-| 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | Built, draft |
+| 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | In frame.25 |
 | 5 | Own capture and encode helper from framecorder | Removes camera feed and copies; allows keyframes on request and live bitrate | Large: Rust helper, CI build, fallback. Medium risk: talks to SteamVR | After step 2 |
 | 6 | Offer 1080p, as far as the account allows | Sharper for viewers | Small once step 1 passes, more bitrate and encoder work | After step 1 |
 | 7 | Slim down the renderer | Unknown until step 3 | Unknown | After step 3 |
@@ -261,7 +261,6 @@ Dropped: software scaling (three times the CPU, measured), HEVC (crashes in ffmp
 
 ## Notes for whoever continues
 
-- Patch numbers and merge order: [work plan](ROADMAP.md#how-the-drafts-get-to-main). 0035 to 0038 also apply on Vesktop 1.7.3, and the unit and headset view tests pass there.
+- Patch numbers: [work plan](ROADMAP.md#how-the-drafts-got-to-main).
 - When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler, and a failed Vulkan scaler is tried again on every stream (from the code).
-- Merging PR 9 does not publish a release. Patches reach the headset with the next version bump.
 - The cloud environment could not reach the npm registry, so `app/build.sh --check` only runs in CI (`app.yml`, on every push to a branch).

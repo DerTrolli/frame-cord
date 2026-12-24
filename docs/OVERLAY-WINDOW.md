@@ -6,7 +6,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 
 ## 1. Where we stand
 
-**Is it still locked to the SteamVR menu? Yes.** The overlay on `main` (frame.24) is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open.
+**Is it still locked to the SteamVR menu? Yes.** The overlay in frame.25 is a dashboard tab, and SteamVR shows dashboard tabs only while its menu is open.
 
 | Part | State |
 |---|---|
@@ -17,7 +17,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | Written, unit tested. **Not wired in.** They will replace `bar.hpp`. |
 | The floating window itself, wrist buttons, keyboard for use in a game | **Not built.** |
 
-The parts marked "not wired in" are only on the branch of draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8), `claude/project-thread-1k1xzo`, not on `main`. They do not change how the released app behaves. Build on that branch.
+The parts marked "not wired in" are on `main` since Dec 24. They do not change how the released app behaves.
 
 ## 2. What it should look like
 
@@ -184,7 +184,7 @@ General reference: [Valve's overlay overview](https://github.com/ValveSoftware/o
 - New line from helper to app after Yes: `{"t":"quit_app"}`. The app leaves the voice channel (`selectVoiceChannel(null)`, as the Leave button does today), stops the stream, waits until Discord reports it has left (at most 2 s), then quits with exit code 0 so that the launcher does not restart it. If the app does not answer within 5 s, the helper ends the launcher first and then the app, so that the launcher does not start it again.
 - An entry in SteamVR's app list, see finding J. Uninstalling must remove it.
 - Environment: `FRAME_CORD_OVERLAY_WRIST=left|right|off`, `FRAME_CORD_OVERLAY_WINDOW=0` to start hidden.
-- Patch numbers: see the [work plan](ROADMAP.md#how-the-drafts-get-to-main).
+- Patch numbers: see the [work plan](ROADMAP.md#how-the-drafts-got-to-main).
 
 ### Step 3: Touch and Gaze select (in `frame-hand-tests`)
 Both find overlays through a fixed list of keys (`touch/touchd/touchd.cpp` and `gazehit`). Add `framecord.dashboard`, `framecord.callbar`, `framecord.window`, `framecord.windowbar`, `framecord.corner` and `framecord.wrist`. Corners must answer to a pinch only, never to touch.
@@ -266,7 +266,7 @@ In this order, because each answer can change what gets built. The first two nee
 
 ## 7. Testing
 
-**Offline, without a headset** (the `window` part exists only on the branch of PR 8)
+**Offline, without a headset**
 
 ```
 PARTS=window app/tests/overlay.sh <patched source dir>   # rules and button rows, needs only g++ and curl
@@ -275,7 +275,7 @@ app/tests/overlay.sh <patched source dir>                # everything for the ov
 
 To look at the button rows, build `app/tests/overlay/window-test.cpp` and give it a directory. It writes each row there as a picture. `app/fc-overlay/tools/gen-labels.py` makes `labels.hpp` again after a label changes.
 
-Results on 2026-12-23: the window part passed 851 of 851 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21). The ARM64 build is skipped on pull requests, so it has **not been run** for this branch.
+Results on 2026-12-23: the window part passed 851 of 851 checks, and the unchanged helper passed its 20 tests on a software Vulkan driver. The Electron parts passed in GitHub's checks on [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (21 of 21).
 
 **On the Frame, over SSH, before anyone puts it on.** Announce it first, and never run it during a game.
 
@@ -300,7 +300,7 @@ The overlay also needs the gamescope session's environment, which a plain SSH sh
 
 ## 8. Files
 
-Files marked "new" are on the branch of PR 8.
+Files marked "new" are on `main`, but not compiled into the app.
 
 | Path | What |
 |---|---|

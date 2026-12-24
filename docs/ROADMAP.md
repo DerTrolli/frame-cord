@@ -16,30 +16,29 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 
 | # | Task | After | Needs | State |
 | --- | --- | --- | --- | --- |
-| 1 | Prepare: helper never starts SteamVR and survives its restarts, in-game probe, corrected `stream-cost.py`, bump job, this plan | | Owner: merge. Publishes nothing | Built, offline tests pass |
-| 2 | Merge [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules, not compiled into anything) | 1 | Owner: merge. Publishes nothing | **Ready.** The review's fixes are in |
-| 3 | **Headset session A**, nobody wears it: encoder picture, colours, 60 fps, keyframe control, framecorder trial | 1 | Headset, owner's go-ahead, a session on the owner's PC | Prepared |
+| 1 | Prepare: helper never starts SteamVR and survives its restarts, in-game probe, corrected `stream-cost.py`, bump job, this plan | | | **Done**, in frame.25 |
+| 2 | Window rules, not compiled into anything (PR 8) | 1 | | **Done**, on `main` |
+| 3 | **Test round for frame.25** ([steps](DEVICE.md#test-round-for-frame25)), and session A for the numbers, nobody wears it: encoder picture, colours, 60 fps, keyframe control, framecorder trial | 1 | Headset, owner's go-ahead, a session on the owner's PC | Prepared |
 | 4 | **Headset session B**, worn once: buttons and laser during a game | 1 | Headset, owner wears it | Prepared |
-| 5 | Merge [PR 4](https://github.com/DerTrolli/frame-cord/pull/4): installer and launcher now, welcome screen and helper start fix with the next version | 1 | Owner: merge, choice 2. **`tools/install.sh` reaches headsets on merge** | **Ready for the owner.** Fixes are in, offline tests pass. Best after one run over SSH in a temporary home folder on the headset (can go with session A) |
-| 6 | (Now part of 5) | | | |
-| 7 | Move to Vesktop 1.7.3 (security fixes, Electron 45.8.2) | 1 | Owner: choice 3 | Tried: 3 of 34 patches need a small edit, our tests pass. Upstream's own checks and an ARM64 build have not run |
-| 8 | [PR 9](https://github.com/DerTrolli/frame-cord/pull/9): 720p default (0035), padding (0036), right colours (0037), a stored 480p moves to 720p once (0038) | 3 | Headset result, choice 4 | Built, offline tests pass |
-| 9 | One release with 5 to 8, one test round on the headset | 5, 6, 7, 8 | Owner: merge and release | |
-| 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | 2, 4 | | Rules built, wiring to do |
-| 11 | Window, app side (patch 0040, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 6, 10 | | To do |
+| 5 | Installer, launcher, welcome screen, helper start fix (PR 4) | 1 | | **Done**, in frame.25. Not seen on the headset |
+| 7 | Move to Vesktop 1.7.3 (security fixes, Electron 45.8.2) | 1 | | **Done**, in frame.25 |
+| 8 | 720p default (0035), padding (0036), right colours (0037), a stored 480p moves to 720p once (0038) (PR 9) | 1 | | **Done**, in frame.25. Picture and colours to confirm in the test round |
+| 9 | One release with 5, 7 and 8 | 5, 7, 8 | | **Done**: 1.7.3-frame.25, Dec 24. The test round comes after it, by the owner's choice |
+| 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | 4 | | Rules built, wiring to do |
+| 11 | Window, app side (patch 0040, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0040)), then Touch and Gaze select | 10 | | To do |
 | 12 | Window on the headset, then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 3 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
 | 14 | Game-only audio, fist-to-face mute, controller menu, README screenshots, beta | 9 | Headset for each | |
 
-Tasks 2, 5, 6 and 7 do not wait for the headset. Task 10 can start on everything except how the buttons are read, which session B decides.
+Task 10 can start on everything except how the buttons are read, which session B decides.
 
-### How the drafts get to `main`
+### How the drafts got to `main`
 
-All drafts are up to date with `main` since Dec 23, and all of them merged together pass our tests ([STATUS](STATUS.md#code-that-is-not-on-main)). Order: this pull request, PR 8, PR 4, Vesktop 1.7.3, PR 9. In this order they merge without conflicts.
+The owner decided on Dec 24: everything in one update, tested on the headset afterwards. PR 4, 8 and 9 were merged into PR 10, Vesktop 1.7.3 added, and that reached `main` as one merge, so `main` never held a half of it.
 
-- **Patch numbers:** `main` ends at 0030. PR 4 has 0031 and 0032, PR 10 and PR 4 both carry 0033 (the same file, so the order of merging does not matter), PR 9 has 0035 to 0038, the window takes 0040.
-- **Two choices are built as commits of their own**, so that a "no" is one revert: the 480p limit on battery taken out of PR 4 (choice 2), and patch 0038 in PR 9 (choice 4).
-- `app/VERSION` changes only in the release step, so nothing is published early. That also makes a split of PR 4 unnecessary: on merge only the installer and launcher go out, the app part waits for the next version.
+- **Patch numbers:** `main` has 0001 to 0033 and 0035 to 0038. The window takes 0040.
+- **Easy to take back:** the 480p limit on battery (commit `3698f1b` took it out) and patch 0038.
+- If the picture or the colours are wrong on the headset: take 0036 or 0037 out and release frame.26. On one headset `install.sh --rollback` goes back to frame.24.
 
 ### What was fixed in PR 4
 
@@ -55,28 +54,25 @@ All drafts are up to date with `main` since Dec 23, and all of them merged toget
 
 | # | Choice | Recommendation |
 | --- | --- | --- |
-| 1 | May we push the fixes and rebases to the branches of PR 4, 8 and 9? | **Decided Dec 23: yes, done** |
-| 2 | Drop PR 4's 480p30 limit for streams on battery? (Prepared that way, one revert puts it back) | Yes. 480p saves next to nothing, and without the padding fix it would move battery users onto the picture that is probably garbled |
-| 3 | Move to Vesktop 1.7.3 with the next release? | Yes, it hardens the app's permission checks |
-| 4 | People who already have 480p stored: switch them to 720p once? (Prepared that way, one revert takes it out) | Yes, otherwise the new default reaches only new users. A later choice of 480p stays |
+| 1 to 4 | Push to the drafts, no 480p limit on battery, Vesktop 1.7.3, a stored 480p moves to 720p once | **Decided Dec 23 and 24: yes, in frame.25** |
 | 5 | Pin and Block input after a restart | Off |
 | 6 | Starting size of the window | 1.0 m wide, 1.2 m away, then decide in the headset |
 | 7 | Close [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) (replaced by STATUS) | Yes |
-| 8 | When may sessions A and B run? | A first, nobody wears the headset. B needs one song |
+| 8 | When may sessions A and B run? | After the test round, from a session on the owner's PC. A first, nobody wears the headset. B needs one song |
 
 ## Speed and load: research results
 
 Full document with sources, commands and the ranked to-do list: [PERFORMANCE.md](PERFORMANCE.md).
 
-- There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 had a 480p30 limit for streams started on battery; the research argues against it, so it is taken out there. **Open choice for the owner.**
-- 720p costs about what 480p does (the source is always 1080p, same bitrate at 30 fps), so 720p30 should be the default (patch 0035, built).
-- **Hardware Go Live has had wrong colours all along** (found Dec 23 by running the same filter here): pure red arrives as a darker red, green and blue shift, only grey is right. One more filter word fixes it (patch 0037, built) ([details](PERFORMANCE.md#wrong-colours)).
+- There is no 480p limit in frame.24: it is only the default, and 720p and 60 fps can be picked. PR 4 had a 480p30 limit for streams started on battery; the research argues against it, so it never shipped.
+- 720p costs about what 480p does (the source is always 1080p, same bitrate at 30 fps), so 720p30 is the default since frame.25 (patch 0035).
+- **Hardware Go Live has had wrong colours all along** (found Dec 23 by running the same filter here): pure red arrives as a darker red, green and blue shift, only grey is right. One more filter word fixes it (patch 0037, in frame.25) ([details](PERFORMANCE.md#wrong-colours)).
 - The biggest known saving is another capture path: SteamVR's picture straight from the GPU to the encoder, reusing code from framecorder (MIT) in a helper of our own. Large job, after the trial in step 2 of the plan.
 - 1080p may be possible after padding, only as far as the Discord account allows it. Not proven.
 
 ## Own SteamVR window: research results
 
-Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY-WINDOW.md) (its unwired code is in draft [PR 8](https://github.com/DerTrolli/frame-cord/pull/8)). Read it before touching the overlay.
+Full document with sources, previews and test steps: [OVERLAY-WINDOW.md](OVERLAY-WINDOW.md) (its code is in `app/fc-overlay/src`, not wired in yet). Read it before touching the overlay.
 
 - Today the overlay is only a tab in the SteamVR menu, so it is not visible during a game.
 - Verdict: finish our own overlay and reuse what Frametop and Frame Dock learned about lasers inside games, rather than building on another project.

@@ -8,7 +8,7 @@ Frame Cord is Vesktop with a small patch queue, plus an installer and launcher f
 | --- | --- |
 | `app/UPSTREAM` | Pinned Vesktop tag (`VESKTOP_TAG`) and commit (`VESKTOP_COMMIT`) |
 | `app/patches/*.patch` | The patch queue, applied in file name order |
-| `app/VERSION` | Our release version, for example `1.7.2-frame.9` |
+| `app/VERSION` | Our release version, for example `1.7.3-frame.25` |
 | `app/build.sh` | Builds the ARM64 app, or only checks (`--check`) |
 | `app/tests/` | Tests for our patches (see TESTING.md) |
 | `app/vr-probe/` | C++ SteamVR overlay probe, shipped in the app tarball |
@@ -38,8 +38,8 @@ A new Vesktop version is a one-line pin change. CI then shows at once whether th
 
 `app.yml` runs on an ARM64 runner:
 
-- Pull request, or push to a branch other than `main`, touching `app/**`: `app/build.sh --check`.
-- Push to `main` touching `app/**`, or a manual run: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, then a GitHub release `app-v<app/VERSION>` with the tarball and checksum.
+- Pull request, or push to a branch other than `main`, touching `app/**` or `tools/install.sh`: `app/build.sh --check`. Pull requests also get the full build with its launch test, kept as an artifact. Nothing is published.
+- Push to `main` touching these, or a manual run: the full build with `FC_REQUIRE_PROBE=1 FC_SMOKE=1`, then a separate job with write access publishes the GitHub release `app-v<app/VERSION>` with the tarball and checksum.
 - If that release tag already exists, nothing is published. Bump `app/VERSION` to release.
 
 `ci.yml` checks the shell scripts and runs the probe smoke test and the installer tests (details in TESTING.md). `vesktop-bump.yml` is covered in CONTRIBUTING.md.

@@ -37,7 +37,7 @@ Patch commit messages: a short subject (for example "Frame Cord: headset camera 
 
 ## Releasing
 
-CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>` and the version looks like `1.7.2-frame.9` (Vesktop version, then our counter).
+CI publishes a release from `main` when `app/VERSION` names a version that has no release yet. The tag is `app-v<app/VERSION>` and the version looks like `1.7.3-frame.25` (Vesktop version, then our counter).
 
 - **Do not start the `app` workflow by hand on a branch:** a manual run builds and publishes a release from that branch.
 - To release: change `app/VERSION` in your pull request (or a follow-up commit). When it reaches `main` and all checks pass, the release is built and published.

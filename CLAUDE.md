@@ -4,7 +4,7 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 
 ## Where to start
 
-The owner's first job of Dec 23 (read everything, check feasibility, plan, prepare) is done. Its result is the [work plan](docs/ROADMAP.md#work-plan-dec-23-2026) with the open choices, and the verdicts in [OVERLAY-WINDOW, section 6](docs/OVERLAY-WINDOW.md#6-decided-verified-assumed-open) and [PERFORMANCE](docs/PERFORMANCE.md#feasibility-check-dec-23). Continue there: take the next task that waits for nobody, and ask the owner for the rest. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
+Everything that was open went out as one update, 1.7.3-frame.25, on Dec 24. The owner tests it on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-frame25) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-23-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 
@@ -12,7 +12,7 @@ The owner's first job of Dec 23 (read everything, check feasibility, plan, prepa
 2. [docs/ROADMAP.md](docs/ROADMAP.md): what comes next, the owner's wishes, what was rejected and why.
 3. [docs/WORKING-RULES.md](docs/WORKING-RULES.md): the owner's standing rules. They apply to every change.
 4. [docs/DEVICE.md](docs/DEVICE.md): **read before anything touches a headset.** Safety rules, how to test, measurements and lessons.
-5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). Both describe code that sits in draft pull requests 9 and 8, not on `main`.
+5. Before speed or window work: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md). The speed changes are in frame.25. The window's rules are on `main`, but not wired into the helper.
 6. As needed: [ARCHITECTURE](docs/ARCHITECTURE.md), [TESTING](docs/TESTING.md), [CONTRIBUTING](CONTRIBUTING.md) (patches, release, rollback), [DECISIONS](docs/DECISIONS.md), [LITE-PLAN](docs/LITE-PLAN.md).
 
 ## Five things that will hurt if you miss them
