@@ -8,7 +8,7 @@ Frame Cord is Vesktop with a small patch queue, plus an installer and launcher f
 | --- | --- |
 | `app/UPSTREAM` | Pinned Vesktop tag (`VESKTOP_TAG`) and commit (`VESKTOP_COMMIT`) |
 | `app/patches/*.patch` | The patch queue, applied in file name order |
-| `app/VERSION` | Our release version, for example `1.7.3-frame.25` |
+| `app/VERSION` | Our release version, for example `0.26.0` ([what the numbers mean](../CONTRIBUTING.md#releasing)) |
 | `app/build.sh` | Builds the ARM64 app, or only checks (`--check`) |
 | `app/tests/` | Tests for our patches (see TESTING.md) |
 | `app/vr-probe/` | C++ SteamVR overlay probe, shipped in the app tarball |

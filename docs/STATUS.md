@@ -1,10 +1,10 @@
 # Status
 
-Checked Dec 24, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md). Nothing in frame.25 has run on a headset yet.
+Checked Dec 24, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md). The owner started testing frame.25 on the headset the same day.
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **The newest version is frame.25: everything that was open, in one update. The owner tests it on the headset now ([test round](DEVICE.md#test-round-for-frame25)).** The opt-in SteamVR window exists but has never been used by hand in the headset. Both plans, speed and window, were checked on Dec 23 and can be built. The [work plan](ROADMAP.md#work-plan-dec-23-2026) has the order of what follows.
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **The newest version is frame.25: everything that was open, in one update. The owner tests it on the headset now ([test round](DEVICE.md#test-round-for-frame25), [results so far](#frame25-on-the-headset)).** The next one is 0.26.0, with our own [version numbers](../CONTRIBUTING.md#releasing): floating window, update button, Frame Cord's own look. The opt-in SteamVR window exists but has never been used by hand in the headset. Both plans, speed and window, were checked on Dec 23 and can be built. The [work plan](ROADMAP.md#work-plan-dec-23-2026) has the order of what follows.
 
 ## Releases and what is installed
 
@@ -12,7 +12,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | --- | --- |
 | Newest version | [`app-v1.7.3-frame.25`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: frame.24 (Dec 20). |
 | Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 37 patches. 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
-| On the owner's headset | **Not verified since frame.23** (last seen in its log Dec 20, before frame.24 was published). The launcher installs a new release at app start for the start after it. |
+| On the owner's headset | **1.7.3-frame.25** (Dec 24, the owner's terminal). It had installed itself in the background. |
 
 ## Pull requests
 
@@ -26,18 +26,32 @@ Everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame
 | Installer and launcher, with stand-ins for the app, the overlay helper and GitHub | 50 of 50 |
 | The same patches on Vesktop 1.7.2 | All pass |
 
-CI runs upstream's own lint and type checks and builds and launches the real ARM64 app, since Dec 24 on pull requests too. **Nothing of this ran on a headset.**
+CI runs upstream's own lint and type checks and builds and launches the real ARM64 app, since Dec 24 on pull requests too.
+
+### frame.25 on the headset
+
+What the owner reported on Dec 24:
+
+| Step | Result |
+| --- | --- |
+| Update from the installed version | Works. `install.sh` said "Already up to date (1.7.3-frame.25)": the background update had been faster |
+| Start | Works, "without any issues" |
+| Voice call | Joined one |
+| Go Live | A stream started. **Open:** colours and edges as a viewer sees them, and whether the hardware encoder ran (the log line in the test round) |
+| Camera, 480p, 60 fps, closing, `--check` | Not reported yet |
+
+The owner's wishes from it: 30 fps for everybody (a stored 60 stays today), resolution before frame rate, no Vesktop logo on the launch screen, and the floating window.
 
 ## Features
 
 | Area | In the headset | Notes |
 | --- | --- | --- |
-| Voice call, mic, speakers | Tested (Dec 13) | With the Vesktop base app; used since. |
+| Voice call, mic, speakers | Tested (Dec 13, frame.25 on Dec 24) | |
 | Discord camera (headset view) | Tested (Dec 13) | Colours correct. |
 | Go Live, hardware encode, 720p30 | Tested (Dec 14, frame.6) | A full Beat Saber song. **frame.25 changes this path** (padding, colours), not seen on the headset yet. |
 | Go Live at 480p and 60 fps | **No recorded test with the hardware encoder** | See known bugs. |
 | Game audio in Go Live | Partly | The app's audio source can be picked; a game-only source was not listed in one test. |
-| Update check, install on next start | Tested over SSH (Dec 14) | |
+| Update check, install on next start | Tested over SSH (Dec 14), seen on Dec 24 | |
 | Restart after a crash, camera feed restore, Lite on start | Tested over SSH (Dec 14) | |
 | Camera feed off when unused | Tested over SSH | |
 | Autostart with the headset | **Not verified** | The installer writes a `~/.config/autostart` entry. |

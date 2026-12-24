@@ -367,6 +367,45 @@ case_background_update_ordering() {
   expect "launcher log written" has "$BASE/launcher.log" "now on version 1.7.2-frame.10"
 }
 
+case_new_version_names() {
+  # From 1.7.3-frame.25 to 0.26.0: a plain version sort would call 0.26.0 older and never install it.
+  publish 1.7.3-frame.25
+  installed
+  publish 0.26.0
+  set_latest 0.26.0
+  "$LAUNCHER"
+  expect "background update goes from frame.25 to 0.26.0" wait_for 15 cur_is 0.26.0
+  settle
+  # What an older launcher still sees as latest must not bring the old name back.
+  set_latest 1.7.3-frame.25
+  run_install
+  expect "0.26.0 stays when frame.25 is the latest" eq "$(cur)" 0.26.0
+  publish 0.26.1
+  set_latest 0.26.1
+  run_install
+  expect "third number counts" eq "$(cur)" 0.26.1
+  publish 0.100.0
+  set_latest 0.100.0
+  run_install
+  expect "0.100.0 is newer than 0.26.1" eq "$(cur)" 0.100.0
+  publish 1.0.0
+  set_latest 1.0.0
+  run_install
+  expect "1.0.0 is newer than 0.100.0" eq "$(cur)" 1.0.0
+  # Back to an old name and forward again.
+  rm -rf "$HOME/.local" "$HOME/.config"
+  set_latest 1.7.3-frame.25
+  installed
+  set_latest 0.26.0
+  run_install
+  expect "by hand from frame.25 to 0.26.0" eq "$(cur)" 0.26.0
+  run_install --rollback
+  expect "rollback to the old name" eq "$(cur)" 1.7.3-frame.25
+  "$LAUNCHER"
+  settle
+  expect "0.26.0 is not installed again by itself" eq "$(cur)" 1.7.3-frame.25
+}
+
 case_offline_fast() {
   publish 1.0.0
   installed
@@ -1664,7 +1703,7 @@ case_crash_restart_newer_launch() {
 # ---- runner ------------------------------------------------------------------------
 
 CASES=(
-  fresh_install launcher_args no_token bad_checksum background_update_ordering
+  fresh_install launcher_args no_token bad_checksum background_update_ordering new_version_names
   offline_fast rollback reinstall_from no_autostart vesktop_autostart
   remove_keeps_vesktop_config launcher_kill_scope piped_install
   public_no_token stale_vesktop_autostart crash_restart camera_restore interrupted_update replaced_keeps_crash_log

@@ -127,11 +127,21 @@ valid_version() {
   return 1
 }
 
-# version_gt A B: true when A sorts strictly newer than B (version sort, so
-# 1.7.2-frame.10 is newer than 1.7.2-frame.1).
+# Up to frame.25 a version was called after Vesktop's (1.7.3-frame.25). Since then we count on
+# our own (0.26.0), so an old name counts as 0.N.0; otherwise 0.26.0 would look older.
+version_key() {
+  case "$1" in
+    *-frame.[0-9]*) printf '%s\n' "$1" | sed -E 's/^.*-frame\.([0-9]+)/0.\1.0/' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# version_gt A B: true when A is strictly newer than B (version sort, so 0.10.0 is newer than 0.9.0).
 version_gt() {
-  [ "$1" != "$2" ] || return 1
-  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+  local a b
+  a="$(version_key "$1")" b="$(version_key "$2")"
+  [ "$a" != "$b" ] || return 1
+  [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -n 1)" = "$a" ]
 }
 
 previous_version() {
