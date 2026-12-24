@@ -16,7 +16,7 @@ const req = createRequire(import.meta.url);
 /** Load the bundle fresh with the given env (module-level consts read env at load). */
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
-        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
+        "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_STALL_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -343,6 +343,108 @@ test("start: restarting while running does not report the killed encoder's exit 
     const stale = target.sent.filter(m => m.ch === "FC_HWENC_ENDED");
     E.stop();
     eq(stale.length, 0, "ENDED sent while the second encoder was still running (would make the renderer fall back)");
+});
+/**
+ * ffmpeg that stops delivering without exiting. plan says what each spawn does in turn:
+ * "stall" (pictures, then silence), "silent" (nothing at all), "ok" (pictures, then a clean exit).
+ */
+async function stallScenario(plan) {
+    const dir = tmpdir();
+    const f = path.join(dir, "ffmpeg-fake.sh");
+    fs.writeFileSync(f, `#!/bin/bash
+echo "$*" >> "${dir}/spawns.log"
+plan=(${plan.join(" ")})
+case "\${plan[$(($(wc -l < "${dir}/spawns.log") - 1))]:-ok}" in
+  stall) /usr/bin/ffmpeg "$@"; exec sleep 60;;
+  silent) exec sleep 60;;
+esac
+exec /usr/bin/ffmpeg "$@"
+`, { mode: 0o755 });
+    load({
+        FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: LAVFI, FRAME_CORD_HWENC_CODEC: "libx264",
+        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_SCALER: "cpu",
+        FRAME_CORD_HWENC_WATCHDOG_MS: "1500", FRAME_CORD_HWENC_STALL_MS: "1200"
+    });
+    const E = req(bundlePath).enc;
+    const target = mockTarget();
+    E.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6 });
+    const of = ch => target.sent.filter(m => m.ch === ch);
+    try {
+        await until(() => of("FC_HWENC_ENDED").length, 30000, "FC_HWENC_ENDED");
+        await sleep(2000);
+    } finally { E.stop(); }
+    const spawns = fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
+    return { spawns, aus: of("FC_HWENC_AU"), ended: of("FC_HWENC_ENDED") };
+}
+test("stall: an encoder that stops delivering is restarted once and the stream goes on", async () => {
+    const r = await stallScenario(["stall", "ok"]);
+    eq(r.spawns.length, 2, "spawns");
+    eq(r.spawns[1], r.spawns[0], "the same command again");
+    assert(r.aus.length > 100, "pictures from both: " + r.aus.length);
+    eq(r.ended.length, 1, "ended once, when the second finished");
+    eq(r.ended[0].a[0], 0, "its exit code");
+});
+test("stall: when the restarted encoder stalls too, the stream is reported ended (the page takes the camera)", async () => {
+    const r = await stallScenario(["stall", "stall"]);
+    eq(r.spawns.length, 2, "one restart only");
+    eq(r.ended.length, 1, "ended once");
+});
+test("stall: a restarted encoder that delivers nothing is given up on", async () => {
+    const r = await stallScenario(["stall", "silent"]);
+    eq(r.spawns.length, 2, "spawns");
+    eq(r.ended.length, 1, "ended once");
+    assert(r.aus.length < 80, "only the first one's pictures: " + r.aus.length);
+});
+test("args: 1080p is padded to 1088, cropped back and marked H.264 level 4; 720p is left as the encoder says", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    const bsf = (width, height) => {
+        const a = c.buildFfmpegArgs("/dev/x", { width, height, fps: 30, bitrate: c.streamBitrate(width, height, 30), scaler: "cpu" }, {});
+        return a[a.indexOf("-bsf:v") + 1];
+    };
+    assert(/h264_metadata=aud=insert:level=4:(crop_right=0:)?crop_bottom=8/.test(bsf(1920, 1080)), bsf(1920, 1080));
+    assert(!bsf(1280, 720).includes("level="), bsf(1280, 720));
+    eq(c.streamBitrate(1920, 1080, 30), 4976640, "0.08 bits per pixel and frame");
+    // through the real ffmpeg: what a viewer's decoder is told
+    const env = { FRAME_CORD_HWENC_INPUT: "-f lavfi -i testsrc2=size=1920x1080:rate=72 -t 0.2", FRAME_CORD_HWENC_EXTRA: "-preset ultrafast -level 3.1" };
+    const file = path.join(tmpdir(), "1080.h264");
+    fs.writeFileSync(file, await runFfmpeg(c.buildFfmpegArgs("/dev/x", { width: 1920, height: 1080, fps: 30, bitrate: 5e6, scaler: "cpu" }, env)));
+    const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height,level", "-of", "csv=p=0", file], { encoding: "utf8" });
+    eq(probe.stdout.trim(), "1920,1080,40", "width, height, level");
+});
+test("launch screen: makes way once, as soon as Discord is there, and at the latest after the limit", async () => {
+    const c = load();
+    const run = async (isThere, limitMs = 400) => {
+        let reveals = 0;
+        const t0 = Date.now();
+        let at = 0;
+        c.revealWhen(isThere, () => { reveals++; at = Date.now() - t0; }, { limitMs, pollMs: 20 });
+        await sleep(limitMs + 150);
+        return { reveals, at };
+    };
+    let asked = 0;
+    const there = await run(async () => ++asked >= 3);
+    eq(there.reveals, 1, "once");
+    assert(there.at < 300, "when it is there, not at the limit: " + there.at);
+    eq(asked, 3, "no more polling afterwards");
+    for (const [what, isThere] of [
+        ["never there", async () => false],
+        ["not true, only truthy", async () => "yes"],
+        ["rejects", async () => { throw new Error("no page"); }],
+        ["throws at once", () => { throw new Error("window destroyed"); }],
+        ["no answer", () => new Promise(() => {})]
+    ]) {
+        const r = await run(isThere);
+        eq(r.reveals, 1, what + ": once");
+        assert(r.at >= 390, what + ": at the limit, not before: " + r.at);
+    }
+});
+test("run-shortcut: the command the settings show is the installed app's own binary", () => {
+    const read = file => fs.readFileSync(file, "utf8");
+    const installer = read(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../tools/install.sh"));
+    const base = /^BASE="\$HOME([^"]*)"$/m.exec(installer)[1];
+    const app = /^APP="\$BASE([^"]*)"$/m.exec(installer)[1];
+    const shown = /const COMMAND = "([^"]*)";/.exec(read(path.join(src, "src/renderer/globalShortcuts/ShortcutSettings.tsx")))[1];
+    eq(shown, "~" + base + app, "command");
 });
 test("stop(): kills the encoder, no retry", async () => {
     const dir = tmpdir();

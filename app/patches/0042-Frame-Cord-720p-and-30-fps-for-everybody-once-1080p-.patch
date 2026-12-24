@@ -1,0 +1,828 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:19:00 +0000
+Subject: [PATCH] Frame Cord: 720p and 30 fps for everybody once, 1080p at 30
+ fps
+
+Everybody on the Frame starts from 720p 30 once, whatever was stored (60 fps stayed for some); what
+is picked afterwards stays. This replaces the move of the old 480p default.
+
+1080p (test), 30 fps only, is offered for the headset view with a hardware encoder and a Nitro
+account. Without a picture within 10 s the stream starts at 720p on the hardware encoder and 1080p
+is not offered again in this run. The camera fallback is never larger than 720p. The sending limit
+follows the encoder's picture, not the small stand-in track.
+
+A stream that runs without the hardware encoder says so once. An encoder that stops delivering
+without exiting is restarted once, then the camera takes over. The picker's titles are in sentence
+case.
+---
+ src/main/frameEncoder.ts                      | 44 ++++++++--
+ src/main/frameEncoderCore.ts                  | 13 ++-
+ src/renderer/components/ScreenSharePicker.tsx | 67 ++++++++++-----
+ src/renderer/frame/headsetView.ts             | 52 ++++++++++--
+ src/renderer/frame/hwStream.ts                | 70 ++++++++++++++--
+ src/renderer/frame/power.ts                   |  7 +-
+ src/renderer/frame/sources.ts                 | 82 ++++++++++++++-----
+ src/renderer/frame/toast.ts                   | 12 +++
+ src/renderer/patches/screenShareFixes.ts      | 43 ++++++++--
+ src/renderer/settings.ts                      |  3 +-
+ 10 files changed, 313 insertions(+), 80 deletions(-)
+ create mode 100644 src/renderer/frame/toast.ts
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index c1e69ac..91862f6 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -83,6 +83,11 @@ function canPdeathsig() {
+     return setprivOk;
+ }
+ 
++/** A process that replaces a stalled one has this long to deliver its first picture. */
++const watchdogMs = () => Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000;
++/** No picture for this long, though one is due every frame, means the encoder has stopped. */
++const stallMs = () => Number(process.env.FRAME_CORD_HWENC_STALL_MS) || 4000;
++
+ /** ffmpeg runs in its own process group, so the whole group can be signalled. */
+ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+     try {
+@@ -142,28 +147,49 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     const me = { proc, target };
+     current = me;
+     let units = 0;
++    let lastUnitAt = 0;
+     const splitter = new AnnexBSplitter(au => {
+         units++;
++        lastUnitAt = Date.now();
+         if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId);
+     });
+     proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
+-    // A GPU path that hangs without output: give up on it and use CPU scaling
+-    if (o.scaler === "vulkan") {
+-        setTimeout(
+-            () => {
+-                if (current === me && units === 0) killGroup(proc, "SIGKILL");
+-            },
+-            Number(process.env.FRAME_CORD_HWENC_WATCHDOG_MS) || 6000
+-        );
++    // A GPU path that hangs without output: give up on it and use CPU scaling. A restarted
++    // process that gives nothing is given up on too.
++    if (o.scaler === "vulkan" || o.restarted) {
++        setTimeout(() => {
++            if (current === me && units === 0) killGroup(proc, "SIGKILL");
++        }, watchdogMs());
+     }
++    // ffmpeg can stop delivering without exiting, and viewers would keep the frozen picture.
++    // Restart it once; when that stops too, the stream has ended (the page uses the camera then).
++    let checkedAt = Date.now();
++    const stallCheck = setInterval(
++        () => {
++            const now = Date.now();
++            // the app itself was held up: the units may be waiting to be read
++            const late = now - checkedAt > stallMs() / 2;
++            checkedAt = now;
++            if (current !== me || late || !units || now - lastUnitAt <= stallMs()) return;
++            clearInterval(stallCheck);
++            console.log(`[FrameCord] hw-encode no picture for ${now - lastUnitAt} ms`);
++            if (o.restarted) return killGroup(proc, "SIGKILL");
++            current = null;
++            killGroup(proc, "SIGKILL");
++            console.log("[FrameCord] hw-encode restarting the encoder");
++            start(target, { ...o, restarted: true });
++        },
++        Math.min(500, stallMs() / 4)
++    );
+     let errTail = "";
+     proc.stderr!.on("data", (chunk: Buffer) => (errTail = (errTail + chunk.toString()).slice(-2000)));
+     proc.on("error", e => (errTail += `\n${e.message}`));
+     proc.on("close", code => {
++        clearInterval(stallCheck);
+         splitter.flush();
+         console.log(`[FrameCord] hw-encode stopped (exit ${code}, ${units} frames) ${errTail.trim()}`);
+         // GPU scaling didn't work on this system: try again with CPU scaling
+-        if (current === me && units === 0 && o.scaler === "vulkan") {
++        if (current === me && units === 0 && o.scaler === "vulkan" && !o.restarted) {
+             current = null;
+             console.log("[FrameCord] hw-encode retrying with CPU scaling");
+             return start(target, { ...o, scaler: "cpu" });
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 6c7618c..089ef9d 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -26,6 +26,8 @@ export interface HwEncodeOptions {
+     scaler?: "vulkan" | "cpu";
+     /** the renderer's id for this stream; events carry it and a stop for another id is ignored */
+     streamId?: string;
++    /** this process already replaces one that stopped delivering (frameEncoder.ts) */
++    restarted?: boolean;
+ }
+ 
+ export interface AccessUnit {
+@@ -83,7 +85,10 @@ export function encoderPadding(width: number, height: number) {
+     return { width: w, height: h, cropRight: w - width, cropBottom: h - height };
+ }
+ 
+-/** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
++/**
++ * Roughly what Discord itself allows for a stream of this size (see screenShareFixes): 0.08 bits
++ * per pixel and frame, which is 5 Mbit/s for 1080p30 and 2.5 for 720p30 (the floor).
++ */
+ export function streamBitrate(width: number, height: number, fps: number) {
+     return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
+ }
+@@ -94,7 +99,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         ? env.FRAME_CORD_HWENC_INPUT.split(" ").filter(Boolean)
+         : ["-f", "v4l2", "-framerate", String(o.fps), "-i", device];
+     // The SteamVR camera sends 1080p at the headset's refresh rate (72 fps) whatever we ask,
+-    // and the encoder hangs on 1080p, so drop frames first, then shrink.
++    // so drop frames first, then shrink.
+     const vulkan = (o.scaler ?? "vulkan") === "vulkan";
+     const pad = encoderPadding(o.width, o.height);
+     const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
+@@ -135,9 +140,11 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         "-bf",
+         "0",
+         ...(env.FRAME_CORD_HWENC_EXTRA ? env.FRAME_CORD_HWENC_EXTRA.split(" ").filter(Boolean) : []),
+-        // SPS/PPS before every keyframe, and an access unit delimiter to split frames on
++        // SPS/PPS before every keyframe, and an access unit delimiter to split frames on.
++        // More than 720p30 needs H.264 level 4.0 in the header, whatever the encoder wrote there.
+         "-bsf:v",
+         "dump_extra=freq=keyframe,h264_metadata=aud=insert" +
++            (o.width * o.height > 1280 * 720 ? ":level=4" : "") +
+             (padded ? `:crop_right=${pad.cropRight}:crop_bottom=${pad.cropBottom}` : "") +
+             (env.FRAME_CORD_HWENC_VF
+                 ? ""
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index d8aa1d9..88b2ff5 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -33,8 +33,11 @@ import type { Dispatch, SetStateAction } from "react";
+ import {
+     clampQuality,
+     defaultQuality,
++    hd,
++    HEADSET_ID,
+     isFrame,
+     isHeadsetSource,
++    offers1080,
+     streamFps,
+     streamResolutionLabels,
+     streamResolutions
+@@ -44,16 +47,8 @@ import { isLinux, isWindows } from "renderer/utils";
+ 
+ import { SimpleErrorBoundary } from "./SimpleErrorBoundary";
+ 
+-// Frame Cord: on the Steam Frame only what it can stream without the game lagging; Vesktop's options elsewhere
+-const StreamResolutions = streamResolutions();
+-const StreamResolutionLabels = streamResolutionLabels();
+-const StreamFps = streamFps();
+-
+ const cl = classNameFactory("vcd-screen-picker-");
+ 
+-export type StreamResolution = ReturnType<typeof streamResolutions>[number];
+-export type StreamFps = ReturnType<typeof streamFps>[number];
+-
+ type SpecialSource = "None" | "Entire System";
+ 
+ type AudioSource = SpecialSource | Node;
+@@ -337,6 +332,15 @@ function StreamSettingsUi({
+ }) {
+     const Settings = useSettings();
+     const qualitySettings = State.store.screenshareQuality!;
++    // Frame Cord: on the Steam Frame only what it can stream without the game lagging, 1080p only for
++    // the headset view with a hardware encoder and an account that may; Vesktop's options elsewhere.
++    // A stored 1080p that cannot be used now is shown as 720p and stays stored.
++    const hdOffered = source.id === HEADSET_ID && offers1080();
++    const resolutions = streamResolutions(isFrame(), hdOffered);
++    const shown =
++        isFrame() && qualitySettings.resolution === "1080" && !hdOffered
++            ? { resolution: "720", frameRate: qualitySettings.frameRate }
++            : qualitySettings;
+ 
+     const [thumb] = useAwaiter(
+         () =>
+@@ -372,7 +376,7 @@ function StreamSettingsUi({
+             </Card>
+ 
+             <Heading tag="h4" className={Margins.bottom8}>
+-                Stream Settings
++                Stream settings
+             </Heading>
+ 
+             <Card className={cl("card")}>
+@@ -382,42 +386,61 @@ function StreamSettingsUi({
+                             Resolution
+                         </Heading>
+                         <OptionRadio
+-                            options={StreamResolutions}
+-                            labels={StreamResolutionLabels}
+-                            settings={qualitySettings}
++                            options={resolutions}
++                            labels={streamResolutionLabels(isFrame(), hdOffered)}
++                            settings={shown}
+                             settingsKey="resolution"
+-                            onChange={value => (qualitySettings.resolution = value)}
++                            onChange={value => {
++                                qualitySettings.resolution = value;
++                                if (isFrame() && value === "1080") qualitySettings.frameRate = "30";
++                            }}
+                         />
+                     </section>
+ 
+                     <section className={cl("quality-section")}>
+                         <Heading tag="h5" className={Margins.bottom8}>
+-                            Frame Rate
++                            Frame rate
+                         </Heading>
+                         <OptionRadio
+-                            options={StreamFps}
+-                            settings={qualitySettings}
++                            options={streamFps(isFrame(), shown.resolution)}
++                            settings={shown}
+                             settingsKey="frameRate"
+-                            onChange={value => (qualitySettings.frameRate = value)}
++                            onChange={value => {
++                                // 60 fps means 720p, also while a stored 1080p is shown as that
++                                if (isFrame() && value === "60" && qualitySettings.resolution === "1080") {
++                                    qualitySettings.resolution = "720";
++                                }
++                                qualitySettings.frameRate = value;
++                            }}
+                         />
+                     </section>
+                 </div>
++                {hdOffered && shown.resolution === "1080" && (
++                    <Paragraph className={Margins.bottom8}>
++                        1080p is a test. At 30 fps it needs about twice the upload of 720p.
++                    </Paragraph>
++                )}
++                {isFrame() && hd.failed && source.id === HEADSET_ID && (
++                    <Paragraph className={Margins.bottom8}>
++                        1080p gave no picture. It is offered again after a restart of Frame Cord.
++                    </Paragraph>
++                )}
+                 <div className={cl("quality")}>
+                     <section className={cl("quality-section")}>
+                         <Heading tag="h5" className={Margins.bottom8}>
+-                            Content Type
++                            Content type
+                         </Heading>
+                         <div>
+                             <OptionRadio
+                                 options={["motion", "detail"]}
+-                                labels={["Prefer Smoothness", "Prefer Clarity"]}
++                                labels={["Prefer smoothness", "Prefer clarity"]}
+                                 settings={settings}
+                                 settingsKey="contentHint"
+                                 onChange={option => setSettings(s => ({ ...s, contentHint: option }))}
+                             />
+ 
+                             <Paragraph className={Margins.top8}>
+-                                Choosing "Prefer Clarity" will result in a significantly lower framerate in exchange for
++                                Choosing "Prefer clarity" will result in a significantly lower framerate in exchange for
+                                 a much sharper and clearer image.
+                             </Paragraph>
+                         </div>
+@@ -708,7 +731,7 @@ function ModalComponent({
+     if (isFrame()) {
+         // settings saved by older versions may hold options we no longer offer
+         const { resolution, frameRate } = vesktopState.screenshareQuality;
+-        const q = clampQuality(Number(resolution), Number(frameRate));
++        const q = clampQuality(Number(resolution), Number(frameRate), true, true);
+         if (String(q.resolution) !== resolution || String(q.frameRate) !== frameRate) {
+             vesktopState.screenshareQuality = { resolution: String(q.resolution), frameRate: String(q.frameRate) };
+         }
+@@ -728,7 +751,7 @@ function ModalComponent({
+         <Modal
+             {...modalProps}
+             size="lg"
+-            title="Screen Share Picker"
++            title="Go Live"
+             actions={[
+                 {
+                     text: showGoBack ? "Back" : "Cancel",
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index db87183..c149dca 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -13,14 +13,19 @@ import { Logger } from "@vencord/types/utils";
+ import { openScreenSharePicker } from "renderer/components/ScreenSharePicker";
+ import { isLinux } from "renderer/utils";
+ 
+-import { hardwareEncodingAvailable, startHardwareStream } from "./hwStream";
+-import { HEADSET_SOURCE_PREFIX } from "./sources";
++import { hardwareEncodingAvailable, SOFTWARE_NOTICE, startHardwareStream } from "./hwStream";
++import { hd, HEADSET_ID, HEADSET_SOURCE_PREFIX, isFrame, offers1080 } from "./sources";
++import { frameToast } from "./toast";
++
++export { HEADSET_ID };
+ 
+ const logger = new Logger("FrameCordHeadsetView");
+ 
+-export const HEADSET_ID = HEADSET_SOURCE_PREFIX + "headset";
+ const DESKTOP_ID = HEADSET_SOURCE_PREFIX + "desktop";
+ const CAMERA_LABEL = /steamvr/i;
++/** How long 1080p may take to give its first picture, the encoder's own retry included. */
++const HD_FIRST_FRAME_MS = 10_000;
++export const HD_FAILED_NOTICE = "1080p did not work. Streaming at 720p.";
+ 
+ /** Stream settings picked in the picker. resolution is the height; 0 means the source size. */
+ export interface StreamQuality {
+@@ -103,14 +108,40 @@ async function snapshot(stream: MediaStream) {
+     }
+ }
+ 
++/** 1080p30 on the hardware encoder, or null when it gives no picture: then 720p, and not again in this run. */
++async function startHd(camera: MediaDeviceInfo, firstFrameTimeoutMs: number) {
++    try {
++        const stream = await startHardwareStream({
++            width: 1920,
++            height: 1080,
++            fps: 30,
++            cameraDeviceId: camera.deviceId,
++            firstFrameTimeoutMs
++        });
++        hd.live = true;
++        return stream;
++    } catch (e) {
++        logger.error("No picture at 1080p, using 720p", e);
++        hd.failed = true;
++        frameToast(HD_FAILED_NOTICE);
++        return null;
++    }
++}
++
+ /**
+  * Shows the picker with the headset view. Returns a stream for the headset view, or null
+  * when there is no headset camera or the user picked the normal desktop capture.
+- * Throws when the user closes the picker. getQuality is read after the pick.
++ * Throws when the user closes the picker. getQuality is read after the pick; it is told
++ * whether 1080p may be used.
+  */
+-export async function getHeadsetDisplayMedia(getQuality: () => StreamQuality): Promise<MediaStream | null> {
++export async function getHeadsetDisplayMedia(
++    getQuality: (allow1080?: boolean) => StreamQuality,
++    hdFirstFrameMs = HD_FIRST_FRAME_MS
++): Promise<MediaStream | null> {
+     const camera = await findHeadsetCamera();
+     if (!camera) return null;
++    // the picker offers 1080p only with a hardware encoder
++    hd.hardware = isFrame() && (await hardwareEncodingAvailable());
+ 
+     let preview: MediaStream | null = null;
+     try {
+@@ -145,7 +176,15 @@ export async function getHeadsetDisplayMedia(getQuality: () => StreamQuality): P
+         return null;
+     }
+ 
+-    const quality = getQuality();
++    let quality = getQuality(offers1080());
++    if (quality.resolution > 720 && isFrame()) {
++        const stream = await startHd(camera, hdFirstFrameMs);
++        if (stream) {
++            console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, encoder: "hardware" })}`);
++            return stream;
++        }
++        quality = getQuality(false);
++    }
+ 
+     // Preferred: the Frame's hardware encoder (a fraction of the CPU the software encoder needs)
+     if (quality.resolution > 0 && (await hardwareEncodingAvailable())) {
+@@ -178,6 +217,7 @@ export async function getHeadsetDisplayMedia(getQuality: () => StreamQuality): P
+         }
+     }
+ 
++    if (isFrame()) frameToast(SOFTWARE_NOTICE);
+     const track = stream.getVideoTracks()[0];
+     track.contentHint = pick.contentHint || "motion";
+     console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, settings: track.getSettings?.() })}`);
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 0aa6b97..c74ac69 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -12,6 +12,7 @@
+ // placeholder is fed from the headset camera instead, i.e. the normal software path.
+ 
+ import { getConnections } from "./streamStats";
++import { frameToast } from "./toast";
+ 
+ declare const MediaStreamTrackGenerator: new (init: { kind: "video" }) => MediaStreamTrack & {
+     writable: WritableStream<VideoFrame>;
+@@ -23,6 +24,25 @@ declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack })
+ /** Size of the placeholder frames Chromium sees; the real size only goes to the hardware encoder. */
+ export const PLACEHOLDER_SIZE = { width: 128, height: 72 };
+ 
++/** Said once when a headset stream has to run without the hardware encoder. */
++export const SOFTWARE_NOTICE = "Streaming without the hardware encoder. Games may stutter.";
++
++const sentSizes = new WeakMap<MediaStreamTrack, { width: number; height: number }>();
++/** Size of the hardware-encoded picture behind a placeholder track (the track itself is 128x72). */
++export const hardwareSize = (track: MediaStreamTrack) => sentSizes.get(track);
++
++const fallbackListeners = new Set<(track: MediaStreamTrack) => void>();
++/** Called when a running stream has changed over to the camera (software encoding). */
++export function onSoftwareFallback(listener: (track: MediaStreamTrack) => void) {
++    fallbackListeners.add(listener);
++    return () => void fallbackListeners.delete(listener);
++}
++
++/** After a gap this long in the encoder's output (a restart), swapping gets its full time again. */
++const ENCODER_GAP_MS = 1500;
++/** The camera fallback is never larger than this: 1080p in software would stall the game. */
++const MAX_SOFTWARE_HEIGHT = 720;
++
+ /** How far the placeholder track may fall behind before frames are skipped. */
+ export const MAX_QUEUED_PLACEHOLDERS = 8;
+ 
+@@ -119,6 +139,8 @@ export interface HwStreamOptions {
+     stallMs?: number;
+     /** For tests: how to look up the track's outbound stream. */
+     find?: typeof findOutbound;
++    /** Only return once the encoder has delivered a picture; throw when none came after this long. */
++    firstFrameTimeoutMs?: number;
+ }
+ 
+ export async function hardwareEncodingAvailable() {
+@@ -163,6 +185,9 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     let lastEncoded = 0;
+     let lastEncodedAt = 0;
+     const swapCounts = new WeakMap<Worker, number>();
++    /** set while firstFrameTimeoutMs is waited for */
++    let firstFrame: ((got: boolean) => void) | null = null;
++    sentSizes.set(generator, { width, height });
+ 
+     const writeBlank = () => {
+         // the sink is behind: skip this frame instead of queueing up
+@@ -184,6 +209,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     /** Everything this stream registered, so a failed or finished stream leaves nothing behind. */
+     const release = () => {
+         mode = "stopped";
++        sentSizes.delete(generator);
+         unsubscribe();
+         workerListeners.delete(onWorker);
+         if (monitor) clearTimeout(monitor);
+@@ -196,11 +222,14 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         log(`falling back to software encoding: ${reason}`, extra);
+         mode = "fallback";
+         stopHardware();
++        sentSizes.delete(generator);
++        frameToast(SOFTWARE_NOTICE);
++        const cameraHeight = Math.min(height, MAX_SOFTWARE_HEIGHT);
+         try {
+             fallbackCamera = await navigator.mediaDevices.getUserMedia({
+                 video: {
+                     deviceId: { exact: o.cameraDeviceId },
+-                    height: { ideal: height, max: height },
++                    height: { ideal: cameraHeight, max: cameraHeight },
+                     frameRate: { ideal: fps, max: fps },
+                     resizeMode: "crop-and-scale"
+                 } as MediaTrackConstraints
+@@ -209,6 +238,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+             const reader = new MediaStreamTrackProcessor({
+                 track: fallbackCamera.getVideoTracks()[0]
+             }).readable.getReader();
++            let first = true;
+             for (;;) {
+                 const { value, done } = await reader.read();
+                 if (done || mode !== "fallback") {
+@@ -216,6 +246,9 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+                     break;
+                 }
+                 await writer.write(value).catch(() => value.close());
++                // the track has its new size now
++                if (first) fallbackListeners.forEach(l => l(generator));
++                first = false;
+             }
+         } catch (e) {
+             log("fallback camera failed, ending the stream", String(e));
+@@ -255,6 +288,8 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         id,
+         (data, key) => {
+             if (mode === "fallback" || mode === "stopped") return;
++            firstFrame?.(true);
++            if (Date.now() - lastAuAt > ENCODER_GAP_MS) lastSwapAt = Math.max(lastSwapAt, Date.now());
+             lastAuAt = Date.now();
+             // the unit goes to the worker first, so it is queued when the placeholder arrives
+             if (ssrc != null) broadcast({ frameCordAu: data, key, id });
+@@ -262,22 +297,43 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         },
+         (code, stderr) => {
+             if (mode === "stopped") return;
++            if (firstFrame) return firstFrame(false);
+             fallBack(`encoder stopped (exit ${code})`, stderr.slice(-400));
+         }
+     );
+ 
++    // waits from before the start: the first unit may arrive before start() answers
++    let settle: (got: boolean) => void = () => {};
++    const pictured = new Promise<boolean>(resolve => (settle = resolve));
++    if (o.firstFrameTimeoutMs !== undefined) {
++        firstFrame = got => {
++            firstFrame = null;
++            settle(got);
++        };
++    }
++
++    /** Nothing of a stream that did not start may stay registered. */
++    const abandon = (why: string) => {
++        firstFrame = null;
++        release();
++        VesktopNative.frameEncoder.stop(id).catch(() => {});
++        stopGenerator();
++        return new Error(why);
++    };
++
+     let ok = false;
+     try {
+         ok = await VesktopNative.frameEncoder.start({ width, height, fps, streamId: id });
+     } catch (e) {
+         log("hardware encoder start failed", String(e));
+     }
+-    if (!ok) {
+-        // nothing of this stream may stay registered
+-        release();
+-        VesktopNative.frameEncoder.stop(id).catch(() => {});
+-        stopGenerator();
+-        throw new Error("hardware encoder did not start");
++    if (!ok) throw abandon("hardware encoder did not start");
++
++    if (o.firstFrameTimeoutMs !== undefined) {
++        const timer = setTimeout(() => firstFrame?.(false), o.firstFrameTimeoutMs);
++        const got = await pictured;
++        clearTimeout(timer);
++        if (!got) throw abandon("hardware encoder gave no picture");
+     }
+ 
+     // Learn the SSRC of our track once Discord has added it to a connection, then keep
+diff --git a/src/renderer/frame/power.ts b/src/renderer/frame/power.ts
+index 484f9ab..8c963ef 100644
+--- a/src/renderer/frame/power.ts
++++ b/src/renderer/frame/power.ts
+@@ -9,6 +9,7 @@
+ // This only adds a stylesheet; it never touches calls or streams.
+ 
+ import { isFrame } from "./sources";
++import { frameToast } from "./toast";
+ 
+ export const LITE_STYLE_ID = "frame-cord-lite";
+ 
+@@ -51,11 +52,7 @@ function apply(profile: "full" | "lite", toast: boolean) {
+         console.error("[FrameCord] power: could not apply the Lite style", e); // never break startup
+     }
+     if (!changed || !toast) return;
+-    try {
+-        (globalThis as any).Vencord?.Webpack?.Common?.showToast?.(
+-            profile === "lite" ? "Frame Cord: Lite mode (on battery)" : "Frame Cord: Full mode"
+-        );
+-    } catch {}
++    frameToast(profile === "lite" ? "Frame Cord: Lite mode (on battery)" : "Frame Cord: Full mode");
+ }
+ 
+ if (isFrame()) {
+diff --git a/src/renderer/frame/sources.ts b/src/renderer/frame/sources.ts
+index e4221ef..3be491f 100644
+--- a/src/renderer/frame/sources.ts
++++ b/src/renderer/frame/sources.ts
+@@ -6,6 +6,8 @@
+ 
+ /** Ids of the screen share sources Frame Cord adds to the picker. */
+ export const HEADSET_SOURCE_PREFIX = "framecord:";
++/** The headset view itself: the only source the hardware encoder takes. */
++export const HEADSET_ID = HEADSET_SOURCE_PREFIX + "headset";
+ 
+ export const isHeadsetSource = (id: string | undefined) => !!id?.startsWith(HEADSET_SOURCE_PREFIX);
+ 
+@@ -19,47 +21,87 @@ export function isFrame(): boolean {
+ }
+ 
+ /**
+- * Go Live options offered on the Frame. The hardware encoder hung on 1080p input and 15 fps is
+- * unwatchable, so only these are offered and anything else is clamped to them.
+- * 720p is the default: the camera always sends 1080p and the bitrate at 30 fps is the same,
++ * Go Live options offered on the Frame. 15 fps is unwatchable, so only these are offered and
++ * anything else is clamped to them. 1080p30 is offered on top of them when offers1080() says so.
++ * 720p30 is the default: the camera always sends 1080p and the bitrate at 30 fps is the same,
+  * so 480p saves next to nothing (docs/PERFORMANCE.md).
+  */
+ export const FRAME_RESOLUTIONS = ["480", "720"] as const;
+ export const FRAME_FPS = ["30", "60"] as const;
+ export const DEFAULT_QUALITY = { resolution: "720", frameRate: "30" } as const;
+ 
++/**
++ * Discord's premiumType of the accounts that may stream 1080p: 2 is Nitro, 1 the old Nitro Classic.
++ * 3 (Nitro Basic) is left out: Discord's own pages do not agree on whether it may, and then we
++ * do not offer it. Anything unknown counts as not allowed.
++ */
++export const PREMIUM_TYPES_WITH_1080: readonly number[] = [1, 2];
++
++export function accountAllows1080(): boolean {
++    try {
++        const user = (globalThis as any).Vencord?.Webpack?.Common?.UserStore?.getCurrentUser?.();
++        return PREMIUM_TYPES_WITH_1080.includes(user?.premiumType);
++    } catch {
++        return false;
++    }
++}
++
++/** What this run knows about 1080p. Only the headset view through the hardware encoder can do it. */
++export const hd = {
++    /** the hardware encoder is there */
++    hardware: false,
++    /** it gave no picture at 1080p: not offered again until Frame Cord restarts */
++    failed: false,
++    /** the stream being started or running is a 1080p hardware stream */
++    live: false
++};
++
++export const offers1080 = (frame = isFrame()) => frame && hd.hardware && !hd.failed && accountAllows1080();
++
+ /** Vesktop's own options and default, used off the Frame. */
+ export const VESKTOP_RESOLUTIONS = ["480", "720", "1080", "1440", "2160", "0"] as const;
+ export const VESKTOP_RESOLUTION_LABELS = ["480", "720", "1080", "1440", "2160", "Source"];
+ export const VESKTOP_FPS = ["15", "30", "60"] as const;
+ export const VESKTOP_DEFAULT_QUALITY = { resolution: "720", frameRate: "30" } as const;
+ 
+-export const streamResolutions = (frame = isFrame()) => (frame ? FRAME_RESOLUTIONS : VESKTOP_RESOLUTIONS);
+-export const streamResolutionLabels = (frame = isFrame()) => (frame ? ["480", "720"] : VESKTOP_RESOLUTION_LABELS);
+-export const streamFps = (frame = isFrame()) => (frame ? FRAME_FPS : VESKTOP_FPS);
++export const streamResolutions = (frame = isFrame(), with1080 = false): readonly string[] =>
++    !frame ? VESKTOP_RESOLUTIONS : with1080 ? [...FRAME_RESOLUTIONS, "1080"] : FRAME_RESOLUTIONS;
++export const streamResolutionLabels = (frame = isFrame(), with1080 = false) =>
++    frame
++        ? streamResolutions(true, with1080).map(r => (r === "1080" ? "1080p (test)" : `${r}p`))
++        : VESKTOP_RESOLUTION_LABELS;
++/** 1080p goes at 30 fps only. */
++export const streamFps = (frame = isFrame(), resolution?: string): readonly string[] =>
++    !frame ? VESKTOP_FPS : resolution === "1080" ? ["30"] : FRAME_FPS;
+ export const defaultQuality = (frame = isFrame()) => (frame ? DEFAULT_QUALITY : VESKTOP_DEFAULT_QUALITY);
+ 
+ /**
+- * Opening the picker stores the default as if it had been chosen, so the new default would only
+- * reach new users. Move the old default (480p30) to 720p once; a 480p picked after that stays, and
+- * so does 480p60, which somebody chose by hand.
++ * frame.26 puts everybody on the Frame on 720p30 once, whatever was stored: opening the picker
++ * stored defaults as if they had been chosen, and 60 fps stayed for some. What is picked
++ * afterwards stays.
++ *
++ * Returns the state to store, or null when there is nothing to do. Quality and mark come in one
++ * object, so that one write holds both and nothing can happen between them. frameDefault720 is
++ * frame.25's mark: set too, so that going back to that version moves nothing.
+  */
+-export function moveOldDefault(
+-    state: { screenshareQuality?: { resolution: string; frameRate: string }; frameDefault720?: boolean },
+-    frame = isFrame()
+-) {
+-    if (!frame || state.frameDefault720) return;
+-    state.frameDefault720 = true;
+-    const q = state.screenshareQuality;
+-    if (q?.resolution === "480" && q.frameRate === "30") state.screenshareQuality = { ...DEFAULT_QUALITY };
++export function resetQualityOnce<T extends QualityState>(state: T, frame = isFrame()): T | null {
++    if (!frame || state.frameQuality720p30) return null;
++    return { ...state, screenshareQuality: { ...DEFAULT_QUALITY }, frameDefault720: true, frameQuality720p30: true };
++}
++
++export interface QualityState {
++    screenshareQuality?: { resolution: string; frameRate: string };
++    frameDefault720?: boolean;
++    frameQuality720p30?: boolean;
+ }
+ 
+ /**
+- * Clamp any resolution (height, 0 = source) and frame rate to the Frame's options.
+- * Off the Frame nothing is clamped (Vesktop's behaviour).
++ * Clamp any resolution (height, 0 = source) and frame rate to the Frame's options. 1080p30 only
++ * stays when allow1080 says so (see offers1080). Off the Frame nothing is clamped (Vesktop's behaviour).
+  */
+-export function clampQuality(resolution: number, frameRate: number, frame = isFrame()) {
++export function clampQuality(resolution: number, frameRate: number, frame = isFrame(), allow1080 = false) {
+     if (!frame) return { resolution, frameRate };
++    if (allow1080 && resolution >= 1080) return { resolution: 1080, frameRate: 30 };
+     const res = !resolution || resolution > 600 ? 720 : 480;
+     const fps = frameRate > 45 ? 60 : 30;
+     return { resolution: res, frameRate: fps };
+diff --git a/src/renderer/frame/toast.ts b/src/renderer/frame/toast.ts
+new file mode 100644
+index 0000000..e4ff500
+--- /dev/null
++++ b/src/renderer/frame/toast.ts
+@@ -0,0 +1,12 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++/** A short Discord toast through Vencord, if it is there. Never throws. */
++export function frameToast(text: string) {
++    try {
++        (globalThis as any).Vencord?.Webpack?.Common?.showToast?.({ text });
++    } catch {}
++}
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index 34e8bbd..df9312c 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -9,7 +9,8 @@ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+-import { clampQuality, defaultQuality, isFrame, moveOldDefault } from "renderer/frame/sources";
++import { hardwareSize, onSoftwareFallback } from "renderer/frame/hwStream";
++import { clampQuality, defaultQuality, hd, isFrame, resetQualityOnce } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+@@ -20,15 +21,20 @@ const logger = new Logger("VesktopStreamFixes");
+ 
+ const PRESET_CUSTOM = 3;
+ 
+-moveOldDefault(State.store);
++// Frame Cord: everybody starts from 720p30 once, in one write (see resetQualityOnce)
++const reset = resetQualityOnce(State.plain);
++if (reset) State.setData(reset);
+ 
+ // resolution 0 means source resolution
+-function getStreamQuality() {
++function getStreamQuality(allow1080 = hd.live) {
+     const { resolution = defaultQuality().resolution, frameRate = defaultQuality().frameRate } =
+         State.store.screenshareQuality ?? {};
+-    return clampQuality(Number(resolution), Number(frameRate));
++    return clampQuality(Number(resolution), Number(frameRate), isFrame(), allow1080);
+ }
+ 
++// the connection each stream track was last applied to, to apply again when the stream changes over
++const appliedTo = new WeakMap<MediaStreamTrack, any>();
++
+ function getTrackConstraints(resolution: number, frameRate: number): MediaTrackConstraints {
+     const constraints: MediaTrackConstraints = { frameRate: { ideal: frameRate, max: frameRate } };
+     if (resolution) {
+@@ -51,7 +57,16 @@ function applyStreamQuality(conn: any, track: MediaStreamTrack) {
+     const width = settings.width ?? Math.round((resolution * 16) / 9);
+     const height = settings.height ?? resolution;
+     const size = { width, height, framerate: frameRate };
+-    const bitrateMax = getMaxBitrate(width, height, frameRate);
++    // Frame Cord: the hardware encoder's picture, not the tiny placeholder, sets how much may be
++    // sent: at least a fifth on top of the encoder's own rate, for keyframes and packet headers.
++    const sent = hardwareSize(track);
++    const bitrateMax = sent
++        ? Math.max(
++              getMaxBitrate(sent.width, sent.height, frameRate),
++              Math.round(sent.width * sent.height * frameRate * 0.08 * 1.2)
++          )
++        : getMaxBitrate(width, height, frameRate);
++    appliedTo.set(track, conn);
+ 
+     conn.videoQualityManager.setGoliveQuality({ capture: size, encode: size, bitrateMax });
+ 
+@@ -153,8 +168,9 @@ addPatch({
+         try {
+             if (!quality) return;
+ 
+-            // Discord's own stream menu offers more; keep to the Frame's options
+-            quality = clampQuality(quality.resolution, quality.frameRate);
++            // Discord's own stream menu offers more; keep to the Frame's options (a running
++            // stream's encoder keeps its size, so 1080p only where it already is)
++            quality = clampQuality(quality.resolution, quality.frameRate, isFrame(), hd.live);
+             State.store.screenshareQuality = {
+                 resolution: String(quality.resolution),
+                 frameRate: String(quality.frameRate)
+@@ -196,12 +212,25 @@ async function getVirtmic() {
+ if (isFrame()) {
+     installStreamStats();
+     installCameraOnDemand();
++    // a hardware stream changed over to the camera: that is 720p at most, tell Discord
++    onSoftwareFallback(track => {
++        hd.live = false;
++        const conn = appliedTo.get(track);
++        if (!conn) return;
++        try {
++            applyStreamQuality(conn, track);
++            conn.updateVideoQuality();
++        } catch (e) {
++            logger.error("Failed to apply the quality after the fallback", e);
++        }
++    });
+ }
+ 
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+ navigator.mediaDevices.getDisplayMedia = async function (opts) {
+     // our picker runs while this is pending, so the quality is final once it resolves
+     // Frame Cord: offer the SteamVR headset view first, fall back to normal capture
++    hd.live = false;
+     const stream = (await getHeadsetDisplayMedia(getStreamQuality)) ?? (await originalGetDisplayMedia.call(this, opts));
+     const { resolution, frameRate } = getStreamQuality();
+     const track = stream.getVideoTracks()[0];
+diff --git a/src/renderer/settings.ts b/src/renderer/settings.ts
+index cff47d0..5cfd17d 100644
+--- a/src/renderer/settings.ts
++++ b/src/renderer/settings.ts
+@@ -39,8 +39,9 @@ interface TState {
+         resolution: string;
+         frameRate: string;
+     };
+-    /** Frame Cord: the old 480p default was moved to 720p (see moveOldDefault) */
++    /** Frame Cord: marks of frame.25 and of the one-time move to 720p30 (see resetQualityOnce) */
+     frameDefault720?: boolean;
++    frameQuality720p30?: boolean;
+ }
+ 
+ const stateKey = "VesktopState";

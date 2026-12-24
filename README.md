@@ -40,19 +40,22 @@ New versions install by themselves and are used from the next start. From 0.26.0
 
 ## Go Live with your game
 
-In a voice channel, press **Go Live** (screen share) and pick **Headset view**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, which costs far less CPU than encoding in software. Choose **720p at 30 fps**: that is the setting we tested on a headset.
+In a voice channel, press **Go Live** (screen share) and pick **Headset view**. That is what you see in the headset. Frame Cord encodes it with the Frame's hardware video encoder, which costs far less CPU than encoding in software. It starts at **720p and 30 fps**, the setting we tested on a headset.
+
+With Nitro, the picker also offers **1080p (test)** at 30 fps. It has not been tried on a headset yet. If it gives no picture, Frame Cord streams at 720p and says so. If a stream has to run without the hardware encoder, Frame Cord says that too, because games may stutter.
 
 ## What works today
 
 | Feature | State |
 | --- | --- |
 | Voice chat, mic, speakers, camera | Tested on a Frame |
-| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p and 60 fps are not tested |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p, 60 fps and 1080p are not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates in the background | Tested on a Frame |
 | Update notice and button in the app (from 0.26.0) | Covered by automated tests, not tried on a Frame |
 | Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
+| Frame Cord's own launch screen and settings page | Covered by automated tests, not seen on a Frame yet |
 | Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
 | Discord as a SteamVR dashboard tab | Experimental, off by default (`FRAME_CORD_OVERLAY=1`) |
 

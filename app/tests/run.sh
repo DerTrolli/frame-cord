@@ -10,11 +10,13 @@
 # 6. firstlaunch.mjs  the Frame Cord first-launch screen (static/views/first-launch.html) in Playwright Chromium
 # 7. update/     the update button: core.mjs (version order, installer output, states, timer, clicks, calls, notice),
 #                e2e.mjs (the real main module, preload and UI in Electron under xvfb, fake installer and launcher)
+# 8. screens.mjs  settings page, Go Live picker, launch screen and About from the real files, in Playwright Chromium
+# 9. launch.mjs   the launch screen in the real main process (Electron under xvfb, a local stand-in for discord.com); needs openssl
 # Only run one part with PARTS="unit e2e" etc.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: run.sh <patched vesktop source dir>}" && pwd)
-parts=${PARTS:-"headset unit e2e probe overlay firstlaunch update"}
+parts=${PARTS:-"headset unit e2e probe overlay firstlaunch update screens launch"}
 # these confuse Electron / the Node test processes
 unset NODE_OPTIONS
 rc=0
@@ -33,6 +35,8 @@ for p in $parts; do
             node "$here/update/e2e.mjs" "$src" 2>&1 | grep -v -E 'dbus|ERROR:'
             [ "${PIPESTATUS[0]}" -eq 0 ] && [ "$u" -eq 0 ]
             ;;
+        screens) node "$here/screens.mjs" "$src" ;;
+        launch) node "$here/launch.mjs" "$src" ;;
         *) echo "unknown part $p"; false ;;
     esac || rc=1
 done

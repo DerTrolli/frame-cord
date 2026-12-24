@@ -102,7 +102,8 @@ On TERM, INT or HUP the app quits the normal way (patch 0030), so the camera res
 On the Steam Frame, Chromium can only capture the flat gamescope desktop, never the VR game. SteamVR publishes the headset view as a V4L2 camera named "SteamVR" (`steamvr-v4l2cam`, usually `/dev/video99`). Frame Cord offers that camera as a screen share source.
 
 - `src/renderer/frame/headsetView.ts` opens the Go Live picker with two entries: "Headset view" and "Flat desktop windows...". The picker thumbnail is a snapshot from a small preview (360 p, up to 15 fps). The preview is stopped before the picker opens, and the camera is reopened at the chosen size and frame rate.
-- Go Live options are trimmed for the Frame: 480p or 720p, 30 or 60 fps, default 720p 30. Why: [PERFORMANCE.md](PERFORMANCE.md). The picker stores the default as if it had been chosen, so the old 480p30 default is moved to 720p once (`moveOldDefault` in `src/renderer/frame/sources.ts`, patch 0038); a 480p picked later stays.
+- Go Live options are trimmed for the Frame: 480p or 720p, 30 or 60 fps, default 720p 30. Why: [PERFORMANCE.md](PERFORMANCE.md). Once, with frame.26, everybody is put on 720p 30, whatever was stored (`resetQualityOnce` in `src/renderer/frame/sources.ts`); what is picked afterwards stays.
+- **1080p (test)**, at 30 fps only, is offered for the headset view when there is a hardware encoder and Discord's `premiumType` of the account is Nitro (2) or Nitro Classic (1). Anything else, Nitro Basic and an unknown value included, means not offered. If the encoder gives no picture within 10 s, the stream starts on the hardware encoder at 720p, a toast says so, and 1080p is not offered again until Frame Cord restarts. The camera fallback is never larger than 720p.
 - Game audio comes from Vesktop's own venmic app-audio picker in the same dialog.
 - In gamescope, the source list for the flat desktop only has windows, because capturing the whole gamescope screen crashes Chromium.
 - Outside the app, `tools/golive.py` is a bridge for plain Vesktop over the DevTools protocol. It is kept as a fallback and can crop to one eye (`FC_EYE=left|right|full` in `tools/try-vesktop.sh`).
@@ -111,7 +112,7 @@ On the Steam Frame, Chromium can only capture the flat gamescope desktop, never 
 
 Chromium only has software encoders here, and OpenH264 costs a full CPU core. So the Frame's own encoder does the work. The pieces:
 
-1. Main process (`src/main/frameEncoder.ts`, helpers in `frameEncoderCore.ts`): runs ffmpeg with `h264_v4l2m2m`. Input is the SteamVR camera. The filter chain is `fps` then, by default, `hwupload,scale_vulkan,hwdownload` (GPU scaling) to NV12. Output is H.264 Annex B with an access unit delimiter before each frame and SPS/PPS before each keyframe, on stdout. A keyframe is sent every second and there are no B-frames. The camera sends 1080p at the headset rate and the encoder hangs on 1080p, so frames are dropped first, then shrunk, and padded to the encoder's 128x32 steps (the H.264 header crops the padding away). The camera sends RGB, so both scalers are told to convert with BT.709, and the header names it. Do not drop `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`: without it everything but grey gets a wrong colour.
+1. Main process (`src/main/frameEncoder.ts`, helpers in `frameEncoderCore.ts`): runs ffmpeg with `h264_v4l2m2m`. Input is the SteamVR camera. The filter chain is `fps` then, by default, `hwupload,scale_vulkan,hwdownload` (GPU scaling) to NV12. Output is H.264 Annex B with an access unit delimiter before each frame and SPS/PPS before each keyframe, on stdout. A keyframe is sent every second and there are no B-frames. The camera sends 1080p at the headset rate, so frames are dropped first, then shrunk, and padded to the encoder's 128x32 steps (the H.264 header crops the padding away; above 720p it also names level 4.0). The encoder hung on 1080p without the padding in our one try; with it, 1080p is not verified. The camera sends RGB, so both scalers are told to convert with BT.709, and the header names it. Do not drop `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`: without it everything but grey gets a wrong colour.
 2. `AnnexBSplitter` cuts the byte stream into access units at the delimiters. Each unit is sent to the renderer over IPC.
 3. Renderer (`src/renderer/frame/hwStream.ts`): Discord gets a placeholder video track, a blank 128x72 frame per access unit. Chromium encodes this tiny picture cheaply.
 4. The renderer finds the SSRC that Chromium uses for the placeholder through `getStats` (`outbound-rtp` whose `mediaSourceId` matches), and tells the worker.
@@ -124,12 +125,22 @@ Any of these switches Go Live to the normal software path (the placeholder is th
 - ffmpeg or the codec is missing, there is no SteamVR camera, or `FRAME_CORD_HWENC=0` (checked by the probe).
 - Discord is not sending H.264 (the worker reports the codec).
 - The SSRC is not found, or the worker never swaps a frame, within 8 s.
-- ffmpeg stops while streaming.
+- ffmpeg stops while streaming, or stops delivering pictures twice (below).
+
+On the Frame, a headset stream that runs in software says so once: "Streaming without the hardware encoder. Games may stutter."
 
 Inside the encoder start there are two more safeguards:
 
 - If the GPU scaling path gives no output within 6 s (`FRAME_CORD_HWENC_WATCHDOG_MS`), ffmpeg is killed. If it ends with zero frames, it is started again with CPU scaling.
+- ffmpeg can stop delivering without exiting, and viewers would keep a frozen picture. After 4 s without a frame (`FRAME_CORD_HWENC_STALL_MS`) it is killed and started once more. When that one stops or gives nothing, the stream counts as ended and the page takes the camera.
 - ffmpeg runs in its own process group, under `setpriv --pdeathsig KILL` when that works, and is killed when the app quits. Nothing outlives the app.
+
+## Frame Cord's own screens
+
+- **Launch screen** (`static/views/splash.html`, `src/main/splash.ts`): in gamescope as large as the Discord window, and it stays until Discord has something to show (`revealWhen` in `frameRevealCore.ts`, 12 s at most). After 30 s, or when the start failed, it has a Quit button.
+- **Settings page** (`src/renderer/frame/settingsPage.tsx`): on the Frame only what does something in gamescope; the file's head lists what is left out and why. Stored values are kept. Elsewhere it is Vesktop's page.
+- **About** (`static/views/about.html`): version, licences and source links. Vesktop and Vencord stay credited there.
+- Type and colours are in `static/views/frame.css`. Inter is embedded, cut down to the characters these screens use (`app/tools/subset-font.py`; a new character in a static screen needs a new cut).
 
 ## Camera on demand
 

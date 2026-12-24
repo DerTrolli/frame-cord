@@ -5,7 +5,7 @@ Run everything for the app with `app/build.sh --check`. It clones Vesktop, appli
 ## What you need
 
 - git, node >= 22, pnpm (`corepack enable`)
-- For `app/tests/run.sh`: Playwright with Chromium (`require("playwright")` must resolve, for example `npm install -g playwright@1`, `npx playwright install --with-deps chromium`, and `NODE_PATH=$(npm root -g)`), ffmpeg with libx264, xvfb (`xvfb-run`), and Electron in the tree (`app/build.sh` installs it)
+- For `app/tests/run.sh`: Playwright with Chromium (`require("playwright")` must resolve, for example `npm install -g playwright@1`, `npx playwright install --with-deps chromium`, and `NODE_PATH=$(npm root -g)`), ffmpeg with libx264, xvfb (`xvfb-run`), openssl, and Electron in the tree (`app/build.sh` installs it)
 - For the vr-probe and overlay parts: cmake, g++, python3, curl, libvulkan-dev and, to run Vulkan without a GPU, Mesa lavapipe (`mesa-vulkan-drivers`)
 - For `tests/install.test.sh`: bash, python3, curl, tar, sha256sum
 
@@ -13,19 +13,21 @@ Run everything for the app with `app/build.sh --check`. It clones Vesktop, appli
 
 ### `app/tests/run.sh <patched-source-dir>`
 
-Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Seven parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
+Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Nine parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
 
 | Part | File | What it checks |
 | --- | --- | --- |
-| `headset` | `app/tests/run.mjs`, `cases.js` | Headset view in Playwright Chromium with a fake camera: picker entries, thumbnail, preview closed before the picker, stream size and frame rate, quality options, cancel and error paths, stream stats |
+| `headset` | `app/tests/run.mjs`, `cases.js` | Headset view in Playwright Chromium with a fake camera: picker entries, thumbnail, preview closed before the picker, stream size and frame rate, quality options, cancel and error paths, stream stats, the notice for a stream in software |
+| `screens` | `app/tests/screens.mjs`, `screens/` | The real settings page, Go Live picker and stream patches with a small stand-in for Discord's React and Vencord's parts (so their look is only approximate): the one-time move to 720p 30, which settings the Frame shows, when 1080p is offered, the sending limit. The launch screen and About from the real files: every message fits, the hint after 30 s, reduced motion. `FC_SHOTS=<dir>` saves pictures |
+| `launch` | `app/tests/launch.mjs`, `launch/` | The launch screen in the real main process (built here with esbuild, run by Electron under xvfb) against a local stand-in for discord.com: size, font, no white moment, plain message when unreachable, stays until Discord is there, Quit. Needs openssl. `FC_SHOTS=<dir>` saves pictures |
 | `firstlaunch` | `app/tests/firstlaunch.mjs` | The Frame Cord welcome screen (patch 0032) in Playwright Chromium: no "Vesktop" in visible text except the credit, Vesktop's old options gone, one Rich Presence toggle off by default, fits 720x620, nothing important under 28 px, Quit sends `cancel`, Start sends `form:{}` or `richPresence` only when toggled, Trolli Tools colours and no red. `FC_SHOT=<png>` saves a screenshot |
-| `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, encoder retry and watchdog, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
-| `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder |
+| `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, encoder retry, watchdog and restart after a stall, when the launch screen makes way, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
+| `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder. Also the start at 1080p and what happens when it gives no picture |
 | `probe` | `app/tests/vr-probe.sh` | `app/vr-probe` against a mock `libopenvr_api.so`: overlay creation, events, keyboard, clean exit, `--seconds`, init failure; `fc-input-probe` with mock hands (finger curls into a fist, legacy buttons, head-relative positions, poll rate, signals, bad options); `fc-game-probe` and `tools/game-probe.py` with scripted presses and a fake SteamVR web socket (`fake-vrserver.py`): the comparison table, laser on and off, no serial numbers in the log. No headset needed. Do not run it at the same time as `overlay`: both start a stand-in process called `vrserver` and would watch each other's |
 | `overlay` | `app/tests/overlay.sh`, `app/tests/overlay/` | The SteamVR overlay phases 1 and 2. Phase 2 adds: `renderer.mjs` (focus tracking and the Discord lookups of the call bar, in plain Node with fakes, including missing and throwing Vencord internals); in `helper.mjs` the keyboard (arguments of `ShowKeyboardForOverlay`, hex characters back, closed events, `HideKeyboard`), the call bar (second overlay, 512x96 texture, pose under the dashboard against an independent calculation, headset fallback, drawn states read from a PPM dump, hover/press colours, click hit tests, drags and gaps), restart (acknowledged: no launcher; unanswered for 5 s: detached fake launcher; missing launcher) and the extended exit order; in `e2e.mjs` clicks into an input, a textarea and a contenteditable box show the keyboard with the right mode, typed characters, Backspace and Enter reach the page, blur hides it, the bar buttons run stubbed Discord actions and the new state is drawn, Restart runs a fake launcher once, and with Electron's main process blocked for 3.2 s the helper runs it itself. Phase 1 part: `core.mjs`: pure logic of `frameOverlayCore.ts` (shared memory layout, protocol, backoff, input mapping, opt-in gating). `helper.mjs`: `fc-overlay` against the mock libopenvr and lavapipe with a script playing Electron (frames, dirty rectangles, hidden/shown, input with flipped y, exit order, failure exit codes). `e2e.mjs`: real Electron (offscreen window, xvfb) + real helper + mock: textures of 1280x800 reach the helper, a scripted click (also double click) and scroll reach the page, hidden stops painting and submits, helper death restarts it, stop leaves SteamVR in the safe order. Select with `PARTS="core renderer helper e2e" app/tests/overlay.sh <dir>`; `E2E_SCREEN=1280x800x24` tries an X screen that clamps the page to 1279x799 |
 | `update` | `app/tests/update/` | The update button. `core.mjs` (plain Node): version order, strict parsing of what the installer prints, which installer is run, states, timer, double clicks, rolled back versions, the question during a call, when the notice shows, the words. `e2e.mjs`: real Electron (xvfb) with the real `frameUpdate.ts`, preload, notice and settings card; a page served under Discord's address, stand-ins for Vencord (`vencord-stub.js`), a fake installer and launcher in a throwaway `HOME`: check after the start, IPC only from the main window, one click to restart, after the call, failures, not the installed app, `FRAME_CORD_UPDATE=0`, quitting during a download. It does not run Vencord or Discord themselves |
 
-`e2e` and the `e2e.mjs` of `update` skip with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
+`e2e`, `launch` and the `e2e.mjs` of `update` skip with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
 
 ### `app/tests/smoke.sh <unpacked app dir>`
 
@@ -67,6 +69,8 @@ CI has no Steam Frame. These need a person with a headset:
 - The real `h264_v4l2m2m` encoder and Vulkan scaling, and how Discord viewers see the stream.
 - Game audio through venmic.
 - The picker and the app inside VR, and a game surviving Go Live.
+- 1080p on the real encoder, and whether Discord accepts it from a Nitro account.
+- The launch screen, the settings page and the toasts inside the real Discord and gamescope.
 - `systemctl --user` in the session and `/dev/video99` while the camera feed is stopped (camera on demand).
 - Launcher restart after a real SteamVR restart.
 - Updates and rollback from a real GitHub release.
