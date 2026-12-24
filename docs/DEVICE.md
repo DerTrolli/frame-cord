@@ -78,8 +78,10 @@ The owner does this after the release, in this order. One step at a time; stop a
 **After step 5, before you close the app:** a picture alone proves nothing. If the encoder refuses the new settings, Go Live switches to software encoding within 8 s without a word, and that picture is right too, only much heavier. So look in Konsole:
 
 ```bash
-grep -E 'streaming with the hardware encoder|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
+grep -E 'streaming with the hardware encoder|hw-encode unavailable|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
 ```
+
+**Start Frame Cord from Steam for this**, not over SSH: Steam passes on its own library paths, and that alone kept the encoder from starting on Dec 24. The launcher with the fix (v7) arrives during one start and is used from the next: start Frame Cord, wait a minute, close it, start it again. `launcher.log` must then say `started by Steam: left its library paths out`. Without that line the old launcher is still running, and the encoder result says nothing about the fix.
 
 Good: only `streaming with the hardware encoder`. Any other line means the new hardware path did not work, even if the stream looked fine.
 
@@ -159,6 +161,7 @@ Afterwards copy `/tmp/fct/game-probe-*.log` and `~/fc-stream-cost-encoder.txt` b
 - Chromium cannot use that encoder on Linux, hence the ffmpeg path.
 - Chromium's GPU acceleration does come on, but late: the first `gpu` log line says software, the `gpu-late` line 15 s later shows compositing and raster enabled. `video_encode` stays software.
 - Desktop apps are pinned to 5 cores.
+- **Steam starts programs with its own `LD_LIBRARY_PATH`** (`~/.local/share/Steam/steamrtarm64`). System programs started from there can load Steam's libraries instead of the system's; ffmpeg died of it (Dec 24). A test over SSH does not show this. To see what a running Frame Cord was started with, read `/proc/<pid>/environ` of the launcher's `bash`: Electron overwrites its own, which then reads empty.
 - The launcher's environment needs `XDG_CURRENT_DESKTOP=gamescope` for the Frame behaviour; launcher v5 fills it in from SSH.
 
 ## Measurements

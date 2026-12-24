@@ -64,6 +64,10 @@ On every start the launcher runs `install.sh --background-update` detached, with
 
 `install.sh --rollback` swaps `current` and `previous`. A version that was rolled back from is not installed again by the background update.
 
+### Steam's library paths
+
+Steam passes its own `LD_LIBRARY_PATH` and `LD_PRELOAD` to what it starts. The launcher (v7) and the installer drop both first, so the app and every program it starts use the system's libraries. The app's own libraries sit next to its programs and are found through `$ORIGIN`. The encoder drops them once more by itself (`systemEnv`, patch 0039).
+
 ### Crash restart
 
 The launcher runs the app (with `nice`, default 5, so the game wins CPU) and watches it:

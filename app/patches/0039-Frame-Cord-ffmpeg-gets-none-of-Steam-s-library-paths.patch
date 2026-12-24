@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:09:05 +0000
+Subject: [PATCH] Frame Cord: ffmpeg gets none of Steam's library paths
+
+Started from Steam the app inherits LD_LIBRARY_PATH=.../steamrtarm64. With it the
+system's ffmpeg loaded Steam's smaller libavformat and died with "undefined
+symbol: avpriv_mpegts_parse_close", so Go Live ran in software without a word.
+Found on the owner's headset on Dec 24.
+
+The probe, setpriv and the encoder now start without LD_LIBRARY_PATH and
+LD_PRELOAD. The launcher (v7) drops both too, for everything else we start.
+---
+ src/main/frameEncoder.ts     | 13 +++++++++----
+ src/main/frameEncoderCore.ts | 11 +++++++++++
+ 2 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index c1e69ac..2283e87 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -22,7 +22,8 @@ import {
+     ffmpegCommand,
+     findHeadsetCameraDevice,
+     HwEncodeOptions,
+-    streamBitrate
++    streamBitrate,
++    systemEnv
+ } from "./frameEncoderCore";
+ import { onSenderGone } from "./frameSenders";
+ import { startUsageLog, stopUsageLog } from "./frameUsage";
+@@ -56,7 +57,7 @@ function probeOnce() {
+         if (process.env.FRAME_CORD_HWENC === "0") return resolve({ ok: false, reason: "turned off" });
+         if (!process.env.FRAME_CORD_HWENC_INPUT && !findHeadsetCameraDevice())
+             return resolve({ ok: false, reason: "no SteamVR camera" });
+-        execFile(FFMPEG, ["-hide_banner", "-encoders"], { timeout: 5000 }, (err, stdout) => {
++        execFile(FFMPEG, ["-hide_banner", "-encoders"], { timeout: 5000, env: systemEnv() }, (err, stdout) => {
+             if (err) return resolve({ ok: false, reason: `ffmpeg not usable: ${err.message}` });
+             if (!new RegExp(`\\b${CODEC}\\b`).test(stdout))
+                 return resolve({ ok: false, reason: `ffmpeg has no ${CODEC}` });
+@@ -72,7 +73,11 @@ let setprivOk: boolean | null = null;
+ function canPdeathsig() {
+     if (setprivOk === null) {
+         try {
+-            setprivOk = spawnSync(SETPRIV, ["--pdeathsig", "KILL", "--", "true"], { timeout: 3000 }).status === 0;
++            const probe = spawnSync(SETPRIV, ["--pdeathsig", "KILL", "--", "true"], {
++                timeout: 3000,
++                env: systemEnv()
++            });
++            setprivOk = probe.status === 0;
+         } catch {
+             setprivOk = false;
+         }
+@@ -138,7 +143,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
+ 
+     const { cmd, args: spawnArgs } = ffmpegCommand(FFMPEG, args, canPdeathsig() ? SETPRIV : null);
+-    const proc = spawn(cmd, spawnArgs, { stdio: ["ignore", "pipe", "pipe"], detached: true });
++    const proc = spawn(cmd, spawnArgs, { stdio: ["ignore", "pipe", "pipe"], detached: true, env: systemEnv() });
+     const me = { proc, target };
+     current = me;
+     let units = 0;
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 6c7618c..0fe2461 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -83,6 +83,17 @@ export function encoderPadding(width: number, height: number) {
+     return { width: w, height: h, cropRight: w - width, cropBottom: h - height };
+ }
+ 
++/**
++ * The environment for the system's programs. Steam starts us with its own LD_LIBRARY_PATH (and LD_PRELOAD), and
++ * with it the system's ffmpeg loads Steam's smaller libavformat and does not start.
++ */
++export function systemEnv(env = process.env): NodeJS.ProcessEnv {
++    const clean = { ...env };
++    delete clean.LD_LIBRARY_PATH;
++    delete clean.LD_PRELOAD;
++    return clean;
++}
++
+ /** Roughly what Discord itself allows for a stream of this size (see screenShareFixes). */
+ export function streamBitrate(width: number, height: number, fps: number) {
+     return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));

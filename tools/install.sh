@@ -37,6 +37,8 @@
 
 set -u
 export LC_ALL=C
+# Started from Steam we inherit its library paths; curl, python3 and ffmpeg are the system's.
+unset LD_LIBRARY_PATH LD_PRELOAD
 
 REPO="${FRAME_CORD_REPO:-DerTrolli/frame-cord}"
 API="${FRAME_CORD_API:-https://api.github.com}"
@@ -384,9 +386,16 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 6
+# frame-cord-launcher-version: 7
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
+
+# Steam starts programs with its own LD_LIBRARY_PATH (and LD_PRELOAD). With it the system's ffmpeg
+# loads Steam's smaller libavformat and does not start, so Go Live ran without the hardware encoder.
+# Nothing of ours needs them: over SSH, where app, camera and helper were tested, neither is set.
+STEAM_LIBS="${LD_LIBRARY_PATH:-}${LD_PRELOAD:-}"
+unset LD_LIBRARY_PATH LD_PRELOAD
+
 BASE="$HOME/.local/share/frame-cord"
 LOG="$BASE/launcher.log"
 APP="$BASE/app/current/frame-cord"
@@ -406,6 +415,7 @@ add_versions() {
 }
 add_versions
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
+[ -z "$STEAM_LIBS" ] || note "started by Steam: left its library paths out"
 
 # Camera on demand: the app may stop SteamVR's camera feed (steamvr-v4l2cam) while nobody
 # uses it and leaves this marker. The app starts it again when it quits normally; this is the
@@ -1023,9 +1033,8 @@ do_check() {
   fi
 
   if have ffmpeg; then
-    good "ffmpeg: found"
-    enc="$(ffmpeg -hide_banner -encoders 2>/dev/null | grep -c h264_v4l2m2m)"
-    if [ "${enc:-0}" -gt 0 ]; then good "Hardware encoder (h264_v4l2m2m): found"; else bad "Hardware encoder (h264_v4l2m2m): not found, streaming may use more CPU"; fi
+    if enc="$(ffmpeg -hide_banner -encoders 2>/dev/null)"; then good "ffmpeg: found"; else bad "ffmpeg: found, but it does not start"; fi
+    if [[ "$enc" == *h264_v4l2m2m* ]]; then good "Hardware encoder (h264_v4l2m2m): found"; else bad "Hardware encoder (h264_v4l2m2m): not found, streaming may use more CPU"; fi
   else
     bad "ffmpeg: not found"
   fi
