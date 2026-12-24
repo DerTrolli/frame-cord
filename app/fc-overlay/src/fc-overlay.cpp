@@ -936,7 +936,7 @@ int main(int argc, char **argv) {
         set_tab(false, "SteamVR quits");
         if (visible) sock.send_line("{\"t\":\"visible\",\"v\":0}");
     }
-    sock.send_line("{\"t\":\"bye\"}");
+    sock.send_line(quit ? "{\"t\":\"bye\",\"quit\":1}" : "{\"t\":\"bye\"}");  // quit: SteamVR ends
 
     // Shutdown order matters (on the Frame, vrcompositor crashed reading a client's overlay
     // memory after the client left): hide, give the compositor a frame or two, clear and

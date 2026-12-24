@@ -1334,6 +1334,7 @@ SH
 echo "${FRAME_CORD_OVERLAY:-unset}" >>"$HOME/record/overlay"
 while IFS= read -r l; do echo "[main 2026-01-01T00:00:00Z log] $l"; done <"$HOME/record/log" >>"$HOME/.local/share/frame-cord/app.log"
 [ -x "$HOME/record/during" ] && "$HOME/record/during"
+[ -s "$HOME/record/crash" ] && { sleep 1; exit 0; }  # and ends the way record/crash says
 while kill -0 "$PPID" 2>/dev/null; do sleep 0.2; done
 SH
   chmod +x "$HOME/record/on-start"
@@ -1345,6 +1346,19 @@ applog() {
     set -- "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes"
   fi
   printf '[FrameCord] overlay: %s\n' "$@" >"$HOME/record/log"
+}
+# arming_app: the stand-in also writes the window's marker, and notes at each start whether one was left over
+arming_app() {
+  cat >"$HOME/record/during" <<SH
+#!/bin/bash
+sleep 0.4  # the one before removes its marker a moment after its end, the real app does it before
+[ -s "$MARK" ] && echo left-over >>"$HOME/record/marks" || echo clean >>"$HOME/record/marks"
+app="\$(ps -o ppid= -p \$PPID | tr -d ' ')"
+echo "\$app" >"$HOME/record/owner"
+echo '{"state":"running"}' >"$MARK"
+( while kill -0 "\$app" 2>/dev/null; do sleep 0.1; done; [ "\$(cat "$HOME/record/owner")" = "\$app" ] && rm -f "$MARK" ) &
+SH
+  chmod +x "$HOME/record/during"
 }
 app_running() { pgrep -u "$(id -u)" -f "$APPS/" >/dev/null; }
 app_gone() { ! app_running; }
@@ -1424,12 +1438,34 @@ case_window_check_problems() {
   applog "helper ready (pid 5, 1280x800)" "helper exited (code 0, signal null)"
   check
   expect "a helper that left normally is fine" eq "$RC" 0
+  applog "helper ready (pid 5, 1280x800)" "floating window: yes, wrist buttons: yes" "the window delivers no frames" "helper: window: shown at 0.00,1.50,-1.20, 1.00 m wide"
+  check
+  expect "a page that was only slow is fine" eq "$RC" 0
+  applog "helper ready (pid 5, 1280x800)" "the window delivers no frames"
+  fails "never a picture" "errors from the overlay"
+  expect "never a picture: shows the line" has "$OUT" "delivers no frames"
+  rm -f "$MARK"
   applog "helper: VR_Init failed: 108"
   fails "never connected" "never connected"
   applog
   printf 'Thu 2026-01-01 12:00:00 UTC 42 1000 1000 SIGSEGV present /usr/lib/steamvr/bin/vrcompositor 9M\n' >"$FC_VR/core"
   fails "core dump" "A program crashed during the test: vrcompositor"
   rm -f "$FC_VR/core" "$MARK"
+  # no line of the overlay at all: nothing was tested, and nothing is known against the window
+  printf 'nothing\n' >"$HOME/record/log"
+  fails "window not started" "nothing was tested"
+  expect "window not started: not marked as off" absent "$MARK"
+  # the app dies, by a signal or by itself, long before the time is up
+  applog
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20
+  for how in KILL SEGV 1 0; do
+    echo "$how" >"$HOME/record/crash"
+    s0=$(date +%s)
+    fails "app ends early ($how)" "Frame Cord ended by itself after"
+    expect "app ends early ($how): soon over" test $(( $(date +%s) - s0 )) -le 12
+    expect "app ends early ($how): marked as off" has "$MARK" '"state":"off"'
+    rm -f "$MARK"
+  done
   # the compositor gets another process id while the app runs: stopped at once
   printf '#!/bin/sh\nsleep 1; echo 201 >"%s/vrcompositor"\n' "$FC_VR" >"$HOME/record/during"; chmod +x "$HOME/record/during"
   FRAME_CORD_WINDOW_CHECK_SECONDS=20
@@ -1437,6 +1473,82 @@ case_window_check_problems() {
   fails "compositor restarted" "compositor stopped or started again"
   expect "stopped early (took $(( $(date +%s) - s0 ))s)" test $(( $(date +%s) - s0 )) -le 10
   expect "compositor: reason kept" has "$MARK" '"reason":"compositor"'
+}
+
+# Frame Cord started by somebody else while the test runs: the log and the marker are that run's from then on.
+case_window_check_second_start() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  # an app that marks its run as the real one does: "running" while it runs, gone after a normal quit
+  arming_app
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 test -s "$HOME/record/overlay"
+  sleep 0.5
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait "$wc"; rc=$?
+  expect "exit 1" eq "$rc" 1
+  expect "says why" has "$OUT" "started a second time during the test"
+  expect "not passed" not_has "$OUT" "Passed"
+  expect "the other run goes on" app_running
+  expect "with its marker" wait_for 3 test -s "$MARK"
+  sleep 0.3
+  expect "that says running" has "$MARK" '"running"'
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  expect "all closed" wait_for 5 app_gone
+}
+
+# With the window on and Frame Cord running, its marker says "running": that is no bad end to keep.
+case_window_check_running_window() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  arming_app
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  expect "running before" wait_for 5 test -s "$MARK"
+  check
+  expect "exit 0" eq "$RC" 0
+  three() { [ "$(wc -l <"$HOME/record/marks" 2>/dev/null)" -eq 3 ]; }
+  expect "started again" wait_for 5 three
+  expect "no start found a marker of a bad end" eq "$(sort -u "$HOME/record/marks")" clean
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
+  sleep 0.5  # the stand-in's marker goes a moment after its end
+  # without Frame Cord running, a "running" from before is one, and stays
+  printf '{"state":"running"}\n' >"$MARK"
+  check
+  expect "left over: kept" has "$MARK" '"running"'
+}
+
+# How it is called matters: no terminal any more, a terminal of the KDE desktop, a pactl that does not answer.
+case_window_check_shells() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  FRAME_CORD_WINDOW_CHECK_SECONDS=2
+  mkdir -p "$T/sd"
+  printf '#!/bin/sh\ncase "$*" in *show-environment*) echo DISPLAY=:7; echo XDG_CURRENT_DESKTOP=gamescope ;; esac\nexit 0\n' >"$T/sd/systemctl"
+  chmod +x "$T/sd/systemctl"
+  PATH="$T/sd:$PATH" DISPLAY=:44 XDG_CURRENT_DESKTOP=KDE check
+  expect "KDE terminal: exit 0" eq "$RC" 0
+  expect "KDE terminal: the session's display" has "$HOME/record/last" "display=:7"
+  expect "KDE terminal: gamescope" has "$HOME/record/last" "desktop=gamescope"
+  DISPLAY=:44 XDG_CURRENT_DESKTOP=gamescope check
+  expect "gamescope terminal: left as it is" has "$HOME/record/last" "display=:44"
+  # Frame Cord was running, and whoever read the output is gone: it is started again all the same
+  : >"$HOME/record/overlay"
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait_for 5 test -s "$HOME/record/overlay"
+  bash "$INSTALL" --window-check 2>/dev/null | true
+  three() { [ "$(wc -l <"$HOME/record/overlay")" -eq 3 ] || { [ "$(tail -n 1 "$HOME/record/overlay")" = unset ] && [ "$(wc -l <"$HOME/record/overlay")" -ge 2 ]; }; }
+  expect "output gone: running again" wait_for 10 three
+  expect "output gone: running" wait_for 5 app_running
+  printf '#!/bin/sh\necho "Connection failure" >&2\nexit 1\n' >"$T/vrbin/pactl"
+  check
+  expect "pactl fails: says so" has "$OUT" "Cannot tell whether a call is running"
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
 }
 
 case_window_check_restores() {
@@ -2188,6 +2300,7 @@ CASES=(
   update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
   update_keeps_running_version update_running_was_rolled_back
   window_check_refuses window_check_passes window_check_problems window_check_restores
+  window_check_second_start window_check_running_window window_check_shells
 )
 
 FAILED=0 RAN=0

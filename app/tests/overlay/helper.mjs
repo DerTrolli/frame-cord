@@ -165,6 +165,7 @@ test("SteamVR quits slowly: the helper stays until the server is gone, so Electr
         await s.msg(m => m.t === "visible" && m.v === 1, "visible 1");
         s.event("quit");
         await s.msg(m => m.t === "bye", "bye");
+        eq(s.msgs.at(-1).quit, 1, "says that SteamVR quits, so a missing compositor is no fault");
         assert(s.msgs.at(-2).t === "visible" && s.msgs.at(-2).v === 0, "painting stops first: " + JSON.stringify(s.msgs));
         await sleep(1000);
         assert(/VR_ShutdownInternal/.test(s.mocklog()), "disconnected from SteamVR while waiting");

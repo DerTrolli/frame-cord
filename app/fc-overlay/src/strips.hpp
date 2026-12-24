@@ -212,7 +212,7 @@ inline const char *label(int b, const State &s) {
         case YES: return "Yes";
         case NO: return "No";
         case PIN: return s.pinned ? "Pinned" : "Pin";
-        case BLOCK: return "Block input";
+        case BLOCK: return s.blocked && s.pinned ? "Input blocked" : "Block input";
         case CLOSE: return "";  // the cross says it
     }
     return "";

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { bundleMain, runFfmpeg, tmpdir } from "./lib.mjs";
+import { bundleMain, loader, runFfmpeg, tmpdir } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const src = path.resolve(process.argv[2] ?? ".");
@@ -495,6 +495,26 @@ test("the Vesktop version we show is the one we are built on", () => {
     const upstream = fs.readFileSync(new URL("../UPSTREAM", import.meta.url), "utf8");
     const shown = fs.readFileSync(path.join(src, "src/shared/vesktopVersion.ts"), "utf8");
     eq(/VESKTOP_VERSION = "(.+)"/.exec(shown)[1], /^VESKTOP_TAG=v(.+)$/m.exec(upstream)[1], "src/shared/vesktopVersion.ts");
+});
+test("Vencord is told the Vesktop version, not ours: with ours it calls the app severely outdated at every start", async () => {
+    const out = path.join(work, "preload.cjs");
+    const esbuild = loader(src)("esbuild");
+    await esbuild.build({
+        entryPoints: [path.join(src, "src/preload/VesktopNative.ts")], bundle: true, platform: "node", format: "cjs",
+        outfile: out, logLevel: "silent", external: ["electron/renderer"], define: { IS_DEV: "false" }
+    });
+    const { IpcEvents } = load();
+    const ipcRenderer = { on() {}, off() {}, send() {}, invoke: async () => {}, sendSync: ch => (ch === IpcEvents.GET_VERSION ? "0.26.0" : undefined) };
+    const m = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(out, "utf8"), {
+        module: m, exports: m.exports, console, process, Buffer, setTimeout, clearTimeout,
+        require: name => (name === "electron/renderer" ? { ipcRenderer } : req(name))
+    });
+    const { app } = m.exports.VesktopNative;
+    // the comparison Vencord makes (its isVesktop version check), with the oldest versions it asks for
+    const atLeast = v => app.getVersion().localeCompare(v, undefined, { numeric: true }) >= 0;
+    eq([atLeast("1.6.9"), atLeast("1.7.0")], [true, true], "new enough for Vencord: " + app.getVersion());
+    eq(app.getFrameCordVersion(), "0.26.0", "our own number has its own call");
 });
 test("stall: an encoder that stays silent after the camera is back is restarted", () =>
     cameraScenario(["stuck", "ok"], {}, async t => {

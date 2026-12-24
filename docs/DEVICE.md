@@ -73,7 +73,7 @@ The owner does this after the release. One step at a time; stop at the first ste
 | 7 | Close Frame Cord. Use passthrough and a game | Everything as before | Clean quit, camera feed restored |
 | 8 | `~/.local/share/frame-cord/install.sh --check` in Konsole | A readable report, no red, no names or addresses in it | First run on the real system |
 | 9 | SteamVR runs, no call, the headset lies on the table. In Konsole or over SSH: `~/.local/share/frame-cord/install.sh --window-check` | After about a minute "Passed." | The start check. **Never use the window in the headset before it passed** |
-| 10 | The window in the headset, step by step: [OVERLAY-WINDOW, section 7](OVERLAY-WINDOW.md#7-testing) | See there | Never used by hand |
+| 10 | The window in the headset, step by step: [OVERLAY-WINDOW, section 7](OVERLAY-WINDOW.md#7-testing) | See there. After switching the headset off with Frame Cord open, a message may say that the window is off: Frame Cord Settings, Switch it on again | Never used by hand |
 | 11 | Welcome screen with a throwaway profile, steps in [TESTING](TESTING.md#what-only-the-device-can-check) | Readable, all buttons work | Only new users see it |
 
 **After step 4, before you close the app,** look in Konsole which encoder ran:

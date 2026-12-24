@@ -66,7 +66,7 @@ function preload({ frame, stored }) {
     });
     window.VesktopNative = soft({
         frame: { isGamescope: frame },
-        app: { getVersion: () => "0.26.0", supportsWindowsTransparency: () => false },
+        app: { getVersion: () => "1.7.3", getFrameCordVersion: () => "0.26.0", supportsWindowsTransparency: () => false },
         settings: { get: () => ({ tray: true, arRPC: true, hardwareAcceleration: true, enableSplashScreen: true }), set: s => window.saved.push(JSON.parse(JSON.stringify(s))) },
         framePower: { get: async () => ({ profile: "lite", text: "On battery, 64 %. Lite is on." }), onChange: () => () => {} },
         frameWindow: { get: async () => ({ available: true, running: false, env: null, trouble: null, layout: "en" }), reset: async () => {} },
@@ -124,6 +124,30 @@ test("0.26.0's one-time reset runs when the patches load and is stored in one pi
     const desktop = await open({ frame: false, stored: { screenshareQuality: { resolution: "1440", frameRate: "60" } } });
     eq(await stored(desktop), { screenshareQuality: { resolution: "1440", frameRate: "60" } }, "untouched off the Frame");
     await desktop.done();
+});
+
+test("the SteamVR window is off after a bad run: a message at the start says so, and only then", async () => {
+    const said = async (on, status, frame = true) => {
+        const page = await open({ frame });
+        const text = await page.evaluate(async ([on, status]) => {
+            const toasts = [];
+            window.Vencord.Webpack.Common.showToast = t => toasts.push(t.text);
+            const { get } = VesktopNative.frameWindow;
+            const native = window.VesktopNative;
+            window.VesktopNative = { ...native, frame: native.frame, frameWindow: { get: async () => ({ ...(await get()), ...status }) } };
+            window.t.Settings.store.frameWindow = on;
+            await window.t.tellWindowOff();
+            return toasts;
+        }, [on, status]);
+        await page.done();
+        return text;
+    };
+    const text = ["The SteamVR window is off, because the last run did not end well. See Frame Cord Settings."];
+    eq(await said(true, { trouble: "unclean" }), text, "switched on, but kept off");
+    eq(await said(true, {}), [], "a good run");
+    eq(await said(false, { trouble: "unclean" }), [], "not switched on: nothing is missing");
+    eq(await said(true, { trouble: "unclean", env: "off" }), [], "switched off by the variable");
+    eq(await said(true, { trouble: "unclean" }, false), [], "not on a Frame");
 });
 
 test("settings on the Frame: only what works there, in five groups", async () => {

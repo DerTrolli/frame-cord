@@ -126,7 +126,10 @@ These findings are lettered so that the numbers around them stay the same.
 
 **Keyboard**
 
-8. **(theirs)** With the menu closed, SteamVR's keyboard opened but was not drawn. Placing it by hand shows it, but SteamVR moves it again and takes the laser. So the floating window needs its own keyboard, and the menu tab keeps SteamVR's.
+8. **(theirs)** With the menu closed, SteamVR's keyboard opened but was not drawn. Placing it by hand shows it, but SteamVR moves it again and takes the laser. So the floating window got its own keyboard, and the menu tab keeps SteamVR's.
+
+- **K. The owner wants the installed keyboard instead of ours (Dec 24):** Steam's own, or a replacement that is installed on the headset, because of layouts and sizes. **(theirs)** There are two calls. `ShowKeyboardForOverlay` is accepted on the Frame but shows nothing during a game, the plain `ShowKeyboard` does show the keyboard there. That comes from a mod in which the game itself asks ([SkyrimVR Frame Keyboard Summoner](https://github.com/Beatboxace/SkyrimVR-frame-keyboard-summoner), read only as a search result). A user report says a SteamVR beta has repaired the first call. **Not verified:** whether a helper like ours, which is not the game, may ask while a game runs, whether the laser reaches that keyboard then, and whether the game gets its controllers back when it closes. See [step 6](#step-6-steams-keyboard-in-the-window).
+- **L.** Replacements such as Full Keyboard say that they open when a program asks SteamVR for the keyboard, if that is switched on in them. So asking SteamVR is the way that works with all of them. **Do not open or clone Full Keyboard's repository with Claude:** its licence forbids any use with Claude models. We need nothing from it.
 
 **Stability**
 
@@ -200,6 +203,14 @@ Drop the opt-in once step 4 has passed. Then update README, STATUS, DECISIONS an
 
 **Later, not part of this:** resizing with two hands, a shared-texture path without copies, and mute by holding a fist close to the face. The fist gesture waits for the result of `fc-input-probe`.
 
+### Step 6: Steam's keyboard in the window
+**Next, asked for by the owner on Dec 24** (findings K and L). Ours stays only as the fallback.
+
+1. The helper asks SteamVR for the keyboard when a field in the window is pressed: `ShowKeyboard` first, `ShowKeyboardForOverlay` with the window second. Its text already has a way into the page, the one of the menu tab.
+2. It looks whether the keyboard really came (its overlay is visible, or SteamVR's opened event), and says so to the app. Only if nothing came after a moment, the page's own keyboard opens.
+3. While it is open, the window's own laser switch must not fight with SteamVR's. Closing it, hiding the window and quitting all close the keyboard, so that the game gets the controllers back.
+4. Mock tests for: it comes, it does not come, it is closed by the user, the helper ends while it is open. Then one try in the headset, first without a game, then in one.
+
 ## 6. Decided, verified, assumed, open
 
 For whoever judges whether this can be built. "Finding" refers to section 4.
@@ -246,7 +257,7 @@ Record these in DECISIONS.md.
 | A fist keeps the laser steady, and double ring pinches are rare by accident | **Only on the headset** (H) | Pinch the edge to move, Pop out in the menu to show |
 | The raised wrist limits fit a person | **Only on the headset** | Change the numbers |
 | The Frame lists Frame Cord in its app list | **Probably already does** (J) | Add it to Steam as a non-Steam app |
-| Our own keyboard in the page is good enough to type with | **Only on the headset**. That SteamVR's is not drawn in games is confirmed by Frametop's notes (8) | Voice typing, or no typing in games |
+| Steam's keyboard can be used in the window during a game | **Only on the headset** (8, K) | Our own keyboard in the page, which 0.26.0 has |
 | The window is cheap enough while shown | **Only on the headset**: the total cost was never measured | Lower frame rate |
 | Shared textures (14) can remove the copies | **Not for this plan**: Electron gives file handles that need an extra native module to pass on | Keep the copies |
 
@@ -298,11 +309,11 @@ CPU cost of the helper alone against the mock, on a 2.1 GHz Xeon, without any pi
 ~/.local/share/frame-cord/install.sh --window-check
 ```
 
-It starts the installed Frame Cord with the window for 45 s and closes it again, compares the compositor's process id before and after, looks for crash dumps and overlay errors, and prints "Passed." or "Problem: ...". A Frame Cord that was running is closed for it and started again afterwards. It never starts SteamVR. Exit code 0 or 1. After a problem the window is marked as off (the settings page says so).
+It starts the installed Frame Cord with the window for 45 s and closes it again, compares the compositor's process id before and after, looks for crash dumps and overlay errors, and prints "Passed." or "Problem: ...". A Frame Cord that was running is closed for it and started again afterwards. It never starts SteamVR. Exit code 0 or 1. After a problem the window is marked as off (the settings page says so). It passes only if the app ran for the whole time: if it ended early, that is a problem, and if Frame Cord was started a second time meanwhile, the test says so and changes nothing.
 
 - With an app from frame.25 it works too, but that version has only the menu tab, and it says so.
 - The installed `install.sh` refreshes itself from `main` at app starts, so the command exists once this is merged and Frame Cord was started once after that.
-- The check needs the session's display. From a plain SSH shell the launcher borrows it, as for every start over SSH.
+- The check needs the gamescope session's display. From a plain SSH shell the launcher borrows it, as for every start over SSH. In a Konsole of the KDE desktop the check does the same.
 - To see more: `grep -i -E 'overlay|helper' ~/.local/share/frame-cord/app.log | tail -40`. The lines are in section 9.
 
 **In the headset, only after that said "Passed".** One step at a time. After each, say what you saw.
@@ -311,7 +322,7 @@ It starts the installed Frame Cord with the window for 45 s and closes it again,
 2. Look around: a window with Discord stands in front of you. Point at it and press the trigger on a channel. Scroll with the stick.
 3. Press down on the left D-pad twice: the window goes. Twice again: it comes back. If nothing happens, open the SteamVR menu, Frame Cord tab, Pop out.
 4. Hold grab on the window and move it. Push the stick forward and back while holding. Pull a corner.
-5. Press into the message box: the keyboard appears in the lower half of the window. Type a word, press Delete and Enter, switch DE/EN, press Hide.
+5. Press into the message box: the keyboard appears in the lower half of the window. Type a word, press Delete and Enter, switch DE/EN, press Hide. It is a stand-in until Steam's keyboard is tried there (step 6), so only say whether typing works.
 6. Open the SteamVR menu: the Frame Cord tab shows the same picture, with its call bar, and SteamVR's keyboard for text.
 7. Join a voice channel. Raise your wrist and look at it: Mute and Full mute. Press them with the other hand.
 8. Start a game. The window stays. The game keeps the controllers until you point at the window. Note what the game does on the double press, the grab and the stick.
@@ -335,7 +346,7 @@ If something is wrong: switch "SteamVR window" off and Restart now. The normal f
 | `app/fc-overlay/tools/gen-labels.py`, `fonts/` | Makes the labels from the Inter font (SIL Open Font License, `fonts/OFL.txt`) |
 | `app/tests/overlay/window-test.cpp`, `floating.mjs` | Tests of the rules, and of the helper with all of it |
 | `app/patches/0024`, `0025`, `0029` | Electron side of the released overlay |
-| `app/patches/0040` | The app side of the window: `src/main/frameOverlay*.ts`, `frameWindow.ts`, `src/renderer/frame/overlayScreenKeyboard.ts`, the settings section `FrameWindow.tsx` |
+| `app/patches/0043` | The app side of the window: `src/main/frameOverlay*.ts`, `frameWindow.ts`, `src/renderer/frame/overlayScreenKeyboard.ts`, the settings section `FrameWindow.tsx` |
 | `app/tests/overlay/flat.cjs` | The app side end to end, with a normal flat window |
 
 Credits: the approach to lasers in games comes from Frametop and Frame Dock (both MIT), and the wrist position from Frame Dock. The web socket protocol in `tools/game-probe.py` and the server check in `vrconnect.hpp` follow Frametop and Frame Dock; the code is our own.
@@ -354,6 +365,7 @@ From the helper to the app:
 | `{"t":"visible","v":1}` | **Same meaning as always: somebody can see the page, so paint.** Now true for the menu tab or for the window (open, in view, headset worn). Going from one to the other sends nothing |
 | `{"t":"surface","s":"win"}` or `"tab"` | Where the page is used now: where it was pressed last, or the only one of the two that is on. Comes before the mouse line of a press there. For the choice of keyboard |
 | `{"t":"win","open":1,"pin":0,"lock":0,"block":0,"w":1.250,"pose":"12 numbers"}` | The state of the window after every change, not while it is being moved. `w` is its width in metres. `pose` (three rows of four, separated by commas) is missing until it was placed once. **Keep the line as it is, nothing in it needs to be understood** |
+| `{"t":"bye","quit":1}` | The helper ends. `quit` only when SteamVR quits: its compositor may then be gone before its server, which is no crash |
 | `{"t":"quit_app"}` | Yes was pressed after the X: leave the call, then end the program |
 | `mouse`, `scroll`, `bar_click` | As before. The window's clicks look the same as the tab's; the wrist buttons send `bar_click` with `mute` or `deafen` |
 
@@ -417,10 +429,10 @@ Code in the patched Vesktop: `src/main/frameWindow.ts` (on or off, protection, t
 
 **The picture.** The window is a normal one: 1280x800, not full screen, shown as usual. While the helper says somebody can see the page, the app subscribes to its frames (`beginFrameSubscription`), at most 30 a second, and unsubscribes otherwise. A window of another size is shown as a whole with bars, and the laser is mapped to match. Whether such a window keeps drawing under gamescope while nothing shows it is **not verified**: the log says "the window delivers no frames" if it does not, and `FRAME_CORD_OVERLAY_OFFSCREEN=1` goes back to the offscreen window of the first version, without a flat window.
 
-**The keyboard.** Where the page was last used (`surface`) decides. In the menu tab it is SteamVR's, as before. In the floating window it is drawn inside the page: it takes the lower half, Discord gets the upper half. It opens when a text field is pressed or a single-line field gets focus, so Discord putting the focus into the message box by itself opens nothing. It types through the same path as SteamVR's characters. No autocorrect and no suggestions. German and English; the choice is kept in the app's state, the first one follows the system language. The keys keep clear of the window's edge, where holding the trigger would move the window.
+**The keyboard.** Where the page was last used (`surface`) decides. In the menu tab it is SteamVR's, as before. In the floating window it is drawn inside the page: it takes the lower half, Discord gets the upper half. It opens when a text field is pressed or a single-line field gets focus, so Discord putting the focus into the message box by itself opens nothing. Only the laser opens it: a press or a focus more than 1.5 s after the laser's last press comes from the flat window, which shows the same page and has Steam's keyboard. It types through the same path as SteamVR's characters. No autocorrect and no suggestions. German and English; the choice is kept in the app's state, the first one follows the system language. The keys keep clear of the window's edge, where holding the trigger would move the window.
 
 **Quitting.** `quit_app` is answered with `quit_ack` at once, then the call is left, at most 2 s are waited for Discord to report it, and the app quits the normal way. If that hangs, it ends itself after 5 s.
 
-**Protection.** `~/.config/frame-cord/overlay-run.json` is written before the helper starts and removed by a normal quit. Found at a start, the window stays off ("did not end cleanly"). It is also marked off when the helper failed three times in a row, or when SteamVR's compositor is gone while SteamVR's server runs (looked at every 5 s, twice in a row). The settings page says which and offers Switch it on again. Not verified: how Frame Cord is ended when Steam's Stop button is pressed or the headset is switched off. If that ends it without a normal quit, the window is off at the next start.
+**Protection.** `~/.config/frame-cord/overlay-run.json` is written before the helper starts and removed by a normal quit. Found at a start, the window stays off ("did not end cleanly"). It is also marked off when the helper failed three times in a row, or when SteamVR's compositor is gone while SteamVR's server runs (looked at every 5 s, twice in a row), except when SteamVR itself quits. A message at the start says that the window is off, the settings page says why and offers Switch it on again. Not verified: how Frame Cord is ended when Steam's Stop button is pressed or the headset is switched off. If that ends it without a normal quit, the window is off at the next start.
 
 **Environment.** `FRAME_CORD_OVERLAY_WRIST=left|right|off` (else the setting), `FRAME_CORD_OVERLAY_WINDOW=0` starts hidden, `FRAME_CORD_OVERLAY_OFFSCREEN=1` (above).

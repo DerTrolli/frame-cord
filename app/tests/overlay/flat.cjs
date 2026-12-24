@@ -114,6 +114,32 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         eq(await js("inp.value"), "üz", "Hide typed nothing");
     });
 
+    await test("keyboard in the window: using the flat window itself never opens it, the window shown or hidden", async () => {
+        const click = async (x, y) => {
+            for (const type of ["mouseDown", "mouseUp"]) { wc.sendInputEvent({ type, x, y, button: "left", clickCount: 1 }); await sleep(30); }
+            await sleep(500);
+        };
+        const closed = async what => eq([await panel(), status().panel, await js("document.body.getBoundingClientRect().height > 700")], [false, false, true], what);
+        for (const hidden of [false, true]) {
+            if (hidden) await doublePress();
+            await js("document.activeElement.blur(); 0");
+            await sleep(1700);  // the laser's last press is long ago
+            await click(100, 320);  // #inp
+            eq(await js("document.activeElement.id"), "inp", "the click arrived");
+            await closed("a click into a single line field, hidden: " + hidden);
+            await click(100, 220);  // #ce
+            await closed("a click into the message box, hidden: " + hidden);
+            await js("ce.blur(); 0");
+            await js("inp.focus(); 0");
+            await sleep(500);
+            await closed("a field the page focused by itself, hidden: " + hidden);
+        }
+        eq(status().surface, "win", "the surface is still the window: the laser decides, not the surface");
+        await doublePress();
+        await waitFor(() => status().visible, 4000, "shown again");
+        await js("inp.blur(); 0");
+    });
+
     await test("keyboard in the window: the message box opens it only when pressed, not when Discord focuses it; Enter sends", async () => {
         await js("ce.focus(); 0");
         await sleep(600);

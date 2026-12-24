@@ -258,45 +258,58 @@ const line1 = { editing: true, multi: false, max: 256, desc: "Search" };
 
 test("which keyboard: SteamVR's in the menu tab, the page's in the window", () => {
     const k = new c.KeyboardRouter();
-    assert(k.report(line1)?.includes('"show":1') && !k.panel, "tab (the default): SteamVR's");
-    eq(k.report({ editing: false }), '{"t":"kbd","show":0}\n', "and it hides");
+    assert(k.report(line1, true)?.includes('"show":1') && !k.panel, "tab (the default): SteamVR's");
+    eq(k.report({ editing: false }, true), '{"t":"kbd","show":0}\n', "and it hides");
     eq(k.setSurface("win"), null, "nothing open: nothing to say");
-    eq(k.report(line1), null, "window: no SteamVR keyboard");
+    eq(k.report(line1, true), null, "window: no SteamVR keyboard");
     assert(k.panel && k.isOpen(), "the page's keyboard, at once for a single line field");
-    eq(k.report({ editing: false }), null, "leaving the field");
+    eq(k.report({ editing: false }, true), null, "leaving the field");
     assert(!k.panel && !k.isOpen(), "closes it");
 });
 
 test("which keyboard: the message box, which Discord focuses by itself, only opens it when pressed", () => {
     const k = new c.KeyboardRouter();
     k.setSurface("win");
-    k.report(box);
+    k.report(box, true);
     assert(!k.panel, "focus alone: not opened");
-    k.report({ ...box, press: true });
+    k.report({ ...box, press: true }, true);
     assert(k.panel, "pressed: opened");
-    k.report(box);
+    k.report(box, true);
     assert(k.panel, "a later report without a press keeps it");
     k.panel = false;  // its Hide key
-    k.report(box);
+    k.report(box, true);
     assert(!k.panel, "stays hidden");
-    k.report({ ...box, press: true });
+    k.report({ ...box, press: true }, true);
     assert(k.panel, "until the box is pressed again");
+});
+
+test("which keyboard: without the laser the page's stays closed, the flat window shows the same page", () => {
+    const k = new c.KeyboardRouter();
+    k.setSurface("win");
+    eq([k.report(line1, false), k.panel], [null, false], "a field the page focused by itself");
+    eq([k.report({ ...box, press: true }, false), k.panel], [null, false], "a press in the flat window");
+    k.report({ ...box, press: true }, true);
+    assert(k.panel, "a press of the laser opens it");
+    k.report(line1, false);
+    assert(k.panel, "and it stays for the next field, for example after its Tab key");
+    k.report({ editing: false }, false);
+    assert(!k.panel, "until the fields are left");
 });
 
 test("which keyboard: going from tab to window and back", () => {
     const k = new c.KeyboardRouter();
-    k.report(box);
+    k.report(box, true);
     eq(k.setSurface("win"), '{"t":"kbd","show":0}\n', "SteamVR's keyboard is closed when the window is pressed");
     eq(k.setSurface("win"), null, "same surface again");
-    k.report({ ...box, press: true });
+    k.report({ ...box, press: true }, true);
     assert(k.panel, "page keyboard");
     eq(k.setSurface("tab"), null, "a change alone says nothing");
     assert(k.panel, "and leaves the page's keyboard open");
-    assert(k.report({ ...box, press: true })?.includes('"show":1'), "pressed in the tab: SteamVR's");
+    assert(k.report({ ...box, press: true }, true)?.includes('"show":1'), "pressed in the tab: SteamVR's");
     assert(!k.panel, "page keyboard closed");
     k.closed();
-    assert(k.report(box)?.includes('"show":1'), "closed by the user: the next report shows it again, as before");
-    k.setSurface("win"); k.report({ ...box, press: true });
+    assert(k.report(box, true)?.includes('"show":1'), "closed by the user: the next report shows it again, as before");
+    k.setSurface("win"); k.report({ ...box, press: true }, true);
     k.reset();
     eq([k.getSurface(), k.panel], ["tab", false], "a new helper starts with the tab");
 });
@@ -350,6 +363,21 @@ test("protection: the compositor counts as gone only while its server lives on, 
     eq([w.gone(), w.gone()], [false, true], "crashed but not collected yet");
     put(11, "other"); w.look(); 
     eq(w.gone(), true, "its number now belongs to something else");
+    // SteamVR said goodbye: its compositor may be gone long before its server
+    put(11, "vrcompositor"); w.look(); w.forget();
+    eq(w.gone(), false, "still there for a moment");
+    kill(11);
+    eq([w.gone(), w.gone(), w.gone()], [false, false, false], "a normal end, however long the server stays");
+    put(11, "vrcompositor"); w.look(); kill(11);
+    eq([w.gone(), w.gone()], [false, true], "SteamVR is back and a helper connected: watched again");
+    // the helper was connected before the compositor ran
+    const early = new c.CompositorWatch(proc);
+    early.look();
+    eq(early.gone(), false, "no compositor yet");
+    put(11, "vrcompositor");
+    eq([early.gone(), early.gone()], [false, false], "found later");
+    kill(11);
+    eq([early.gone(), early.gone()], [false, true], "and missed when it dies");
     fs.rmSync(proc, { recursive: true, force: true });
 });
 

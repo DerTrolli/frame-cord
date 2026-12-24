@@ -1,6 +1,7 @@
 // The real settings page, screen share picker and stream patches of the tree under test.
 import * as hw from "frame/hwStream";
 import * as sources from "frame/sources";
+import { tellWindowOff } from "frame/windowNotice";
 import "renderer/patches/screenShareFixes";
 import { openScreenSharePicker } from "renderer/components/ScreenSharePicker";
 import SettingsUI from "renderer/components/settings/Settings";
@@ -29,6 +30,7 @@ function App() {
     Settings,
     State,
     openScreenSharePicker,
+    tellWindowOff,
     show(what: typeof view) {
         view = what;
         modals.length = 0;

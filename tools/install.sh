@@ -1227,42 +1227,54 @@ wc_stop() {
 
 # Runs on every way out, also Ctrl+C and a closed SSH session.
 wc_restore() {
-  trap '' HUP INT TERM
+  trap '' HUP INT TERM PIPE # PIPE: the SSH session that read our output is gone
   wc_stop
   [ "$WC_STARTED" = 1 ] || return 0
   WC_STARTED=0
   # The window's protection marker: as it was before, or "off" when the test failed.
   if [ -n "$WC_KEEP" ]; then printf '%s\n' "$WC_KEEP" >"$WC_GUARD" 2>/dev/null; else rm -f "$WC_GUARD"; fi
   if [ "$WC_WAS_RUNNING" = 1 ]; then
-    say "Starting Frame Cord again, as it was running before."
     # in a subshell that takes signals again, or the launcher could not be stopped later
-    ( trap - HUP INT TERM; FRAME_CORD_UPDATE=0 exec setsid "$BIN" ) </dev/null >/dev/null 2>&1 &
+    ( trap - HUP INT TERM PIPE; FRAME_CORD_UPDATE=0 exec setsid "$BIN" ) </dev/null >/dev/null 2>&1 &
+    say "Starting Frame Cord again, as it was running before."
   fi
 }
 
 # Lines of this run that show what went wrong.
-WC_BAD='helper reports error|overlay: (start|setup) failed|overlay: cannot start|not restarting the helper|helper error:|helper exited \(code ([1-9]|null)|GPU upload failed|SetOverlayTexture failed|upload failed|VkResult|frame copy failed|delivers no frames|compositor is gone|loop does not answer'
+WC_BAD='helper reports error|overlay: (start|setup) failed|overlay: cannot start|not restarting the helper|helper error:|helper exited \(code ([1-9]|null)|GPU upload failed|SetOverlayTexture failed|upload failed|VkResult|frame copy failed|compositor is gone|loop does not answer'
 
 do_window_check() {
-  local before after t0 i lines app_log="$BASE/app.log" problems=() shown="" version
+  local before after t0 i lines run starts ran mark=1 app_log="$BASE/app.log" problems=() shown="" full="" version
   [ -x "$APPS/current/frame-cord" ] && [ -x "$BIN" ] || die "Problem: Frame Cord is not installed. Run the installer first."
   have pgrep || die "Problem: pgrep is missing."
   # Never start SteamVR: without it there is nothing to test.
   [ -n "$(wc_pids vrserver)" ] || die "Problem: SteamVR is not running. Start it (turn the headset on), then run this again."
   before="$(wc_pids vrcompositor)"
   [ -n "$before" ] || die "Problem: SteamVR's compositor is not running. Restart SteamVR, then run this again."
-  if have pactl; then
-    if pactl list source-outputs 2>/dev/null | grep -q 'application.process.binary = "frame-cord"'; then
-      die "Problem: Frame Cord is using the microphone: you seem to be in a call. Leave it, then run this again."
-    fi
-  else
-    say "Cannot tell whether a call is running. Stop now (Ctrl+C) if one is."
+  i="/run/user/$(id -u)"
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$i" ] || export XDG_RUNTIME_DIR="$i"
+  # The app belongs into the gamescope session. A terminal in the KDE desktop has that desktop's display instead:
+  # without these variables the launcher takes the session's own, as it does over SSH.
+  if [ "${XDG_CURRENT_DESKTOP:-gamescope}" != gamescope ] &&
+    systemctl --user show-environment 2>/dev/null | grep -qx 'XDG_CURRENT_DESKTOP=gamescope'; then
+    unset DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
   fi
 
   version="$(current_version || true)"
   [ -z "$(wc_app_mains)" ] || WC_WAS_RUNNING=1
+  if have pactl && i="$(pactl list source-outputs 2>/dev/null)"; then
+    if grep -q 'application.process.binary = "frame-cord"' <<<"$i"; then
+      die "Problem: Frame Cord is using the microphone: you seem to be in a call. Leave it, then run this again."
+    fi
+  elif [ "$WC_WAS_RUNNING" = 1 ]; then
+    say "Cannot tell whether a call is running. This test ends one: press Ctrl+C in the next 5 seconds if you are in one."
+    sleep 5
+  fi
   WC_KEEP=""
-  [ -f "$WC_GUARD" ] && WC_KEEP="$(cat "$WC_GUARD" 2>/dev/null)"
+  # "running" while the app runs is no bad end: closing it for the test removes it
+  if [ -f "$WC_GUARD" ] && { [ "$WC_WAS_RUNNING" = 0 ] || grep -q '"off"' "$WC_GUARD"; }; then
+    WC_KEEP="$(cat "$WC_GUARD" 2>/dev/null)"
+  fi
   trap 'wc_restore; cleanup' EXIT
   WC_STARTED=1
 
@@ -1286,6 +1298,7 @@ do_window_check() {
   if [ "${#problems[@]}" = 0 ] && kill -0 "$WC_LAUNCHER" 2>/dev/null; then
     problems+=("Frame Cord did not close by itself after $WC_SECONDS seconds.")
   fi
+  ran=$(($(date +%s) - t0))
   wc_stop
   sleep 1 # a compositor that dies late
   after="$(wc_pids vrcompositor)"
@@ -1295,19 +1308,36 @@ do_window_check() {
   fi
 
   # What the run itself wrote
-  lines="$(awk '/window check: start$/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$LOG" 2>/dev/null)"
-  if ! grep -q 'launcher: starting ' <<<"$lines"; then
+  run="$(awk '/window check: start$/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$LOG" 2>/dev/null)"
+  starts="$(grep -c 'launcher: starting ' <<<"$run")"
+  grep -q 'launcher: stopped$' <<<"$run" && full=1 # by its time box, not because the app ended
+  if [ "$starts" -gt 1 ] || { [ -z "$full" ] && grep -qE 'launcher: .*another (launch|instance)' <<<"$run"; }; then
+    # From Steam, for example. The log and the marker now belong to that run: leave both, and the app, alone.
+    WC_STARTED=0
+    log "window check: started a second time"
+    tt_info "Problem: Frame Cord was started a second time during the test, so this says nothing."
+    say "Close Frame Cord and run it again. Do not start it while the test runs."
+    return 1
+  fi
+  if [ "$starts" = 0 ]; then
     problems+=("The launcher did not start Frame Cord.")
     app_log=/dev/null
+  elif [ "${#problems[@]}" = 0 ] && [ -z "$full" ]; then
+    problems+=("Frame Cord ended by itself after $ran seconds.")
   fi
   lines=""
   if [ -f "$app_log" ]; then
     lines="$(tr -d '\000' <"$app_log" | grep -F '[FrameCord] overlay')"
   fi
-  if ! grep -q 'helper ready' <<<"$lines"; then
+  if [ -z "$lines" ] && [ "${#problems[@]}" = 0 ]; then
+    problems+=("Frame Cord ran without its SteamVR window, so nothing was tested. Does it run in the headset's own screen?")
+    mark=0
+  elif ! grep -q 'helper ready' <<<"$lines"; then
     problems+=("The overlay's helper never connected: there was no window.")
   fi
-  if grep -qE "$WC_BAD" <<<"$lines"; then
+  # No picture is a fault only if none came later: the page may have loaded slowly
+  if grep -qE "$WC_BAD" <<<"$lines" ||
+    { grep -q 'delivers no frames' <<<"$lines" && ! grep -qE 'overlay shown|window: shown at' <<<"$lines"; }; then
     problems+=("Frame Cord's log has errors from the overlay.")
   fi
   if have coredumpctl; then
@@ -1332,13 +1362,16 @@ do_window_check() {
     log "window check: problem: $i"
   done
   # A test that failed leaves the window marked as off, with the app's own reason if it wrote one.
-  if grep -q '"off"' "$WC_GUARD" 2>/dev/null; then
+  [ "${#problems[@]}" = 1 ] || mark=1
+  if [ "$mark" = 0 ]; then
+    return 1
+  elif grep -q '"off"' "$WC_GUARD" 2>/dev/null; then
     WC_KEEP="$(cat "$WC_GUARD")"
   elif [[ "$WC_KEEP" != *'"off"'* ]]; then
     WC_KEEP='{"state":"off","reason":"unclean"}'
   fi
   mkdir -p "$(dirname "$WC_GUARD")" 2>/dev/null
-  i="$(grep -E "$WC_BAD" <<<"$lines" | head -n 6)"
+  i="$(grep -E "$WC_BAD|delivers no frames" <<<"$lines" | head -n 6)"
   [ -n "$i" ] || i="$(tail -n 6 <<<"$lines")"
   [ -n "$i" ] || i="$(tail -n 6 "$LOG" 2>/dev/null)"
   printf '%s\n' "$i" | redact | sed 's/^/  /'
