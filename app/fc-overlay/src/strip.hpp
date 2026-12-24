@@ -70,7 +70,7 @@ struct Strip {
         vku::Upload &u = up_[at];
         strips::Canvas c(width(), strips::H);
         strips::render(c, layouts[at], state, hover, pressed);
-        vku::write_rect(gpu, u, c.px.data(), (size_t)c.w * 4, 0, 0, (uint32_t)c.w, strips::H);
+        vku::write_rect(u, c.px.data(), (size_t)c.w * 4, 0, 0, (uint32_t)c.w, strips::H);
         if (!vku::copy_rect(gpu, u, 0, 0, (uint32_t)c.w, strips::H)) {
             gpu.log("%s: upload failed, it is not used any more", name);
             ok = false;

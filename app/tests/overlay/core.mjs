@@ -229,6 +229,24 @@ test("helper options: wrist and hidden start, the environment wins over the sett
     eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WINDOW: "1", FRAME_CORD_OVERLAY_BAR_GAP: "-1" }), [], "1 and a bad gap: nothing");
 });
 
+test("menu tab: none when Steam started us and shows the flat window, one otherwise; the environment wins", () => {
+    for (const k of ["SteamGameId", "SteamAppId", "SteamOverlayGameId"]) eq(c.overlayTab({ [k]: "12345" }, false), false, k);
+    eq(c.overlayTab({ FRAME_CORD_STEAM: "1" }, false), false, "the launcher says so");
+    eq(c.overlayTab({}, false), true, "a terminal, SSH or autostart");
+    eq(c.overlayTab({ SteamAppId: "0", SteamGameId: "" }, false), true, "0 is no app");
+    eq(c.overlayTab({ SteamGameId: "12345" }, true), true, "offscreen there is no flat window");
+    eq(c.overlayTab({ SteamGameId: "12345", FRAME_CORD_OVERLAY_TAB: "1" }, false), true, "asked for");
+    eq(c.overlayTab({ FRAME_CORD_OVERLAY_TAB: "0" }, false), false, "asked away");
+    eq(c.helperWindowArgs({}, "right", false), ["--no-tab", "--wrist", "right"], "helper option");
+    eq(c.helperWindowArgs({}, "right", true), ["--wrist", "right"], "with the tab: nothing new");
+});
+
+test("settings buttons: the lines for the helper, nothing else accepted", () => {
+    eq(c.windowLine("show"), '{"t":"window","do":"show"}\n', "show");
+    eq(c.windowLine("put_back"), '{"t":"window","do":"put_back"}\n', "put back");
+    eq([c.isWindowAction("show"), c.isWindowAction("put_back"), c.isWindowAction("quit"), c.isWindowAction(1)], [true, true, false, false], "checked");
+});
+
 test("a page of another size is scaled as a whole with bars, and the laser maps back onto it", () => {
     eq(c.fitInto(1280, 800, 1280, 800), null, "same size");
     eq(c.fitInto(1279, 799, 1280, 800), null, "a pixel off is copied as it is");

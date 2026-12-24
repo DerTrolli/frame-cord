@@ -31,7 +31,7 @@ test("startup: OpenVR overlay app, dashboard overlay 'Frame Cord', size, input m
             [/SetOverlayInputMethod handle=4096 method=1/, "mouse input"],
             [/SetOverlayMouseScale handle=4096 scale=1280x800/, "mouse scale"],
             [/SetOverlayFlag handle=4096 flag=131072 on=1/, "smooth scroll"],
-            [/SetOverlayTexture handle=4097 vulkan format=(37|44) size=256x256/, "thumbnail is a Vulkan texture"]
+            [/SetOverlayTexture handle=4097 vulkan format=37 size=256x256/, "thumbnail is a Vulkan texture in RGBA order"]
         ]) assert(re.test(m), what + "\n" + m);
         assert(!/^SetOverlayRaw/m.test(m), "SetOverlayRaw never called");
     } finally { await s.close(); }
@@ -323,6 +323,30 @@ test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> Show
         s2.send({ t: "kbd", show: 1, multi: 0, max: 10, desc: "x" });
         await waitFor(() => /flags=5 /.test(s2.mocklog()), 3000, "flags override");
     } finally { await s2.close(); }
+});
+
+test("keyboard: a late \"closed\" of the keyboard that the helper hid itself is not passed on", async () => {
+    const s = await session("kbdlate");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        s.event("shown");
+        await s.msg(m => m.t === "visible" && m.v === 1, "visible");
+        const show = async n => {
+            s.send({ t: "kbd", show: 1, multi: 0, max: 10, desc: "x" });
+            await waitFor(() => (s.mocklog().match(/^ShowKeyboardForOverlay /gm) ?? []).length === n, 3000, "keyboard");
+        };
+        await show(1);
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => /^HideKeyboard$/m.test(s.mocklog()), 3000, "HideKeyboard");
+        s.event("kclosed"), s.event("kclosedglobal"), s.event("char 68");
+        await s.msg(m => m.t === "key", "the events have been read");
+        await sleep(100);
+        eq(s.msgs.filter(m => m.t === "kbd_closed").length, 0, "nothing for the app");
+        // the next one is closed by the user: that is news again
+        await show(2);
+        s.event("kclosed");
+        await s.msg(m => m.t === "kbd_closed", "closed by the user");
+    } finally { await s.close(); }
 });
 
 test("keyboard: hello says that win is understood; without a window, asking for it there brings kbd_none and no keyboard", async () => {

@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
             ov->SetOverlayInputMethod(ovh, vr::VROverlayInputMethod_Mouse);
             ov->SetOverlayFlag(ovh, vr::VROverlayFlags_SendVRSmoothScrollEvents, true);
             std::vector<uint8_t> px = panel_picture(PW, PH);
-            vku::write_rect(gpu, up, px.data(), (size_t)PW * 4, 0, 0, PW, PH);
+            vku::write_rect(up, px.data(), (size_t)PW * 4, 0, 0, PW, PH);
             vr::EVROverlayError e = vku::copy_rect(gpu, up, 0, 0, PW, PH) ? vku::submit(ov, gpu, up) : vr::VROverlayError_RequestFailed;
             if (e != vr::VROverlayError_None) {
                 logf("the panel's texture failed: %d", (int)e);

@@ -1,13 +1,17 @@
 // fc-overlay: the Frame Cord SteamVR overlay helper.
 //
-// Owns OpenVR (VRApplication_Overlay) and one dashboard overlay "Frame Cord" (default 1280x800,
-// 1.4 m wide, with a thumbnail). The Electron main process renders Discord offscreen and hands the
+// Owns OpenVR (VRApplication_Overlay) and, unless --no-tab, one dashboard overlay "Frame Cord" (default
+// 1280x800, 1.4 m wide, with a thumbnail). The Electron main process renders Discord and hands the
 // frames over through shared memory; this helper uploads them into a Vulkan image created once and
 // calls SetOverlayTexture. SetOverlayRaw is never used (it crashed vrcompositor on the Frame).
 //
 //   fc-overlay --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug]
 //              [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE]
-//              [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]
+//              [--no-tab] [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]
+//
+// --no-tab: no tab and no call bar in SteamVR's menu, for when Steam shows Frame Cord's own window there already
+// (two would look like two programs). The floating window is then shown, unlocked or put back by the app's settings
+// ("window" lines) and by the double press. Without a floating window there is a tab all the same.
 //
 // Next to the tab in SteamVR's menu there are:
 //   keyboard   Electron says an editable element has focus -> ShowKeyboardForOverlay (not modal, so the
@@ -31,6 +35,7 @@
 #include "../../vr-probe/src/vrconnect.hpp"
 #include "floating.hpp"
 #include "strip.hpp"
+#include "thumbnail.hpp"
 #include "vkup.hpp"
 #include "window.hpp"
 
@@ -60,7 +65,7 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 constexpr int MAX_CONSEC_ERRORS = 10;
-constexpr int THUMB = 256;
+constexpr int THUMB = thumbnail::SIZE;
 
 // Shared memory header (little endian), see frameOverlayCore.ts
 constexpr uint32_t HDR_MAGIC = 0x564F4346;  // "FCOV"
@@ -254,47 +259,6 @@ struct Shm {
     }
 };
 
-// ---- thumbnail --------------------------------------------------------------------------------------
-
-struct Glyph {
-    char c;
-    unsigned char rows[7];
-};
-const Glyph GLYPHS[] = {
-    {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}},
-    {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
-};
-
-// 256x256 BGRA: dark blue gradient with a white "FC"
-std::vector<uint8_t> make_thumbnail() {
-    std::vector<uint8_t> px((size_t)THUMB * THUMB * 4);
-    for (int y = 0; y < THUMB; y++)
-        for (int x = 0; x < THUMB; x++) {
-            uint8_t *p = &px[((size_t)y * THUMB + x) * 4];
-            p[0] = (uint8_t)(0x90 + y / 4);  // B
-            p[1] = (uint8_t)(0x30 + x / 8);  // G
-            p[2] = 0x40;                     // R
-            p[3] = 0xFF;
-        }
-    const int scale = 14, adv = 6 * scale;
-    const int x0 = (THUMB - (2 * adv - scale)) / 2, y0 = (THUMB - 7 * scale) / 2;
-    int gi = 0;
-    for (char c : {'F', 'C'}) {
-        for (const Glyph &g : GLYPHS)
-            if (g.c == c)
-                for (int r = 0; r < 7; r++)
-                    for (int col = 0; col < 5; col++)
-                        if (g.rows[r] & (0x10 >> col))
-                            for (int yy = 0; yy < scale; yy++)
-                                for (int xx = 0; xx < scale; xx++) {
-                                    uint8_t *p = &px[((size_t)(y0 + r * scale + yy) * THUMB + x0 + gi * adv + col * scale + xx) * 4];
-                                    p[0] = p[1] = p[2] = 0xFF;
-                                }
-        gi++;
-    }
-    return px;
-}
-
 // ---- small helpers for the keyboard, the call bar and the restart ---------------------------------------
 
 // Starts the launcher fully detached (double fork + setsid, stdio on /dev/null) so that it survives
@@ -435,7 +399,7 @@ int main(int argc, char **argv) {
     Floating::Options win;
     long restart_timeout_ms = 5000;
     float bar_gap_m = 0.14f;  // below the dashboard's own control bar
-    bool want_bar = true;
+    bool want_bar = true, want_tab = true;
     // Minimal: each key is sent as it is pressed. Without it SteamVR collects the text for GetKeyboardText, which we never
     // ask for. Modal stays off so the panel remains usable.
     uint32_t kbd_flags = vr::KeyboardFlag_Minimal | vr::KeyboardFlag_ShowArrowKeys;
@@ -460,6 +424,7 @@ int main(int argc, char **argv) {
         else if (a == "--bar-gap" && i + 1 < argc) bar_gap_m = (float)atof(argv[++i]);
         else if (a == "--bar-dump" && i + 1 < argc) win.dump = argv[++i];
         else if (a == "--no-bar") want_bar = false;
+        else if (a == "--no-tab") want_tab = false;
         else if (a == "--no-window") win.window = false;
         else if (a == "--no-wrist") win.wrist = false;
         else if (a == "--window-hidden") win.hidden = true;
@@ -474,10 +439,11 @@ int main(int argc, char **argv) {
             W = w;
             H = h;
         } else {
-            fprintf(stderr, "usage: %s --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug] [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE] [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]\n", argv[0]);
+            fprintf(stderr, "usage: %s --socket PATH [--shm PATH] [--size WxH] [--width-m M] [--log FILE] [--debug] [--launcher PATH] [--restart-timeout MS] [--bar-gap M] [--no-bar] [--bar-dump FILE] [--no-tab] [--no-window] [--no-wrist] [--wrist left|right] [--window-hidden] [--state FILE]\n", argv[0]);
             return a == "-h" || a == "--help" ? 0 : 2;
         }
     }
+    if (!win.window) want_tab = true;  // there has to be something that shows Discord
     if (sock_path.empty()) {
         fprintf(stderr, "--socket is required\n");
         return 2;
@@ -534,38 +500,48 @@ int main(int argc, char **argv) {
         vr::VR_Shutdown();
         return 5;
     };
+    // The owner saw the old blue picture of the tab in red: on its way into the menu red and blue change places when the
+    // image is BGRA (the windows are fine). Every Vulkan device can do RGBA, which reads the same either way.
+    thumb_up.format = VK_FORMAT_R8G8B8A8_UNORM;
     if (!vku::init_device(gpu, sys, vrcomp) || !vku::init_upload(gpu, main_up, W, H) || !vku::init_upload(gpu, thumb_up, THUMB, THUMB)) return no_vulkan();
 
     vr::VROverlayHandle_t dash = vr::k_ulOverlayHandleInvalid, thumb = vr::k_ulOverlayHandleInvalid;
-    vr::EVROverlayError ce = ov->CreateDashboardOverlay("framecord.dashboard", "Frame Cord", &dash, &thumb);
-    logf("dashboard overlay create=%d handle=%llu thumbnail=%llu", (int)ce, (unsigned long long)dash, (unsigned long long)thumb);
-    if (ce != vr::VROverlayError_None) {
+    auto no_overlay = [&] {
         sock.send_line("{\"t\":\"error\",\"code\":4,\"msg\":\"overlay creation failed\"}");
+        floating.stop_threads();
         vr::VR_Shutdown();
         return 4;
-    }
-    main_up.overlay = dash;
-    thumb_up.overlay = thumb;
+    };
     const vr::HmdVector2_t scale = {{(float)W, (float)H}};
-    ov->SetOverlayWidthInMeters(dash, width_m);
-    ov->SetOverlayInputMethod(dash, vr::VROverlayInputMethod_Mouse);
-    ov->SetOverlayMouseScale(dash, &scale);
-    ov->SetOverlayFlag(dash, vr::VROverlayFlags_SendVRSmoothScrollEvents, true);
-    ov->SetOverlayFlag(dash, vr::VROverlayFlags_EnableClickStabilization, true);
-    ov->SetOverlayFlag(dash, vr::VROverlayFlags_EnableControlBarKeyboard, true);  // the control bar gets a keyboard button
+    auto make_tab = [&] {
+        const vr::EVROverlayError ce = ov->CreateDashboardOverlay("framecord.dashboard", "Frame Cord", &dash, &thumb);
+        logf("dashboard overlay create=%d handle=%llu thumbnail=%llu", (int)ce, (unsigned long long)dash, (unsigned long long)thumb);
+        if (ce != vr::VROverlayError_None) return false;
+        main_up.overlay = dash;
+        thumb_up.overlay = thumb;
+        ov->SetOverlayWidthInMeters(dash, width_m);
+        ov->SetOverlayInputMethod(dash, vr::VROverlayInputMethod_Mouse);
+        ov->SetOverlayMouseScale(dash, &scale);
+        ov->SetOverlayFlag(dash, vr::VROverlayFlags_SendVRSmoothScrollEvents, true);
+        ov->SetOverlayFlag(dash, vr::VROverlayFlags_EnableClickStabilization, true);
+        ov->SetOverlayFlag(dash, vr::VROverlayFlags_EnableControlBarKeyboard, true);  // the control bar gets a keyboard button
 
-    {  // thumbnail, once
-        std::vector<uint8_t> t = make_thumbnail();
-        vku::write_rect(gpu, thumb_up, t.data(), (size_t)THUMB * 4, 0, 0, THUMB, THUMB);
-        if (vku::copy_rect(gpu, thumb_up, 0, 0, THUMB, THUMB)) {
-            vr::EVROverlayError te = vku::submit(ov, gpu, thumb_up);
-            logf("thumbnail submitted result=%d", (int)te);
+        {  // thumbnail, once
+            const std::vector<uint8_t> t = thumbnail::pixels();
+            vku::write_rect(thumb_up, t.data(), (size_t)THUMB * 4, 0, 0, THUMB, THUMB);
+            if (vku::copy_rect(gpu, thumb_up, 0, 0, THUMB, THUMB)) {
+                vr::EVROverlayError te = vku::submit(ov, gpu, thumb_up);
+                logf("thumbnail submitted result=%d", (int)te);
+            }
         }
-    }
+        return true;
+    };
+    if (want_tab && !make_tab()) return no_overlay();
+    if (!want_tab) logf("no tab in SteamVR's menu (--no-tab)");
 
     // The call bar: a second, plain overlay. Failing to make it is not fatal.
     const float dash_h_m = width_m * (float)H / (float)W;
-    if (want_bar) {
+    if (want_bar && want_tab) {
         if (!bar.create(ov, gpu, "framecord.callbar", "Frame Cord Call bar", "call bar", {strips::tab_layout(win.window), strips::tab_layout(false)}, width_m / (float)W)) return no_vulkan();
         // Only this one may have the laser all the time: it is up only while the menu is
         if (bar.made) ov->SetOverlayFlag(bar.handle, vr::VROverlayFlags_MakeOverlaysInteractiveIfVisible, true);
@@ -573,10 +549,19 @@ int main(int argc, char **argv) {
     }
     if (!floating.create(sys, ov, gpu, main_up, page, [&](const char *line) { sock.send_line("%s", line); }, since_start)) return no_vulkan();
     if (win.window && !floating.has_window()) bar.set_layout(ov, 1);  // no Pop out without a window
+    if (!want_tab) {
+        // Without tab and window nothing would show Discord
+        if (!floating.has_window()) {
+            floating.destroy_all();
+            return no_overlay();
+        }
+        main_up.overlay = floating.window();  // gets the first picture, so that it has one when it is shown
+    }
     bool bar_pose_warned = false, bar_have_pose = false;
     fw::Pose bar_last;
     auto last_pose_check = Clock::now();
     bool kbd_open = false;
+    bool kbd_hid = false;  // we hid the tab's keyboard: its "closed", which may come late, is no news for the app
     bool restart_pending = false;
     Clock::time_point restart_at;
 
@@ -640,7 +625,7 @@ int main(int argc, char **argv) {
         sock.send_line("{\"t\":\"visible\",\"v\":%d}", visible ? 1 : 0);
     };
     auto set_tab = [&](bool v, const char *why) {
-        if (v == tab) return;
+        if (v == tab || !want_tab) return;
         tab = v;
         logf("dashboard overlay %s (%s)", v ? "visible" : "hidden", why);
         if (!v) page.release(Page::TAB);
@@ -685,7 +670,7 @@ int main(int argc, char **argv) {
                 sock.send_line("{\"t\":\"kbd_done\"}");
                 break;
             case vr::VREvent_KeyboardClosed:
-                if (windows_keyboard) break;
+                if (windows_keyboard || kbd_hid) break;
                 kbd_open = false;
                 logf("KeyboardClosed");
                 sock.send_line("{\"t\":\"kbd_closed\"}");
@@ -742,7 +727,7 @@ int main(int argc, char **argv) {
             // one keyboard at a time: whatever is asked for now, the window's ends unless it is for the window again
             if (!show || !win_kbd) floating.close_keyboard(show ? "the menu tab wants it" : "no field any more", false);
             if (!show) {
-                if (kbd_open) ov->HideKeyboard();
+                if (kbd_open) ov->HideKeyboard(), kbd_hid = true;
                 kbd_open = false;
                 logf("keyboard hidden");
                 return;
@@ -753,7 +738,7 @@ int main(int argc, char **argv) {
             jstr(line, "desc", desc);
             if (maxc <= 0 || maxc > 100000) maxc = 2000;
             if (win_kbd) {
-                if (kbd_open) ov->HideKeyboard(), kbd_open = false;
+                if (kbd_open) ov->HideKeyboard(), kbd_open = false, kbd_hid = true;
                 floating.keyboard(desc, kbd_flags);
                 return;
             }
@@ -766,6 +751,7 @@ int main(int argc, char **argv) {
                                                                 (vr::EGamepadTextInputLineMode)(multi ? 1 : vr::k_EGamepadTextInputLineModeSingleLine), kbd_flags,
                                                                 desc.c_str(), (uint32_t)maxc, "", 0);
             kbd_open = ke == vr::VROverlayError_None;
+            kbd_hid = false;
             logf("keyboard shown (%s line, max %ld) result=%d", multi ? "multi" : "single", maxc, (int)ke);
             if (ke != vr::VROverlayError_None) sock.send_line("{\"t\":\"kbd_closed\"}");
         } else if (t == "bar") {
@@ -784,6 +770,12 @@ int main(int argc, char **argv) {
             jint(line, "fresh", fresh), jint(line, "open", open), jint(line, "pin", pin), jint(line, "lock", lock), jint(line, "block", block);
             jfloat(line, "w", w), jstr(line, "pose", pose);
             floating.restore(fresh != 0, open != 0, pin != 0, lock != 0, block != 0, w, pose);
+        } else if (t == "window") {  // the buttons in the app's settings, what Pop out and Put back in the tab do
+            std::string what;
+            jstr(line, "do", what);
+            logf("window: %s asked for in the settings", what.c_str());
+            if (what == "show") floating.show_window();
+            else if (what == "put_back") floating.put_back_window();
         } else if (t == "quit_ack") {
             if (ending.on && !ending.acked) logf("the app is closing");
             ending.acked = true;
@@ -805,7 +797,7 @@ int main(int argc, char **argv) {
         if (need_full) x0 = 0, y0 = 0, x1 = W, y1 = H;
         const uint8_t *slot = shm.base + HDR_SIZE + (size_t)pend.slot * shm.stride * H;
         auto t0 = Clock::now();
-        vku::write_rect(gpu, main_up, slot + (size_t)y0 * shm.stride + (size_t)x0 * 4, shm.stride, x0, y0, x1 - x0, y1 - y0);
+        vku::write_rect(main_up, slot + (size_t)y0 * shm.stride + (size_t)x0 * 4, shm.stride, x0, y0, x1 - x0, y1 - y0);
         // Electron writes frame n + 2 into this slot while the counter is still n + 1, so any newer frame can mean a mixed
         // copy. The notice for the newer frame is on its way. The fence keeps the copy above before the counter read.
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -861,13 +853,14 @@ int main(int argc, char **argv) {
                 quit = true;
                 sys->AcknowledgeQuit_Exiting();
             } else if (floating.any()) floating.vr_event(e);
-            if (e.eventType == vr::VREvent_KeyboardClosed_Global && e.data.keyboard.overlayHandle == dash) {
+            if (e.eventType == vr::VREvent_KeyboardClosed_Global && want_tab && !kbd_hid && e.data.keyboard.overlayHandle == dash) {
                 kbd_open = false;
                 logf("KeyboardClosed (global)");
                 sock.send_line("{\"t\":\"kbd_closed\"}");
             }
         }
-        while (ov->PollNextOverlayEvent(dash, &e, sizeof e)) handle_event(e);
+        if (want_tab)
+            while (ov->PollNextOverlayEvent(dash, &e, sizeof e)) handle_event(e);
         if (bar.ok)
             while (ov->PollNextOverlayEvent(bar.handle, &e, sizeof e))
                 if (const int b = bar.event(e); b != strips::NONE) bar_click(b);
@@ -898,7 +891,7 @@ int main(int argc, char **argv) {
                 server_lost = true;
                 break;
             }
-            set_tab(ov->IsOverlayVisible(dash), "poll");
+            if (want_tab) set_tab(ov->IsOverlayVisible(dash), "poll");
         }
         if (bar.ok && tab && now - last_pose_check > std::chrono::milliseconds(200)) {  // the user may move the dashboard
             last_pose_check = now;
@@ -957,17 +950,19 @@ int main(int argc, char **argv) {
     }
     if (kbd_open) ov->HideKeyboard();
     kbd_open = false;  // lines are still read while SteamVR ends, and nothing may be called after VR_Shutdown
-    ov->HideOverlay(dash);
+    if (want_tab) ov->HideOverlay(dash);
     if (bar.made) ov->HideOverlay(bar.handle);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    ov->ClearOverlayTexture(dash);
-    ov->ClearOverlayTexture(thumb);
+    if (want_tab) {
+        ov->ClearOverlayTexture(dash);
+        ov->ClearOverlayTexture(thumb);
+    }
     floating.destroy_all();
     if (bar.made) {
         ov->ClearOverlayTexture(bar.handle);
         ov->DestroyOverlay(bar.handle);
     }
-    ov->DestroyOverlay(dash);
+    if (want_tab) ov->DestroyOverlay(dash);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     vr::VR_Shutdown();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

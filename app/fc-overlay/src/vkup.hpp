@@ -49,6 +49,7 @@ struct Upload {  // everything one overlay texture needs; all created once
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkFormat format = VK_FORMAT_UNDEFINED;  // the device's when not set before init_upload
     bool has_texture = false;  // SetOverlayTexture succeeded at least once
 };
 
@@ -260,10 +261,11 @@ inline bool init_device(Gpu &g, vr::IVRSystem *sys, vr::IVRCompositor *comp) {
 inline bool init_upload(Gpu &g, Upload &u, uint32_t w, uint32_t h) {
     u.w = w;
     u.h = h;
+    if (u.format == VK_FORMAT_UNDEFINED) u.format = g.format;
     g.owned.push_back(&u);
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = g.format;
+    ii.format = u.format;
     ii.extent = {w, h, 1};
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
@@ -320,11 +322,11 @@ inline bool init_upload(Gpu &g, Upload &u, uint32_t w, uint32_t h) {
 
 // Writes BGRA pixel rows (src, row pitch src_stride bytes, origin at the rectangle) into the
 // staging buffer at (x, y), swizzling if the image format is RGBA.
-inline void write_rect(const Gpu &g, Upload &u, const uint8_t *src, size_t src_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+inline void write_rect(Upload &u, const uint8_t *src, size_t src_stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     for (uint32_t r = 0; r < h; r++) {
         const uint8_t *s = src + (size_t)r * src_stride;
         uint8_t *d = u.mapped + ((size_t)(y + r) * u.w + x) * 4;
-        if (g.format == VK_FORMAT_B8G8R8A8_UNORM) {
+        if (u.format == VK_FORMAT_B8G8R8A8_UNORM) {
             memcpy(d, s, (size_t)w * 4);
         } else {
             for (uint32_t i = 0; i < w; i++) {
@@ -386,7 +388,7 @@ inline vr::EVROverlayError submit_to(vr::IVROverlay *ov, Gpu &g, Upload &u, vr::
     vt.m_nQueueFamilyIndex = g.family;
     vt.m_nWidth = u.w;
     vt.m_nHeight = u.h;
-    vt.m_nFormat = (uint32_t)g.format;
+    vt.m_nFormat = (uint32_t)u.format;
     vt.m_nSampleCount = 1;
     vr::Texture_t tex = {&vt, vr::TextureType_Vulkan, vr::ColorSpace_Auto};
     vr::EVROverlayError err = ov->SetOverlayTexture(overlay, &tex);

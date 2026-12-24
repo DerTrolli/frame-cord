@@ -5,6 +5,7 @@
 #include "../../fc-overlay/src/buttons.hpp"
 #include "../../fc-overlay/src/json.hpp"
 #include "../../fc-overlay/src/strips.hpp"
+#include "../../fc-overlay/src/thumbnail.hpp"
 #include "../../fc-overlay/src/window.hpp"
 
 #include <initializer_list>
@@ -131,7 +132,81 @@ static void seeing() {
     CHECK(!wrist_seen(aim_at(head.p, chip.p), facing(chip.p, chip.p + V3{0, -1, 0.1f}), true));  // the wrist is turned away
     Latch l{0.2, 0.15};
     CHECK(!l.update(true, 0) && !l.update(true, 0.1) && l.update(true, 0.21) && l.update(false, 0.3) && !l.update(false, 0.5));
-    CHECK(near(wrist_offset().z, {0, 1, 0}) && near(cross(wrist_offset().x, wrist_offset().y), wrist_offset().z));
+
+    // turned away: shows below 60 degrees, stays below 80
+    const Pose at_face = facing(chip.p, head.p), looking = aim_at(head.p, chip.p);
+    for (float deg : {0.0f, 55.0f, 59.0f, 61.0f, 70.0f, 79.0f, 81.0f, 120.0f}) {
+        const float a = deg / DEG;
+        const Pose c = at_face * Pose{{std::cos(a), 0, -std::sin(a)}, {0, 1, 0}, {std::sin(a), 0, std::cos(a)}, {}};
+        CHECK(wrist_seen(looking, c, false) == (deg < 60));
+        CHECK(wrist_seen(looking, c, true) == (deg < 80));
+        if (deg >= 80) CHECK(wrist_why(looking, c, true) == Why::TURNED_AWAY);
+    }
+
+    // on the back of the hand: outward to its own side, toward the arm, whatever the hand's middle is
+    for (int side : {0, 1}) {
+        const float out = side ? 1.0f : -1.0f;
+        CHECK(near(wrist_place(side, {}), {out * WRIST_OUT, 0, WRIST_BACK}));
+        CHECK(near(wrist_place(side, {0, -0.03f, 0.06f}), {out * WRIST_OUT, -0.03f, 0.06f + WRIST_BACK}));
+        for (int k = 0; k < 4; k++) {
+            const Pose p = wrist_pose(side, wrist_place(side, {}), k);
+            CHECK(sane(p) && near(p.z, {out, 0, 0}) && near(p.y, wrist_up(k)));
+        }
+    }
+    // the quarter turn that stands upright, for a forearm turned any way about the face
+    for (int deg = 0; deg < 360; deg += 5) {
+        const float a = deg / DEG;
+        const Pose arm{{1, 0, 0}, {0, std::cos(a), std::sin(a)}, {0, -std::sin(a), std::cos(a)}, {}};  // turned about x
+        const int k = wrist_quarter(arm, {0, 1, 0}, -1);
+        CHECK(angle(rotate(arm, wrist_up(k)), {0, 1, 0}) <= 45.1f);
+        // the one it had is kept a while past the diagonal, but not past 60 degrees or so
+        for (int was = 0; was < 4; was++) {
+            const float off = angle(rotate(arm, wrist_up(was)), {0, 1, 0});
+            const int now = wrist_quarter(arm, {0, 1, 0}, was);
+            if (off < 56) CHECK(now == was);
+            if (off > 62) CHECK(now != was);
+        }
+    }
+    CHECK(wrist_quarter({}, {1, 0, 0}, 2) == 2);  // lying flat (the head's up is the panel's normal): it stays
+
+    // where a controller points, learned from the pose action
+    Offset o;
+    const Pose good = aim_at({0, -0.02f, -0.06f}, {0, -0.5f, -1}), bad = aim_at(good.p, {0.5f, -0.5f, -1});
+    Pose dev;
+    double t = 0;
+    o.update(dev, good, t), o.update(dev, good, t += 0.05);
+    CHECK(!o.known);  // not yet
+    o.update(dev, good, t += 0.06);
+    CHECK(o.known && near(o.off.z, good.z, 0.001f));
+    o.update(dev, good, t += 0.05), o.update(dev, bad, t += 0.05), o.update(dev, good, t += 0.05), o.update(dev, good, t += 0.05);
+    CHECK(near(o.off.z, good.z, 0.001f));  // one outlier is not taken
+    Offset swing;  // a fast swing: the two poses do not belong together, they agree with each other all the same
+    for (int i = 0; i < 100; i++) swing.update(aim_at({}, {std::sin(i * 0.05f), 0, -std::cos(i * 0.05f)}), bad, i * 0.011);
+    CHECK(!swing.known);
+    CHECK(btn::rigid("frame_controller") && btn::rigid("knuckles") && !btn::rigid("fht_hand") && !btn::rigid("ft_pointer"));
+
+    for (int i = 0; i < (int)Why::COUNT; i++) CHECK(why_text((Why)i) && *why_text((Why)i));
+    Sparse sp;
+    CHECK(sp.say(0) && !sp.say(1) && !sp.say(9) && sp.say(10.5) && sp.more() == " (2 like this left out)" && sp.more().empty());
+
+    // placed by hand: kept in the settings file for each hand, nothing from further than 30 cm
+    char path[] = "/tmp/fc-wrist-XXXXXX";
+    close(mkstemp(path));
+    Settings put;
+    put.wrist[0][1] = {{0.1f, -0.02f, 0.05f}, true}, put.wrist[1][1] = {{0.03f, 0, 0.1f}, true};
+    CHECK(put.save(path));
+    Settings again;
+    again.load(path);
+    CHECK(!again.wrist[0][0].set && !again.wrist[1][0].set);
+    // a tracked hand has its own place
+    for (int hand = 0; hand < 2; hand++) CHECK(again.wrist[hand][1].set && near(again.wrist[hand][1].at, put.wrist[hand][1].at));
+    FILE *f = fopen(path, "w");
+    fputs("wrist_left = 0.4,0,0\nwrist_right = nan,0,0\n", f);
+    fclose(f);
+    Settings far;
+    far.load(path);
+    for (int i = 0; i < 4; i++) CHECK(!far.wrist[i / 2][i % 2].set);
+    unlink(path);
 }
 
 static void opening() {
@@ -550,6 +625,59 @@ static void resting() {
     CHECK(m.on);
 }
 
+// A held controller is never quite still: the pointer shakes by an angle, so by more metres the farther the window is.
+// Returns when the laser came on (below 0: not in 3 s); steady: it stayed on from then.
+static double trembling_aim(float degrees, float dist, float x, double hz, double phase, bool &steady) {
+    Aim a;
+    double t = 0, on_at = -1;
+    steady = true;
+    while (t < 3) {
+        const float shake = dist * degrees / DEG;
+        Hit h = at_panel(x + shake * (float)std::sin(6.283 * hz * t + phase), shake * (float)std::sin(6.283 * (hz + 1.3) * t + 2 * phase), 1);
+        h.dist = dist;
+        h.on = std::fabs(h.x) <= 0.5f + a.margin() && std::fabs(h.y) <= 0.3125f + a.margin();
+        const bool on = a.update(h, false, 1 + t);
+        if (on && on_at < 0) on_at = t;
+        steady &= on || on_at < 0;
+        t += a.since >= 0 || a.on ? 0.011 : 0.033;  // as fast as the helper's loop then is
+    }
+    return on_at;
+}
+static void shaking() {
+    // In the middle and 2 cm inside the edge, near and far: the laser comes within half a second and stays
+    for (float degrees : {0.3f, 0.7f, 1.0f, 1.3f})
+        for (float dist : {1.0f, 2.0f, 3.5f})
+            for (float x : {0.0f, 0.48f}) {
+                int late = 0;
+                for (int i = 0; i < 40; i++) {
+                    bool steady;
+                    const double on_at = trembling_aim(degrees, dist, x, 6 + 0.1 * i, 0.7 * i, steady);
+                    late += on_at < 0 || on_at > 0.5 || !steady;
+                }
+                CHECK(late <= 1);
+            }
+    // What the shake is allowed does not let a swing through, however far away the panel is
+    for (float speed : {2.0f, 4.0f, 8.0f})
+        for (float dist : {1.0f, 2.0f, 3.5f})
+            for (float w : {0.5f, 1.0f, 2.6f}) {
+                bool ever = false;
+                for (double dt : {0.011, 0.033})
+                    for (int phase = 0; phase < 10; phase++) {
+                        Aim a;
+                        for (double t = 0; t * speed < w + 1; t += dt) {
+                            Hit h = at_panel(-w / 2 - 0.5f + speed * (float)(t + phase * dt / 10), 0, w);
+                            h.dist = dist;
+                            ever |= a.update(h, false, 1 + t);
+                        }
+                    }
+                CHECK(!ever);
+            }
+    // and the log can say what held it back
+    Aim a;
+    for (int i = 0; i < 20; i++) a.update(at_panel(i * 0.066f - 0.6f, 0, 2.6f), false, 1 + i * 0.033);
+    CHECK(!a.on && a.wait == Aim::FAST && near(a.speed, 2, 0.1f));
+}
+
 // A hand that comes back pointing where the window could only follow with a leap lets go, any other takes hold anew
 static void returning() {
     const V3 eye{0, 1.6f, 0};
@@ -924,6 +1052,22 @@ static void drawing(const char *dir) {
     }
 }
 
+// The menu tab's picture is the app's icon (app/assets/frame-cord.svg): clear corners, the white speech bubble, the
+// dark visor with its two turquoise eyes. Colours are BGRA and may be off by the reduction to 64 of them.
+static void tab_picture() {
+    const std::vector<uint8_t> px = thumbnail::pixels();
+    CHECK(px.size() == (size_t)thumbnail::SIZE * thumbnail::SIZE * 4);
+    if (px.size() != (size_t)256 * 256 * 4) return;
+    auto is = [&](int x, int y, int r, int g, int b) {
+        const uint8_t *p = &px[((size_t)y * 256 + x) * 4];
+        return std::abs(p[0] - b) < 12 && std::abs(p[1] - g) < 12 && std::abs(p[2] - r) < 12 && p[3] > 240;
+    };
+    CHECK(px[3] == 0 && px[px.size() - 1] == 0);
+    CHECK(is(128, 75, 255, 255, 255));  // bubble
+    CHECK(is(80, 126, 35, 48, 122));    // visor
+    CHECK(is(100, 126, 63, 224, 208) && is(156, 126, 63, 224, 208));  // eyes
+}
+
 int main(int argc, char **argv) {
     geometry();
     aiming();
@@ -939,6 +1083,7 @@ int main(int argc, char **argv) {
     looking_up();
     reaching();
     resting();
+    shaking();
     pausing();
     seeing();
     opening();
@@ -950,6 +1095,7 @@ int main(int argc, char **argv) {
     moving_room();
     two_sources();
     button_names();
+    tab_picture();
     reading_json();
     drawing(argc > 1 ? argv[1] : nullptr);
     printf("%s  window: %d of %d checks passed\n", failed ? "FAIL" : "PASS", passed, passed + failed);

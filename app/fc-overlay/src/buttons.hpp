@@ -26,6 +26,10 @@ inline const Map MAPS[] = {
     {"oculus_touch", "x", "grip", "trigger"},
     {"ft_pointer", "", "", ""},
 };
+// A controller is one rigid thing: where it points follows from where it is. The "tip" of a tracked hand or of the Touch
+// and Gaze pointer is moved by gaze or touch.
+inline bool rigid(const std::string &type) { return type != "fht_hand" && type != "ft_pointer"; }
+
 // SteamVR's name of button b on that hand. show: what the owner chose for the Frame's own controller.
 inline std::string input_name(const std::string &type, int side, int b, const std::string &show) {
     for (const Map &m : MAPS)

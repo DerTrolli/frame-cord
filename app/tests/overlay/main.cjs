@@ -244,6 +244,11 @@ app.whenReady().then(async () => {
         await js("window.Vencord.Webpack.findByProps = window.__saved; 0");
     });
 
+    await test("settings buttons: what the settings page asks for reaches the helper", async () => {
+        overlay.windowButton("put_back");
+        await waitFor(() => logs.some(l => /window: put_back asked for in the settings/.test(l)), 5000, "helper heard it");
+    });
+
     await test("restart: click -> Electron answers and runs the launcher once; the helper does not start a second one", async () => {
         const n0 = launches().length;
         script("bar move 448 48"); script("bar down 448 48"); script("bar up 448 48");
