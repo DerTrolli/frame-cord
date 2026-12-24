@@ -20,13 +20,13 @@ Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
  src/main/frameEncoderCore.ts                  |   4 +
  src/preload/VesktopNative.ts                  |  17 +-
  src/renderer/components/ScreenSharePicker.tsx |  14 +-
- .../components/settings/FrameWindow.tsx       |   2 +-
+ .../components/settings/FrameWindow.tsx       |   6 +-
  src/renderer/frame/headsetView.ts             |  48 +++-
  src/renderer/frame/hwStream.ts                | 216 ++++++++++++++++--
  src/renderer/frame/streamStats.ts             |  10 +-
  src/renderer/patches/screenShareFixes.ts      |  90 ++++++--
  src/shared/frameStreams.ts                    |   6 +-
- 12 files changed, 423 insertions(+), 94 deletions(-)
+ 12 files changed, 425 insertions(+), 96 deletions(-)
 
 diff --git a/src/main/frameCamera.ts b/src/main/frameCamera.ts
 index 6c153b1..99dc881 100644
@@ -383,7 +383,7 @@ index 72ffb7d..a35c2a4 100644
              )}
          </Modal>
 diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
-index 58f626b..e938f66 100644
+index 58f626b..9b96dbc 100644
 --- a/src/renderer/components/settings/FrameWindow.tsx
 +++ b/src/renderer/components/settings/FrameWindow.tsx
 @@ -38,7 +38,7 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
@@ -395,6 +395,17 @@ index 58f626b..e938f66 100644
                  value={on}
                  onChange={v => (v ? switchOn() : (settings.frameWindow = false))}
              />
+@@ -65,8 +65,8 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
+             {status?.running && !status.trouble && (
+                 <>
+                     <Text size="sm">
+-                        Window hidden or locked? Press Show window. Out of sight? Press Put window back, then Show window:
+-                        it opens in front of you.
++                        Window hidden or locked? Press Show window. Out of sight? Press Put window back, then Show
++                        window: it opens in front of you.
+                         {status.tab && " Pop out in the Frame Cord tab of the SteamVR menu shows it too."}
+                     </Text>
+                     <Button variant="secondary" onClick={() => VesktopNative.frameWindow.action("show")}>
 diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
 index 2e48e21..ca35322 100644
 --- a/src/renderer/frame/headsetView.ts
