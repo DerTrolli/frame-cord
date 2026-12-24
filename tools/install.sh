@@ -1211,6 +1211,17 @@ wc_app_mains() {
   done
 }
 
+# Was the window's marker written by the app that runs now (after its start, a second of rounding allowed)?
+wc_marker_is_new() {
+  local p age mark
+  mark="$(stat -c %Y "$WC_GUARD" 2>/dev/null)" || return 1
+  for p in $(wc_app_mains); do
+    age="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
+    [ -n "$age" ] && [ "$mark" -ge $(($(date +%s) - age - 1)) ] && return 0
+  done
+  return 1
+}
+
 wc_stop() {
   [ -n "$WC_LAUNCHER" ] || return 0
   if kill -0 "$WC_LAUNCHER" 2>/dev/null; then
@@ -1255,14 +1266,15 @@ do_window_check() {
   [ -n "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$i" ] || export XDG_RUNTIME_DIR="$i"
   # The app belongs into the gamescope session. A terminal in the KDE desktop has that desktop's display instead:
   # without these variables the launcher takes the session's own, as it does over SSH.
-  if [ "${XDG_CURRENT_DESKTOP:-gamescope}" != gamescope ] &&
-    systemctl --user show-environment 2>/dev/null | grep -qx 'XDG_CURRENT_DESKTOP=gamescope'; then
+  i=""
+  [ "${XDG_CURRENT_DESKTOP:-gamescope}" = gamescope ] || i="$(timeout 5 systemctl --user show-environment 2>/dev/null)"
+  if grep -qx 'XDG_CURRENT_DESKTOP=gamescope' <<<"$i" && grep -qE '^(WAYLAND_)?DISPLAY=.' <<<"$i"; then
     unset DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
   fi
 
   version="$(current_version || true)"
   [ -z "$(wc_app_mains)" ] || WC_WAS_RUNNING=1
-  if have pactl && i="$(pactl list source-outputs 2>/dev/null)"; then
+  if have pactl && i="$(timeout 5 pactl list source-outputs 2>/dev/null)"; then
     if grep -q 'application.process.binary = "frame-cord"' <<<"$i"; then
       die "Problem: Frame Cord is using the microphone: you seem to be in a call. Leave it, then run this again."
     fi
@@ -1271,8 +1283,8 @@ do_window_check() {
     sleep 5
   fi
   WC_KEEP=""
-  # "running" while the app runs is no bad end: closing it for the test removes it
-  if [ -f "$WC_GUARD" ] && { [ "$WC_WAS_RUNNING" = 0 ] || grep -q '"off"' "$WC_GUARD"; }; then
+  # "running", written by the app that runs now, is no bad end: closing it for the test removes it. An older one is.
+  if [ -f "$WC_GUARD" ] && { grep -q '"off"' "$WC_GUARD" || ! wc_marker_is_new; }; then
     WC_KEEP="$(cat "$WC_GUARD" 2>/dev/null)"
   fi
   trap 'wc_restore; cleanup' EXIT
@@ -1310,8 +1322,11 @@ do_window_check() {
   # What the run itself wrote
   run="$(awk '/window check: start$/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$LOG" 2>/dev/null)"
   starts="$(grep -c 'launcher: starting ' <<<"$run")"
-  grep -q 'launcher: stopped$' <<<"$run" && full=1 # by its time box, not because the app ended
-  if [ "$starts" -gt 1 ] || { [ -z "$full" ] && grep -qE 'launcher: .*another (launch|instance)' <<<"$run"; }; then
+  # "stopped": by a TERM to the launcher, its time box if the time is right, not because the app ended
+  grep -q 'launcher: stopped$' <<<"$run" && full=1
+  # Another launcher closes our run first, and starts its own once everything of ours is gone
+  if awk '/launcher: starting / { s = 1 } s && /launcher: closing a running instance/ { f = 1 } END { exit !f }' <<<"$run" ||
+    [ "$starts" -gt 1 ] || { [ -z "$full" ] && grep -qE 'launcher: .*another (launch|instance)' <<<"$run"; }; then
     # From Steam, for example. The log and the marker now belong to that run: leave both, and the app, alone.
     WC_STARTED=0
     log "window check: started a second time"
@@ -1324,6 +1339,9 @@ do_window_check() {
     app_log=/dev/null
   elif [ "${#problems[@]}" = 0 ] && [ -z "$full" ]; then
     problems+=("Frame Cord ended by itself after $ran seconds.")
+  elif [ "${#problems[@]}" = 0 ] && [ "$ran" -lt $((WC_SECONDS - 1)) ]; then
+    problems+=("The test was stopped after $ran of $WC_SECONDS seconds, so this says nothing. Run it again.")
+    mark=0
   fi
   lines=""
   if [ -f "$app_log" ]; then

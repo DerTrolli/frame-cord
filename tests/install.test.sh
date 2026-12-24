@@ -1499,6 +1499,30 @@ case_window_check_second_start() {
   expect "all closed" wait_for 5 app_gone
 }
 
+# The launcher of the test gets a TERM from somebody else: too short to say anything.
+case_window_check_cut_short() {
+  publish 1.0.0
+  installed
+  vr_stubs
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 bash "$INSTALL" --window-check >"$OUT" 2>&1 &
+  local wc=$!
+  expect "test is running" wait_for 8 test -s "$HOME/record/overlay"
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait "$wc"; rc=$?
+  expect "exit 1" eq "$rc" 1
+  expect "says why" has "$OUT" "The test was stopped after"
+  expect "not marked as off" absent "$MARK"
+  # a second launcher that has closed our run, but waits for the rest of it before it starts its own
+  : >"$HOME/record/overlay"
+  printf '#!/bin/sh\nsleep 1; echo "2026-01-01 00:00:00 launcher: closing a running instance" >>"%s"\n' "$BASE/launcher.log" >"$HOME/record/during"
+  chmod +x "$HOME/record/during"
+  echo 0 >"$HOME/record/crash"
+  FRAME_CORD_WINDOW_CHECK_SECONDS=20 check
+  expect "closed by another start: exit 1" eq "$RC" 1
+  expect "closed by another start: says so" has "$OUT" "started a second time during the test"
+  expect "closed by another start: not marked as off" absent "$MARK"
+}
+
 # With the window on and Frame Cord running, its marker says "running": that is no bad end to keep.
 case_window_check_running_window() {
   publish 1.0.0
@@ -1519,6 +1543,20 @@ case_window_check_running_window() {
   printf '{"state":"running"}\n' >"$MARK"
   check
   expect "left over: kept" has "$MARK" '"running"'
+  # also when Frame Cord runs, with its window off because of that
+  cat >"$HOME/record/during" <<'SH'
+#!/bin/sh
+[ -z "$FRAME_CORD_OVERLAY" ] || rm -f "$HOME/.config/frame-cord/overlay-run.json"
+SH
+  touch -d '-1 minute' "$MARK"
+  : >"$HOME/record/overlay"
+  "$LAUNCHER" </dev/null >/dev/null 2>&1 &
+  wait_for 5 test -s "$HOME/record/overlay"
+  check
+  expect "left over, Frame Cord open: exit 0" eq "$RC" 0
+  expect "left over, Frame Cord open: kept" has "$MARK" '"running"'
+  pkill -TERM -u "$(id -u)" -f "(^|/)bash $LAUNCHER" 2>/dev/null
+  wait_for 5 app_gone
 }
 
 # How it is called matters: no terminal any more, a terminal of the KDE desktop, a pactl that does not answer.
@@ -2300,7 +2338,7 @@ CASES=(
   update_bad_checksum update_offline update_cut_off update_keeps_autostart update_app_quits
   update_keeps_running_version update_running_was_rolled_back
   window_check_refuses window_check_passes window_check_problems window_check_restores
-  window_check_second_start window_check_running_window window_check_shells
+  window_check_second_start window_check_cut_short window_check_running_window window_check_shells
 )
 
 FAILED=0 RAN=0

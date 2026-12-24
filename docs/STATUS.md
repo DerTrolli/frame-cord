@@ -22,7 +22,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | --- | --- |
 | The app of 0.26.0 | All pass: headset view 33, unit 115, welcome screen 8, end to end 17, settings and picker 13, launch screen 10, update button 47 |
 | The SteamVR window and tab, against a mock of SteamVR | All pass: app side 28, page 10, rules 1769 checks, helper 25, window and wrist buttons 29, end to end with real Electron 38, probes all |
-| Installer and launcher, with stand-ins for the app, SteamVR and GitHub | 71 of 71 |
+| Installer and launcher, with stand-ins for the app, SteamVR and GitHub | 72 of 72 |
 
 CI runs upstream's own lint and type checks and builds and launches the real ARM64 app, since Dec 24 on pull requests too.
 

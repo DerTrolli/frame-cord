@@ -13,9 +13,9 @@ did not end well it stays off until switched on again. Tested against a
 mock of SteamVR, not tried in a headset.
 ---
  src/main/frame.ts                             |  24 --
- src/main/frameOverlay.ts                      | 364 ++++++++++++++----
+ src/main/frameOverlay.ts                      | 361 ++++++++++++++----
  src/main/frameOverlayCore.ts                  | 155 +++++++-
- src/main/frameOverlayGuard.ts                 | 105 +++++
+ src/main/frameOverlayGuard.ts                 | 110 ++++++
  src/main/frameRestart.ts                      |   8 +-
  src/main/frameWindow.ts                       | 131 +++++++
  src/main/main.ts                              |   4 +-
@@ -31,7 +31,7 @@ mock of SteamVR, not tried in a headset.
  src/renderer/index.ts                         |   2 +
  src/shared/IpcEvents.ts                       |   6 +
  src/shared/settings.d.ts                      |   6 +
- 19 files changed, 1184 insertions(+), 157 deletions(-)
+ 19 files changed, 1187 insertions(+), 156 deletions(-)
  create mode 100644 src/main/frameOverlayGuard.ts
  create mode 100644 src/main/frameWindow.ts
  create mode 100644 src/renderer/components/settings/FrameWindow.tsx
@@ -92,7 +92,7 @@ index dd86e9c..d92b03f 100644
  
  /** Logs which GPU features Chromium enabled (ends up in app.log), once. Call after app ready. */
 diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
-index 30d03c1..09c00c5 100644
+index 30d03c1..0b7d719 100644
 --- a/src/main/frameOverlay.ts
 +++ b/src/main/frameOverlay.ts
 @@ -4,21 +4,21 @@
@@ -230,7 +230,7 @@ index 30d03c1..09c00c5 100644
 +    private stallTimer: NodeJS.Timeout | null = null;
 +    private stallWarned = false;
 +    private loaded = false; // before the first page is there, no picture is no fault
-+    private laserAt = -Infinity; // the laser's last press
++    private laserAt = -Infinity; // the laser's last press or release
 +    private winLine: string | null = null; // the helper's last word about the window, for the next helper
 +    private crashes = 0;
 +    private watchTimer: NodeJS.Timeout | null = null;
@@ -440,7 +440,7 @@ index 30d03c1..09c00c5 100644
                  this.log(`helper ready (pid ${m.pid}, ${m.w}x${m.h})`);
 +                if (m.v)
 +                    this.log(`floating window: ${m.window ? "yes" : "no"}, wrist buttons: ${m.wrist ? "yes" : "no"}`);
-+                this.compositor.look();
++                this.compositor.connected();
 +                // the window as the last helper left it, before anything can be shown
 +                this.send(this.winLine ?? WIN_FRESH_LINE);
                  // paint until the first frame is out so that the overlay has a texture, then wait for "visible"
@@ -474,7 +474,7 @@ index 30d03c1..09c00c5 100644
                      this.fullRepaint();
                  }
                  break;
-@@ -514,26 +658,59 @@ export class FrameOverlay {
+@@ -514,26 +658,58 @@ export class FrameOverlay {
          }
      }
  
@@ -526,12 +526,10 @@ index 30d03c1..09c00c5 100644
      private sendInput(m: HelperMessage) {
          try {
              const events = this.input.map(m);
--            if (events.length && m.t === "mouse" && m.k === "down") this.focusPage();
++            // the release counts too: a field that gets the focus late reports its press only then
++            if (events.length && m.t === "mouse" && m.k !== "move") this.laserAt = Date.now();
+             if (events.length && m.t === "mouse" && m.k === "down") this.focusPage();
 -            for (const e of events) this.wc.sendInputEvent(e as any);
-+            if (events.length && m.t === "mouse" && m.k === "down") {
-+                this.laserAt = Date.now();
-+                this.focusPage();
-+            }
 +            for (const e of events) {
 +                const at = this.fit ? fromOverlay(this.fit, e.x, e.y) : e;
 +                this.wc.sendInputEvent({ ...e, x: Math.round(at.x), y: Math.round(at.y) } as any);
@@ -539,7 +537,7 @@ index 30d03c1..09c00c5 100644
          } catch (e) {
              this.log(`input failed: ${String(e)}`);
          }
-@@ -543,7 +720,10 @@ export class FrameOverlay {
+@@ -543,7 +719,10 @@ export class FrameOverlay {
          if (this.painting === on) return;
          this.painting = on;
          try {
@@ -551,7 +549,7 @@ index 30d03c1..09c00c5 100644
                  this.wc.startPainting();
                  this.wc.setFrameRate(this.fps);
              } else this.wc.stopPainting();
-@@ -552,6 +732,71 @@ export class FrameOverlay {
+@@ -552,6 +731,71 @@ export class FrameOverlay {
          }
      }
  
@@ -623,7 +621,7 @@ index 30d03c1..09c00c5 100644
      // ---- frames ------------------------------------------------------------------------------
  
      private paint(dirty: Electron.Rectangle, image: NativeImage) {
-@@ -559,14 +804,27 @@ export class FrameOverlay {
+@@ -559,14 +803,27 @@ export class FrameOverlay {
              this.framesSkipped++;
              return;
          }
@@ -656,7 +654,7 @@ index 30d03c1..09c00c5 100644
          const slot = (this.counter + 1) & 1; // the slot the helper is not reading
          const base = slotOffset(slot, this.w, this.h);
          try {
-@@ -596,33 +854,9 @@ export class FrameOverlay {
+@@ -596,33 +853,9 @@ export class FrameOverlay {
          }
          if (!this.firstFrameSent) {
              this.firstFrameSent = true;
@@ -918,10 +916,10 @@ index 6a49fab..1db7647 100644
      | { kind: "key"; key: "Backspace" | "Enter" | "Tab" | "Left" | "Right" | "Up" | "Down" | "Delete" };
 diff --git a/src/main/frameOverlayGuard.ts b/src/main/frameOverlayGuard.ts
 new file mode 100644
-index 0000000..e16a8c3
+index 0000000..8f148c0
 --- /dev/null
 +++ b/src/main/frameOverlayGuard.ts
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,110 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -1004,7 +1002,12 @@ index 0000000..e16a8c3
 +        this.compositor = compositor;
 +        this.server = server;
 +        this.misses = 0;
++    }
++
++    /** A helper is connected, so SteamVR runs (again). Its compositor may still be on the way. */
++    connected() {
 +        this.ended = false;
++        this.look();
 +    }
 +
 +    /** SteamVR told the helper that it quits. Its compositor may be gone well before its server. */

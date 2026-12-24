@@ -368,8 +368,12 @@ test("protection: the compositor counts as gone only while its server lives on, 
     eq(w.gone(), false, "still there for a moment");
     kill(11);
     eq([w.gone(), w.gone(), w.gone()], [false, false, false], "a normal end, however long the server stays");
-    put(11, "vrcompositor"); w.look(); kill(11);
-    eq([w.gone(), w.gone()], [false, true], "SteamVR is back and a helper connected: watched again");
+    w.connected();  // SteamVR is back, its compositor not yet
+    eq(w.gone(), false, "nothing to miss yet");
+    put(11, "vrcompositor");
+    eq([w.gone(), w.gone()], [false, false], "it is there now");
+    kill(11);
+    eq([w.gone(), w.gone()], [false, true], "and watched again");
     // the helper was connected before the compositor ran
     const early = new c.CompositorWatch(proc);
     early.look();
