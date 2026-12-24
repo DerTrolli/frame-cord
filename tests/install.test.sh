@@ -165,7 +165,7 @@ mktar() {
   cat >"$st/vesktop-$ver-arm64/frame-cord" <<APP
 #!/usr/bin/env bash
 mkdir -p "\$HOME/record"
-{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "libs=\${LD_LIBRARY_PATH:-}\${LD_PRELOAD:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
+{ echo "version=$ver"; for a in "\$@"; do echo "arg=\$a"; done; echo "env=\${FC_TEST_VAR:-}"; echo "display=\${DISPLAY:-}"; echo "desktop=\${XDG_CURRENT_DESKTOP:-}"; echo "libs=\${LD_LIBRARY_PATH:-}\${LD_PRELOAD:-}"; echo "steam=\${FRAME_CORD_STEAM:-}"; echo "nice=\$(ps -o ni= -p \$\$ | tr -d ' ')"; } >"\$HOME/record/last"
 echo x >>"\$HOME/record/count"
 [ -x "\$HOME/record/on-start" ] && "\$HOME/record/on-start"
 # Crash on demand: each line of record/crash is used up by one run.
@@ -438,6 +438,7 @@ case_started_by_steam() {
   LD_LIBRARY_PATH="$steam" LD_PRELOAD="$steam/overlay.so" "$LAUNCHER" 2>/dev/null
   expect "app started" eq "$(recorded version)" 1.7.3-frame.25
   expect "app does not get Steam's library paths" eq "$(recorded libs)" ""
+  expect "app is told that Steam started it" eq "$(recorded steam)" 1
   expect "background update works" wait_for 15 cur_is 0.26.0
   settle
   expect "launcher.log says so" has "$BASE/launcher.log" "started by Steam: left its library paths out"
@@ -449,6 +450,7 @@ case_started_by_steam() {
   "$LAUNCHER"
   settle
   expect "a normal start logs nothing about it" not_has "$BASE/launcher.log" "started by Steam"
+  expect "and the app is not told so" eq "$(recorded steam)" ""
 }
 
 case_offline_fast() {
@@ -1052,8 +1054,8 @@ case_replaced_keeps_crash_log() {
 # means old installs never pick the change up (the app refreshes a launcher only when the
 # bundled installer's version is higher). Edit the template: bump the version line in it,
 # then update both values here (the failure message prints the new hash).
-LAUNCHER_VERSION_EXPECTED=7
-LAUNCHER_SHA_EXPECTED=36bff26fb1e186b7eaa3118deb3cb15ba5615fb39c845b3d0d717522e3a382a8
+LAUNCHER_VERSION_EXPECTED=8
+LAUNCHER_SHA_EXPECTED=3eef3994f578985206e0a1728962e21ac86e85ee4ce3624f97c8c624d7a5cf7d
 
 heredoc_sha() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sha256sum | cut -d' ' -f1; }
 heredoc_version() { awk "/<<.LAUNCHER.\$/{f=1;next} /^LAUNCHER\$/{f=0} f" "$INSTALL" | sed -n 's/^# frame-cord-launcher-version: \([0-9][0-9]*\)$/\1/p' | head -n1; }

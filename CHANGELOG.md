@@ -2,6 +2,23 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 0.27.0 (Dec 24)
+Fixes from the first test of 0.26.0 in the headset, and Steam's keyboard. Tested with stand-ins for the headset only. **Nothing of it was tried on a Frame.**
+
+- **Go Live: you see your own stream again.** With the hardware encoder your own view was black. It is now a small copy of the picture, about five times a second; viewers get the full one. (Patch 0045.)
+- **Go Live: the dialog opens at once,** its preview follows. Pressing share several times no longer opens several dialogs. (Patch 0045.)
+- **Go Live says that it is starting.** From the press until the dialog is there, and from its Go Live button until the stream runs, the window is covered, names the step and takes no clicks. (Patch 0047.)
+- **A new resolution or frame rate picked while you stream now reaches the stream.** Viewers see a short freeze while the encoder restarts. If the new setting gives no picture, the stream goes back to the one before and says so. "1080p (test)" can be picked during a stream too, if your account and the encoder allow it; otherwise a message says so, and Discord's menu shows what is really sent. (Patch 0048.)
+- A saved 1080p could start a 1080p stream although the dialog showed 720p. (Patch 0048.)
+- **SteamVR window: steadier laser.** It comes to a hand that shakes a little, also when the window is far away, and stays a moment longer after moving or resizing. It should no longer blink when SteamVR withholds where a hand points while the laser is on.
+- **Wrist buttons on the back of the hand,** upright however the arm is held, and still there when the wrist turns a little. To move them, point at them with the other hand and hold grab; the place is kept for each side, and separately for controllers and tracked hands.
+- In a locked window that still takes clicks, a text field opens Frame Cord's own keyboard.
+- **The log says more:** why each laser goes off, how each grab begins and ends, where the wrist buttons are and why they come and go, how long each step of Go Live takes, and what really goes out to viewers.
+- **One Frame Cord in the SteamVR menu.** Started from Steam, the window no longer adds a tab next to the app's own window. "Show window" (also unlocks) and "Put window back" are in the settings. Where the tab stays, it has Frame Cord's icon. (Patch 0046.)
+- **Steam's keyboard, or the one installed instead, in the SteamVR window.** A pressed text field asks SteamVR for its keyboard and Discord keeps the whole window. If none appears, Frame Cord's own opens, after the second time for the rest of the run. A keyboard that a game has open is left alone. The setting "Keyboard in the window" picks Steam's or Frame Cord's (English or German). (Patch 0044.)
+- **Keyboard of the tab in the SteamVR menu:** asks SteamVR to send each key as it is pressed. Before, SteamVR may have kept the text to itself (from the comments in its header file, not seen).
+- Launcher v8 tells the app when Steam started it. This part does not wait for a release.
+
 ## 0.26.0 (Dec 24)
 Built on Vesktop 1.7.3, like frame.25. Everything here is covered by automated tests with stand-ins for the headset. Nothing of it has been seen on a Frame yet.
 

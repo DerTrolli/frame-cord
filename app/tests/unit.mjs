@@ -3,6 +3,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import vm from "node:vm";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { bundleMain, loader, runFfmpeg, tmpdir } from "./lib.mjs";
@@ -620,6 +621,103 @@ test("stop(): kills the encoder, no retry", async () => {
     eq(fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n").length, 1, "spawns");
 });
 
+// ---- a change of quality during a stream (main process) ----------------------------------------
+/** A running stream through the IPC handlers, and a change asked for it. */
+async function changeScenario(input, extra = {}) {
+    const dir = tmpdir(), sender = fakeSender(31);
+    const f = path.join(dir, "ffmpeg.sh");
+    // the question to the camera (it delivers, unless it is off) is answered at once; a run at 320 wide can be made to say nothing
+    fs.writeFileSync(f, `#!/bin/bash
+case "$*" in *"-f null"*) [ -e "${dir}/camera-off" ] && touch "${dir}/asked-off" && exec sleep 60; exit 0;; esac
+echo $$ >> "${dir}/pids"
+echo "$*" >> "${dir}/spawns.log"
+case "$*" in *scale=320:*) [ -e "${dir}/silent" ] && exec sleep 60;; esac
+exec /usr/bin/ffmpeg "$@"
+`, { mode: 0o755 });
+    const c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: input, FRAME_CORD_HWENC_CODEC: "libx264",
+        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_SCALER: "cpu", XDG_CURRENT_DESKTOP: "", ...extra });
+    c.enc.registerFrameEncoder();
+    const start = o => c.handlers.get(IPC.START)({ sender }, o);
+    const units = take => sender.sent.filter(m => m.ch === IPC.AU && m.a[3] === take);
+    await start({ width: 640, height: 360, fps: 30, streamId: "s" });
+    await until(() => units(0).length, 10000, "running");
+    const spawns = () => fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
+    return { c, dir, sender, start, units, spawns };
+}
+test("change: the old encoder is gone before the new one starts, which runs at the new size and rate", async () => {
+    const s = await changeScenario(LONG);
+    try {
+        const old = pids(s.dir)[0];
+        eq(await s.start({ width: 320, height: 180, fps: 60, streamId: "s", take: 1 }), true, "started");
+        assert(!alive(old), "old ffmpeg gone when start() answers");
+        await until(() => s.units(1).length, 10000, "units of the new run");
+        assert(s.units(1)[0].a[1], "a keyframe first");
+        const types = nalTypes(s.units(1)[0].a[0]);
+        assert(types.includes(7) && types.includes(8), "with SPS and PPS: " + types);
+        const [first, second] = s.spawns();
+        assert(first.includes("scale=640:360") && second.includes("scale=320:180") && second.includes("fps=60") && second.includes("-g 60"), second);
+        assert(second.includes("-b:v 2500000"), "bitrate for the new size: " + second);
+        eq(s.sender.sent.filter(m => m.ch === IPC.ENDED).length, 0, "no end reported for the replaced one");
+    } finally { s.c.enc.stop(); }
+});
+test("change: a setting that gives no picture is given up once, and going back works", async () => {
+    const s = await changeScenario(LONG, { FRAME_CORD_HWENC_WATCHDOG_MS: "700", FRAME_CORD_HWENC_STALL_MS: "600" });
+    try {
+        fs.writeFileSync(path.join(s.dir, "silent"), "");
+        await s.start({ width: 320, height: 180, fps: 30, streamId: "s", take: 1 });
+        await until(() => s.sender.sent.some(m => m.ch === IPC.ENDED), 15000, "given up");
+        eq(s.spawns().length, 2, "no retries of the silent setting");
+        eq(await s.start({ width: 640, height: 360, fps: 30, streamId: "s", take: 2 }), true, "back");
+        await until(() => s.units(2).length, 10000, "pictures again");
+    } finally { s.c.enc.stop(); }
+});
+/** Makes the running ffmpeg hang without ending. */
+const hang = s => process.kill(pids(s.dir).at(-1), "SIGSTOP");
+test("change: a setting that has worked keeps its one restart through a camera pause", async () => {
+    const s = await changeScenario(LONG, { FRAME_CORD_HWENC_WATCHDOG_MS: "700", FRAME_CORD_HWENC_STALL_MS: "600" });
+    const off = path.join(s.dir, "camera-off");
+    try {
+        await s.start({ width: 320, height: 180, fps: 30, streamId: "s", take: 1 });
+        await until(() => s.units(1).length, 10000, "the new setting works");
+        fs.writeFileSync(off, "");
+        hang(s);
+        await until(() => fs.existsSync(path.join(s.dir, "asked-off")), 10000, "the camera was asked and gave nothing");
+        await sleep(300);
+        fs.writeFileSync(path.join(s.dir, "silent"), ""); // the ones to come give nothing
+        fs.rmSync(off);
+        await until(() => s.sender.sent.some(m => m.ch === IPC.ENDED), 20000, "given up in the end");
+        eq(s.spawns().length, 4, "stream, change, afresh after the pause, one restart");
+    } finally { s.c.enc.stop(); }
+});
+test("change: a restart that was used up before does not count for the new setting", async () => {
+    const s = await changeScenario(LONG, { FRAME_CORD_HWENC_WATCHDOG_MS: "3000", FRAME_CORD_HWENC_STALL_MS: "600" });
+    try {
+        hang(s);
+        await until(() => s.spawns().length === 2, 10000, "restarted");
+        await s.start({ width: 320, height: 180, fps: 30, streamId: "s", take: 1 });
+        await until(() => s.units(1).length, 10000, "the new setting works");
+        hang(s);
+        await until(() => s.spawns().length === 4, 10000, "restarted as well");
+        const before = s.units(1).length;
+        await until(() => s.units(1).length > before + 5, 10000, "pictures again");
+        eq(s.sender.sent.filter(m => m.ch === IPC.ENDED).length, 0, "the stream goes on");
+    } finally { s.c.enc.stop(); }
+});
+test("change: refused for another stream or a stopped one, and cancelled by a stop meanwhile", async () => {
+    const s = await changeScenario(LONG);
+    try {
+        eq(await s.start({ width: 320, height: 180, fps: 30, streamId: "older", take: 1 }), false, "another id");
+        eq(await s.c.handlers.get(IPC.START)({ sender: fakeSender(32) }, { width: 320, height: 180, fps: 30, streamId: "s", take: 1 }), false, "another page");
+        assert(alive(pids(s.dir)[0]), "the running one untouched");
+        const changing = s.start({ width: 320, height: 180, fps: 30, streamId: "s", take: 1 });
+        await s.c.handlers.get(IPC.STOP)({ sender: s.sender }, "s");
+        eq(await changing, false, "cancelled");
+        await sleep(300);
+        eq(s.spawns().length, 1, "nothing new spawned");
+        eq(await s.start({ width: 320, height: 180, fps: 30, streamId: "s", take: 2 }), false, "stopped stays stopped");
+    } finally { s.c.enc.stop(); }
+});
+
 // ---- worker (vaapiH264.js) logic in a vm -------------------------------------------------
 function loadWorker() {
     const listeners = {};
@@ -820,6 +918,7 @@ function camHarness(over = {}, opts = {}) {
         },
         execSync: (cmd, args) => { h.calls.push("sync " + [cmd, ...args].join(" ")); if (args[1] === "start") h.active = true; return { code: 0, stdout: "" }; },
         findDevice: () => h.device, isReadable: () => h.readable, consumers: () => h.users,
+        producing: () => h.t >= (h.producerAt ?? Infinity),
         markerExists: () => h.marker, writeMarker: () => (h.marker = true), removeMarker: () => (h.marker = false),
         now: () => h.t,
         sleep: ms => new Promise(r => h.timers.push({ at: h.t + ms, fn: r })),
@@ -963,6 +1062,33 @@ test("camera: findDeviceUsers scans /proc fds, ignores the v4l2cam producer and 
     eq(c.findDeviceUsers("/dev/video99", "/nonexistent", 0), [], "no /proc");
 });
 
+
+test("camera: the log says when during the wait the unit was up, the device there and the producer had it open", async () => {
+    const h = camHarness({ active: false, marker: true, producerAt: 700 });
+    await h.cam.init();
+    const p = h.cam.ensure();
+    await h.advance(4000);
+    await p;
+    eq(h.logs.at(-1), "[FrameCord] camera ready /dev/video99 after 3500 ms (unit active after 0 ms, device there after 0 ms, producer has it open after 750 ms)", "line");
+    const asked = h.calls.filter(c => c.includes("is-active")).length;
+    assert(asked <= 2, "the unit is not asked again once it is up: " + asked);
+    const no = camHarness({ active: false, marker: true, device: null });
+    await no.cam.init();
+    const q = no.cam.ensure();
+    await no.advance(7000);
+    await q;
+    assert(no.logs.at(-1).includes("unit active after 0 ms, device there: not seen, producer has it open: not seen"), no.logs.at(-1));
+});
+test("camera: the producer is found apart from the users", () => {
+    const c = load();
+    const root = tmpdir();
+    for (const [pid, cmdline] of [[100, "ffmpeg"], [101, "steamvr-v4l2cam"]]) {
+        fs.mkdirSync(path.join(root, String(pid), "fd"), { recursive: true });
+        fs.writeFileSync(path.join(root, String(pid), "cmdline"), cmdline);
+        fs.symlinkSync("/dev/video99", path.join(root, String(pid), "fd", "3"));
+    }
+    eq(c.findDeviceHolders("/dev/video99", root, 0), { users: [100], producers: [101] }, "holders");
+});
 
 // ---- renderer getUserMedia wrapper ---------------------------------------------------------
 const wrapperJs = path.join(work, "cameraOnDemand.cjs");
@@ -1544,6 +1670,148 @@ test("signals: start env line says which display variables were set", () => {
     const c = load();
     const l = c.startEnvLine({ DISPLAY: ":0", XDG_CURRENT_DESKTOP: "gamescope" });
     assert(l.includes("DISPLAY=:0") && l.includes("WAYLAND_DISPLAY=unset") && l.includes("XDG_CURRENT_DESKTOP=gamescope"), l);
+});
+
+// ---- the streamer's own preview -------------------------------------------------------------
+const PREVIEW_BYTES = 288 * 162 * 1.5;
+// the source ends by itself: a -t would end only the first of the two outputs, and ffmpeg would go on
+const ENDING = "-f lavfi -i testsrc2=size=1920x1080:rate=72:duration=2";
+const previews = target => target.sent.filter(m => m.ch === "FC_HWENC_PREVIEW");
+const meanLuma = frame => frame.subarray(0, 288 * 162).reduce((a, b) => a + b, 0) / (288 * 162);
+/** Real ffmpeg with the app's own arguments; fd 3 is read unless `read` is false. */
+function withPreview(c, input, { read = true } = {}) {
+    const env = { FRAME_CORD_HWENC_INPUT: input, FRAME_CORD_HWENC_EXTRA: "-preset ultrafast" };
+    const args = c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler: "cpu", preview: true }, env);
+    const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe", "pipe"] });
+    const units = [], frames = [];
+    const splitter = new c.AnnexBSplitter(u => units.push(u));
+    const cut = c.rawFrames(c.PREVIEW_BYTES, f => frames.push(f));
+    let err = "", last = Date.now();
+    p.stdout.on("data", d => { last = Date.now(); splitter.push(d); });
+    p.stderr.on("data", d => (err += d));
+    if (read) p.stdio[3].on("data", cut);
+    else p.stdio[3].pause();
+    return { p, args, units, frames, splitter, err: () => err, last: () => last };
+}
+test("preview: ffmpeg writes the encoder's own picture, 288x162 at 5 fps, next to the unchanged stream", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    eq(c.PREVIEW_BYTES, PREVIEW_BYTES, "frame size");
+    const hw = fs.readFileSync(path.join(src, "src/renderer/frame/hwStream.ts"), "utf8");
+    assert(hw.includes(`PLACEHOLDER_SIZE = { width: ${c.PREVIEW.width}, height: ${c.PREVIEW.height} }`), "the placeholder's size");
+    const r = withPreview(c, ENDING);
+    const code = await new Promise(done => r.p.on("close", done));
+    r.splitter.flush();
+    eq(code, 0, "exit: " + r.err().slice(-300));
+    eq(r.units.length, 60, "units");
+    // a chunk may hold more than one picture, of which only the newest counts
+    assert(r.frames.length >= 5 && r.frames.length <= 11, "about 5 a second: " + r.frames.length);
+    assert(r.frames.every(f => f.length === PREVIEW_BYTES), "whole pictures");
+    const y = meanLuma(r.frames.at(-1));
+    assert(y > 50 && y < 200, "a real picture, not black: " + y);
+    assert(/crop_right=42/.test(r.args.join(" ")), "the stream is still padded and cropped");
+    assert(!c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6 }, {}).includes("pipe:3"), "only when asked for");
+});
+test("preview: a pipe nobody reads never holds the encoder back", async () => {
+    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+    const r = withPreview(c, "-re -f lavfi -i testsrc2=size=1280x720:rate=30:duration=8", { read: false });
+    const t0 = Date.now();
+    await sleep(9500);
+    const [n, ran] = [r.units.length, r.last() - t0];
+    r.p.kill("SIGKILL");
+    // without the fifo muxer the pictures stop after about 4 s, when the pipe is full
+    assert(ran > 7000 && n > 200, `pictures until the end: ${n} units, last after ${ran} ms`);
+});
+test("preview: rawFrames keeps the newest whole picture of a chunk and carries the rest over", () => {
+    const got = [];
+    const cut = load().rawFrames(4, f => got.push([...f]));
+    cut(new Uint8Array([1, 1, 1]));
+    cut(new Uint8Array([1, 2, 2, 2, 2, 3]));
+    cut(new Uint8Array([3, 3, 3]));
+    eq(got, [[2, 2, 2, 2], [3, 3, 3, 3]], "frames");
+});
+/** Starts a stream as the page's start request does (with the preview), with a fake ffmpeg. */
+async function previewScenario(script, env = {}) {
+    const dir = tmpdir();
+    const f = path.join(dir, "ffmpeg-fake.sh");
+    fs.writeFileSync(f, `#!/bin/bash
+case "$*" in *"-f null"*) exec /usr/bin/ffmpeg "$@";; esac
+echo "$*" >> "${dir}/spawns.log"
+${script.replaceAll("$DIR", dir)}
+exec /usr/bin/ffmpeg "$@"
+`, { mode: 0o755 });
+    load({
+        FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: ENDING, FRAME_CORD_HWENC_CODEC: "libx264",
+        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_WATCHDOG_MS: "1500", ...env
+    });
+    const E = req(bundlePath).enc;
+    const target = mockTarget();
+    E.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6, preview: true });
+    try {
+        await until(() => target.sent.some(m => m.ch === "FC_HWENC_ENDED"), 30000, "FC_HWENC_ENDED");
+    } finally { E.stop(); }
+    const spawns = fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
+    // what each spawn was: the scaler, and "+preview" when it had the second output
+    const kinds = spawns.map(l => (l.includes("scale_vulkan") ? "gpu" : "cpu") + (l.includes("pipe:3") ? "+preview" : ""));
+    return { target, kinds, aus: target.sent.filter(m => m.ch === "FC_HWENC_AU"), end: target.sent.find(m => m.ch === "FC_HWENC_ENDED") };
+}
+test("preview: its pictures reach the page", async () => {
+    const r = await previewScenario("", { FRAME_CORD_HWENC_SCALER: "cpu" });
+    eq(r.kinds, ["cpu+preview"], "spawns");
+    eq(r.aus.length, 60, "units");
+    assert(previews(r.target).length >= 5, "previews: " + previews(r.target).length);
+    assert(previews(r.target).every(m => m.a[0].length === PREVIEW_BYTES), "size");
+});
+test("preview: an ffmpeg that fails because of it streams without it, on the same scaler", async () => {
+    const r = await previewScenario(`case "$*" in *pipe:3*) echo "no fifo here" >&2; exit 1;; esac`, { FRAME_CORD_HWENC_SCALER: "cpu" });
+    eq(r.kinds, ["cpu+preview", "cpu"], "spawns");
+    eq([r.aus.length, r.end.a[0]], [60, 0], "the stream is complete");
+});
+test("preview: a GPU that fails keeps the preview on the CPU path", async () => {
+    const r = await previewScenario(`case "$*" in *scale_vulkan*) echo "vulkan exploded" >&2; exit 1;; esac`);
+    eq(r.kinds, ["gpu+preview", "gpu", "cpu+preview"], "spawns");
+    eq(r.aus.length, 60, "units");
+});
+test("preview: with a GPU that hangs, no time is spent on a second GPU try", async () => {
+    const r = await previewScenario(`case "$*" in *scale_vulkan*) exec sleep 60;; esac`);
+    eq(r.kinds, ["gpu+preview", "cpu+preview"], "spawns");
+    eq(r.aus.length, 60, "units");
+});
+test("preview: everything failing still ends, after four tries at most", async () => {
+    const r = await previewScenario(`exit 1`);
+    eq(r.kinds, ["gpu+preview", "gpu", "cpu+preview", "cpu"], "spawns");
+    eq(r.aus.length, 0, "no units");
+});
+test("preview: the restart after a stall goes without it", async () => {
+    const r = await previewScenario(`[ $(wc -l < "$DIR/spawns.log") = 1 ] && { /usr/bin/ffmpeg "$@"; exec sleep 60; }`,
+        { FRAME_CORD_HWENC_SCALER: "cpu", FRAME_CORD_HWENC_STALL_MS: "1200" });
+    eq(r.kinds, ["cpu+preview", "cpu"], "spawns");
+});
+test("preview: StreamRouter hands it to its stream only", () => {
+    const r = new (load().StreamRouter)(() => {});
+    const got = [];
+    r.add("A", () => {}, () => {}, f => got.push(["A", f]));
+    r.add("B", () => {}, () => {});
+    r.preview(1, "A"); r.preview(2, "B"); r.preview(3, "gone");
+    eq(got, [["A", 1]], "routed by id");
+});
+test("worker: a placeholder is never sent to viewers, whether or not the swap is set up for its sender", async () => {
+    const w = loadWorker();
+    const sized = (ssrc, width, height, mime) => {
+        const f = mkFrame(ssrc, mime);
+        const meta = f.getMetadata();
+        f.getMetadata = () => ({ ...meta, width, height });
+        return f;
+    };
+    const all = () => [sized(5, 288, 162), sized(6, 160, 90), sized(6, 320, 180), sized(5, 1280, 720)];
+    const widths = out => out.map(f => f.getMetadata().width);
+    eq(widths(await w.run(all())), [160, 320, 1280], "before the page has said anything");
+    w.msg({ frameCordHw: true, ssrc: 7, id: "s" });
+    eq(widths(await w.run(all())), [160, 320, 1280], "the sender's SSRC has changed");
+    w.msg({ frameCordHw: true, ssrc: 5, id: "s" });
+    eq(widths(await w.run([sized(5, 288, 162, "video/VP8")])), [], "not H.264");
+    w.msg({ frameCordAu: AU(true, 1), key: true, id: "s" });
+    const out = await w.run([sized(5, 288, 162), sized(5, 288, 162)]);
+    eq(out.map(tagOf), [1], "swapped, and nothing when no unit is waiting");
 });
 
 // ---- run ---------------------------------------------------------------------------------

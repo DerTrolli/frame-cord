@@ -27,6 +27,12 @@ const sp = new core.AnnexBSplitter(u => aus.push({ k: u.key, b: Buffer.from(u.da
 sp.push(bytes); sp.flush();
 if (aus.length !== 150 || !aus[0].k) { console.log(`FAIL setup: expected 150 AUs starting with a key, got ${aus.length}`); process.exit(1); }
 fs.writeFileSync(path.join(work, "aus.json"), JSON.stringify(aus));
+// a second set at another size, for a change of quality during the stream
+const small = new Uint8Array(await runFfmpeg(core.buildFfmpegArgs("/dev/null", { ...o, width: 320, height: 180 }, env)));
+const aus2 = [];
+const sp2 = new core.AnnexBSplitter(u => aus2.push({ k: u.key, b: Buffer.from(u.data).toString("base64") }));
+sp2.push(small); sp2.flush();
+fs.writeFileSync(path.join(work, "aus2.json"), JSON.stringify(aus2));
 
 // 2. renderer bundle (real hwStream.ts / streamStats.ts), worker, stub, page
 await esbuild.build({

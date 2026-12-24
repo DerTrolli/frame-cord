@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 14:19:17 +0000
+Subject: [PATCH] Frame Cord: the window says that Go Live is starting, and
+ takes the clicks meanwhile
+
+Going live takes seconds (camera, encoder, Discord), and a press without an answer gets repeated.
+From the press until the dialog is there, and from its Go Live button until the picture is sent,
+the window is covered: it names the step, and clicks, Enter and Space do nothing. It goes when the
+stream is live, cancelled or failed, and by itself after 20 s without news (8 s for the last step).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/renderer/components/ScreenSharePicker.tsx |   8 ++
+ src/renderer/frame/goLiveCover.ts             | 118 ++++++++++++++++++
+ src/renderer/frame/headsetView.ts             |   4 +
+ src/renderer/frame/hwStream.ts                |   8 +-
+ src/renderer/patches/screenShareFixes.ts      |   7 +-
+ 5 files changed, 142 insertions(+), 3 deletions(-)
+ create mode 100644 src/renderer/frame/goLiveCover.ts
+
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index a88a015..72ffb7d 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -25,11 +25,13 @@ import {
+     Modal,
+     openModal,
+     Select,
++    useEffect,
+     UserStore,
+     useState
+ } from "@vencord/types/webpack/common";
+ import { Node } from "@vencord/venmic";
+ import type { Dispatch, SetStateAction } from "react";
++import { coverGoLive, discordHasStream, uncoverGoLive } from "renderer/frame/goLiveCover";
+ import {
+     clampQuality,
+     defaultQuality,
+@@ -92,6 +94,7 @@ if (isLinux) {
+             }
+ 
+             VesktopNative.virtmic.stop();
++            uncoverGoLive("the stream ended");
+         });
+ 
+         FluxDispatcher.subscribe("STREAM_UPDATE", ({ streamKey }: { streamKey: string }) => {
+@@ -100,6 +103,7 @@ if (isLinux) {
+             }
+ 
+             VesktopNative.virtmic.unmute();
++            discordHasStream();
+         });
+     });
+ }
+@@ -750,6 +754,8 @@ function ModalComponent({
+         audio: true,
+         includeSources: "None"
+     });
++    // Frame Cord: the dialog is there, so the cover over the window goes
++    useEffect(() => uncoverGoLive("dialog open"), []);
+     const vesktopState = useVesktopState();
+     vesktopState.screenshareQuality ??= { ...defaultQuality() };
+     if (isFrame()) {
+@@ -763,6 +769,8 @@ function ModalComponent({
+ 
+     function handleGoLive() {
+         currentSettings = settings;
++        // before the dialog closes, so that there is no moment to press Discord's button again
++        if (isFrame()) coverGoLive("Getting ready");
+         submit({
+             id: selected!,
+             ...settings
+diff --git a/src/renderer/frame/goLiveCover.ts b/src/renderer/frame/goLiveCover.ts
+new file mode 100644
+index 0000000..c85bceb
+--- /dev/null
++++ b/src/renderer/frame/goLiveCover.ts
+@@ -0,0 +1,118 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Going live takes seconds: the headset camera, the video encoder, Discord. Without a sign of that a press looks
++// lost and gets repeated. This covers the window meanwhile: it says what is happening and takes the clicks.
++// The mute buttons on the wrist and in the SteamVR menu do not go through the page's clicks and keep working.
++
++const ID = "frame-cord-go-live-cover";
++/** No step takes this long (1080p has 10 s for its first picture). A cover that stays would lock Discord. */
++const STUCK_MS = 20_000;
++/** From the finished capture until Discord sends it. */
++const LIVE_MS = 8000;
++
++// Two pictures a second are enough for the dots: the SteamVR window copies each one, while the encoder starts
++const CSS = `
++#${ID} {
++    position: fixed; inset: 0; width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; padding: 0;
++    border: 0; box-sizing: border-box; display: flex; flex-direction: column; align-items: center;
++    justify-content: center; text-align: center; background: rgb(22 24 30 / 95%); color: rgb(242, 243, 246);
++    font-family: var(--font-primary, system-ui, sans-serif); cursor: progress; user-select: none;
++    animation: frame-cord-cover-in 0.1s linear 0.15s backwards;
++}
++#${ID} h1 { margin: 0; font-size: 32px; font-weight: 600; line-height: 1.2; color: inherit; }
++#${ID} p { margin: 10px 0 0; font-size: 20px; line-height: 1.35; color: rgb(160, 165, 178); }
++#${ID} div { display: flex; gap: 12px; margin-top: 28px; }
++#${ID} i {
++    width: 14px; height: 14px; border-radius: 50%; background: rgb(255, 153, 51); opacity: 0.25;
++    animation: frame-cord-cover-dot 1.5s step-end infinite;
++}
++#${ID} i:nth-child(2) { animation-delay: 0.5s; }
++#${ID} i:nth-child(3) { animation-delay: 1s; }
++@keyframes frame-cord-cover-in { from { opacity: 0; } }
++@keyframes frame-cord-cover-dot { 0% { opacity: 1; } 33.4% { opacity: 0.25; } }
++@media (prefers-reduced-motion: reduce) { #${ID}, #${ID} i { animation: none; opacity: 1; } }`;
++
++let cover: HTMLElement | null = null;
++let shownAt = 0;
++let waitsForDiscord = false;
++let limit: ReturnType<typeof setTimeout> | undefined;
++
++// The pressed button still has the focus: Enter and Space would press it again. Other keys go through.
++function swallowPress(e: KeyboardEvent) {
++    if (e.key !== "Enter" && e.key !== " ") return;
++    e.preventDefault();
++    e.stopImmediatePropagation();
++}
++
++function draw() {
++    const style = document.createElement("style");
++    style.textContent = CSS;
++    const title = document.createElement("h1");
++    title.textContent = "Starting Go Live";
++    const dots = document.createElement("div");
++    dots.append(...[1, 2, 3].map(() => document.createElement("i")));
++    const box = document.createElement("section");
++    box.id = ID;
++    box.setAttribute("role", "status");
++    box.append(style, title, document.createElement("p"), dots);
++    // the browser's top layer: above every window of Discord, whatever their order is
++    box.popover = "manual";
++    document.body.append(box);
++    box.showPopover();
++    return box;
++}
++
++/** Covers the window, or changes the text of the cover that is there. */
++export function coverGoLive(step: string, limitMs = STUCK_MS) {
++    if (!cover) {
++        cover = draw();
++        shownAt = Date.now();
++        window.addEventListener("keydown", swallowPress, true);
++    }
++    waitsForDiscord = false;
++    cover.querySelector("p")!.textContent = step;
++    clearTimeout(limit);
++    limit = setTimeout(uncoverGoLive, limitMs, `no news for ${limitMs / 1000} s at "${step}"`);
++}
++
++/** The picture is captured. A hardware stream says itself when it is sent; for a camera stream Discord does. */
++export function coverUntilLive(hardware: boolean) {
++    coverGoLive("Sending the picture to Discord", LIVE_MS);
++    waitsForDiscord = !hardware;
++}
++
++/** Discord has the stream of this account. */
++export function discordHasStream() {
++    if (waitsForDiscord) uncoverGoLive("live");
++}
++
++export function uncoverGoLive(why: string) {
++    if (!cover) return;
++    clearTimeout(limit);
++    window.removeEventListener("keydown", swallowPress, true);
++    cover.remove();
++    cover = null;
++    console.log(`[FrameCord] go-live cover off ${JSON.stringify({ why, ms: Date.now() - shownAt })}`);
++}
++
++/** Covers the window from the press until the dialog is there, and again until the stream runs. */
++export function covered<A extends any[]>(
++    capture: (this: any, ...args: A) => Promise<MediaStream>,
++    isHardware: (track: MediaStreamTrack) => boolean
++) {
++    return async function (this: any, ...args: A) {
++        coverGoLive("Opening the dialog");
++        try {
++            const stream = await capture.apply(this, args);
++            coverUntilLive(isHardware(stream.getVideoTracks()[0]));
++            return stream;
++        } catch (e) {
++            uncoverGoLive("closed or failed");
++            throw e;
++        }
++    };
++}
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index da94f1a..2e48e21 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -13,6 +13,7 @@ import { Logger } from "@vencord/types/utils";
+ import { openScreenSharePicker } from "renderer/components/ScreenSharePicker";
+ import { isLinux } from "renderer/utils";
+ 
++import { coverGoLive } from "./goLiveCover";
+ import { hardwareEncodingAvailable, SOFTWARE_NOTICE, startHardwareStream } from "./hwStream";
+ import { hd, HEADSET_ID, HEADSET_SOURCE_PREFIX, isFrame, offers1080 } from "./sources";
+ import { frameToast } from "./toast";
+@@ -218,6 +219,7 @@ async function pickOnFrame(): Promise<Picked> {
+         took("picked");
+         if (pick.id === DESKTOP_ID) return { pick, camera: null };
+ 
++        coverGoLive("Starting the headset camera");
+         const camera = await device;
+         await encoder;
+         // Chromium shares one capture: the preview has to be gone before the stream's size is asked
+@@ -255,6 +257,7 @@ export async function getHeadsetDisplayMedia(
+         return null;
+     }
+ 
++    if (isFrame()) coverGoLive("Starting the video encoder");
+     let quality = getQuality(offers1080());
+     if (quality.resolution > 720 && isFrame()) {
+         const stream = await startHd(camera, hdFirstFrameMs);
+@@ -263,6 +266,7 @@ export async function getHeadsetDisplayMedia(
+             return stream;
+         }
+         quality = getQuality(false);
++        coverGoLive("1080p gave no picture, trying 720p");
+     }
+ 
+     // Preferred: the Frame's hardware encoder (a fraction of the CPU the software encoder needs)
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 77b95ff..94ff7a1 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -13,6 +13,7 @@
+ // If the swap can't happen (no encryption worker, codec isn't H.264, encoder stops), the
+ // placeholder is fed from the headset camera instead, i.e. the normal software path.
+ 
++import { uncoverGoLive } from "./goLiveCover";
+ import { getConnections } from "./streamStats";
+ import { frameToast } from "./toast";
+ 
+@@ -271,7 +272,10 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+                 }
+                 await writer.write(value).catch(() => value.close());
+                 // the track has its new size now
+-                if (first) fallbackListeners.forEach(l => l(generator));
++                if (first) {
++                    fallbackListeners.forEach(l => l(generator));
++                    uncoverGoLive("live, encoded in software");
++                }
+                 first = false;
+             }
+         } catch (e) {
+@@ -283,6 +287,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+ 
+     /** Ends the track on our side and tells its consumers, like a device that went away. */
+     function endStream() {
++        uncoverGoLive("the stream ended");
+         release();
+         stopTracks(fallbackCamera);
+         stopGenerator();
+@@ -299,6 +304,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+             mode = "hardware";
+             lastSwapAt = Date.now();
+             log("streaming with the hardware encoder", { width, height, fps, ssrc });
++            uncoverGoLive("live");
+         } else if (d.frameCordSwaps !== undefined && worker) {
+             const more = d.frameCordSwaps - (swapCounts.get(worker) ?? 0);
+             if (more > 0) lastSwapAt = Date.now();
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index cd8c3f8..92e3aba 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -8,6 +8,7 @@ import { Logger } from "@vencord/types/utils";
+ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
++import { covered } from "renderer/frame/goLiveCover";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+ import { hardwareSize, onSoftwareFallback } from "renderer/frame/hwStream";
+ import { oneAtATime } from "renderer/frame/oneAtATime";
+@@ -273,5 +274,7 @@ const getDisplayMedia: MediaDevices["getDisplayMedia"] = async function (this: M
+ 
+     return stream;
+ };
+-// Frame Cord: on the Frame one Go Live request at a time (see oneAtATime)
+-navigator.mediaDevices.getDisplayMedia = isFrame() ? oneAtATime(getDisplayMedia) : getDisplayMedia;
++// Frame Cord: on the Frame one Go Live request at a time (see oneAtATime), and the window says that it is starting
++navigator.mediaDevices.getDisplayMedia = isFrame()
++    ? oneAtATime(covered(getDisplayMedia, track => !!hardwareSize(track)))
++    : getDisplayMedia;

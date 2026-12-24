@@ -211,6 +211,59 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         eq([status().painting, status().panel, await panel(), win.isVisible()], [false, false, false, true], "state");
     });
 
+    // SteamVR's keyboard in the window: the mock's "kb" line says which call brings one
+    const steamsKeyboard = async (kb, fn) => {
+        fs.writeFileSync(events, "");
+        const at = mock().length, since = () => mock().slice(at), from = lines.length;
+        overlay = make({ keyboardChoice: () => "steam" });
+        await js("document.activeElement.blur(); inp.value = ''; 0");
+        await overlay.start();
+        try {
+            await waitFor(() => status().connected, 15000, "connected");
+            script("kb " + kb);
+            await waitFor(() => /^ShowOverlay handle=4099$/m.test(since()), 10000, "window");
+            await sleep(400);
+            await fn(since, () => lines.slice(from));
+        } finally { await overlay.stop(); }
+    };
+
+    await test("Steam's keyboard in the window: pressing a field asks for it, its characters arrive there, Discord keeps the window", async () => {
+        await steamsKeyboard("plain", async (since, said) => {
+            await press(100, 320);  // #inp
+            await waitFor(() => /^ShowKeyboard mode=0 line=1 flags=5 desc=Type here max=2000 /m.test(since()), 5000, () => "ShowKeyboard\n" + said().slice(-10).join("\n"));
+            await waitFor(() => /^SetKeyboardTransformAbsolute /m.test(since()), 3000, "there and placed");
+            for (const c of ["68", "69", "69", "08"]) script("kbchar both " + c);
+            await value("inp.value", "hi");
+            eq([await panel(), status().panel, await js("document.body.getBoundingClientRect().height > 700")], [false, false, true], "no page keyboard");
+            eq(said().filter(l => l === "keyboard in the window: SteamVR's").length, 1, "said once");
+            assert(!/^ShowKeyboardForOverlay /m.test(since()), "one call was enough");
+            await js("inp.value = ''; inp.blur(); 0");
+            await waitFor(() => /^HideKeyboard$/m.test(since()), 3000, "closed with the field");
+        });
+    });
+
+    await test("Steam's keyboard does not come: the page's opens for that field, and is used from then on", async () => {
+        await steamsKeyboard("never", async (since, said) => {
+            await press(100, 320);
+            await waitFor(panel, 8000, () => "page keyboard\n" + said().slice(-10).join("\n"));
+            assert(/^ShowKeyboard /m.test(since()) && /^ShowKeyboardForOverlay handle=4099 /m.test(since()), "both tried");
+            await key("o"); await key("k");
+            await value("inp.value", "ok");
+            eq(said().filter(l => l === "keyboard in the window: Frame Cord's own, because SteamVR brought none for this field").length, 1, "why");
+            await js("inp.value = ''; inp.blur(); 0");
+            await waitFor(async () => !(await panel()), 3000, "closed");
+            await press(100, 320);
+            await waitFor(panel, 8000, "a second time");
+            await js("inp.blur(); 0");
+            await waitFor(async () => !(await panel()), 3000, "closed again");
+            const n = (since().match(/^ShowKeyboard/gm) || []).length;
+            await press(100, 320);
+            await waitFor(panel, 1000, "the page's at once");
+            eq((since().match(/^ShowKeyboard/gm) || []).length, n, "not asked again");
+            await js("inp.blur(); 0");
+        });
+    });
+
     await test("the helper crashes three times in a row: not started again, the app is told", async () => {
         script("hidden");
         overlay = make();

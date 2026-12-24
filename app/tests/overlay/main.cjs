@@ -132,7 +132,7 @@ app.whenReady().then(async () => {
     await test("keyboard: click into an input -> ShowKeyboardForOverlay (single line, placeholder, 256 chars, not modal); a read-only input does not", async () => {
         click(100, 320);  // #inp
         await waitFor(() => shows().length >= 1, 5000, "ShowKeyboardForOverlay\nactive=" + (await js("document.activeElement.id + ' hasFocus=' + document.hasFocus() + ' api=' + JSON.stringify(Object.keys(VesktopNative.frameOverlay))")) + "\n" + logs.filter(l => !/helper: .*frame n=/.test(l)).join("\n"));
-        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=0 desc=Type here max=256 text= uv=0$/.test(shows()[0]), shows()[0]);
+        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=5 desc=Type here max=256 text= uv=0$/.test(shows()[0]), shows()[0]);
         assert(overlay.status().keyboardOpen, "status");
         click(100, 540);  // #ro, read only: leaves the input, takes no keyboard
         await waitFor(() => hides() >= 1, 5000, "HideKeyboard after leaving for a read-only field");
@@ -154,7 +154,7 @@ app.whenReady().then(async () => {
         const h0 = hides();
         click(100, 400);  // #ta
         await waitFor(() => shows().length >= 3, 5000, "shown for the textarea");
-        assert(/line=1 flags=0 desc=Notes max=500 /.test(shows()[2]), shows()[2]);
+        assert(/line=1 flags=5 desc=Notes max=500 /.test(shows()[2]), shows()[2]);
         await sleep(500);
         assert(hides() === h0, "no HideKeyboard between two fields");
         script("char 61"); script("char 0a"); script("char 62"); script("char 63"); script("char 08");
@@ -172,7 +172,7 @@ app.whenReady().then(async () => {
     await test("keyboard: contenteditable (Slate-like) box: multi line, aria-label, text typed, Enter is a key (sends), Backspace edits", async () => {
         click(100, 480);  // #ce
         await waitFor(() => shows().length >= 4, 5000, "shown for the message box");
-        assert(/line=1 flags=0 desc=Message #general max=2000 /.test(shows()[3]), shows()[3]);
+        assert(/line=1 flags=5 desc=Message #general max=2000 /.test(shows()[3]), shows()[3]);
         script("char 68"); script("char 656c6c6f"); script("char 08"); script("char 0a");
         await waitFor(async () => (await js("window.__sent")).length === 1, 5000, "Enter sent the message");
         eq(await js("window.__sent"), ["hell"], "h + ello, backspace removed the o");
@@ -242,6 +242,11 @@ app.whenReady().then(async () => {
         eq((await js("window.__voice.calls")).length, before, "nothing was toggled");
         eq(await js("1 + 1"), 2, "page alive");
         await js("window.Vencord.Webpack.findByProps = window.__saved; 0");
+    });
+
+    await test("settings buttons: what the settings page asks for reaches the helper", async () => {
+        overlay.windowButton("put_back");
+        await waitFor(() => logs.some(l => /window: put_back asked for in the settings/.test(l)), 5000, "helper heard it");
     });
 
     await test("restart: click -> Electron answers and runs the launcher once; the helper does not start a second one", async () => {

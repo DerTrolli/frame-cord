@@ -64,7 +64,7 @@ export const ErrorBoundary: any = ({ children }: any) => children;
 ErrorBoundary.wrap = (component: any) => component;
 
 export const Select = ({ options, isSelected, placeholder }: any) => (
-    <div className="vc-select">
+    <div className="vc-select" data-options={options.map((o: any) => o.label).join("|")}>
         {options.find((o: any) => isSelected(o.value))?.label ?? placeholder ?? "Select"}
     </div>
 );
@@ -119,7 +119,11 @@ export const Modal = ({ title, actions = [], children }: any) => (
 );
 export const toasts: any[] = [];
 export const showToast = (t: any) => void toasts.push(t);
-export const FluxDispatcher = { subscribe() {}, dispatch() {} };
+const listeners: Array<[string, (e: any) => void]> = [];
+export const FluxDispatcher = {
+    subscribe: (type: string, listener: (e: any) => void) => void listeners.push([type, listener]),
+    dispatch: (e: any) => listeners.forEach(([type, listener]) => type === e.type && listener(e))
+};
 export const SelectedChannelStore = { getVoiceChannelId: () => undefined, addChangeListener() {}, removeChangeListener() {} };
 export const UserStore = { getCurrentUser: () => ({ id: "1", premiumType: (window as any).premiumType ?? 0 }) };
 export const onIpcCommand = () => {};

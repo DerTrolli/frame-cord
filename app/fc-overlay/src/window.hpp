@@ -35,6 +35,70 @@ constexpr float DEG = 57.29578f;
 // Angle between two directions in degrees
 inline float angle(V3 a, V3 b) { return std::acos(std::clamp(dot(norm(a), norm(b)), -1.0f, 1.0f)) * DEG; }
 
+// Why a laser went off, a grab ended or the wrist buttons went: every such line of the log takes its words from here.
+enum class Why {
+    NONE, LEFT, LEFT_WRIST, LEFT_KEYBOARD, KEYBOARD_CLOSED, NOT_TRACKED, NO_RAY, CONTROLLER_LOST, HEAD_LOST, STANDBY, HIDDEN, LOCKED,
+    BLOCKED, LOCK_CHANGED, CLOSING, LEAVING, SERVER_GONE, STALLED, PAUSED, LET_GO, TRIGGER_UP, RELEASE_LOST, HAND_LOST,
+    ROOM_MOVED, NO_FOLLOW, TAKEN_OVER, NO_CALL, TOO_LOW, TOO_HIGH, TOO_FAR, TURNED_AWAY, NOT_LOOKED_AT, BUTTONS_HIDDEN, COUNT
+};
+inline const char *why_text(Why w) {
+    static const char *const T[] = {
+        "no reason",
+        "the hand left the window",
+        "the hand left the wrist buttons",
+        "the hand left the keyboard",
+        "the keyboard closed",
+        "the hand is not tracked",
+        "nothing says where the hand points",
+        "the controller is gone or not tracked",
+        "the head is not tracked",
+        "the headset is in standby",
+        "the window is hidden",
+        "the window is locked",
+        "the window is locked with Block input",
+        "the window was locked or unlocked",
+        "Frame Cord is closing",
+        "the helper is leaving SteamVR",
+        "SteamVR's server is gone",
+        "the helper's loop did not answer",
+        "the helper's loop paused",
+        "the grab button was let go",
+        "the trigger was let go",
+        "the release got lost",
+        "the hand was lost",
+        "the room has a new origin",
+        "the hand came back pointing where the window cannot follow",
+        "a grab took over",
+        "there is no call",
+        "the wrist is too low",
+        "the wrist is too high",
+        "the wrist is too far from the head",
+        "the wrist is not turned to the face",
+        "it is not looked at",
+        "the wrist buttons went away",
+    };
+    static_assert(sizeof T / sizeof *T == (size_t)Why::COUNT, "one text for each reason");
+    return T[(int)w];
+}
+
+// For a line of the log that a game can bring about many times: at most one in EVERY seconds, with the count of the ones
+// left out.
+struct Sparse {
+    static constexpr double EVERY = 10;
+    double said = -100;
+    int left = 0;
+    bool say(double t) {
+        if (t - said < EVERY) return left++, false;
+        said = t;
+        return true;
+    }
+    std::string more() {
+        const int n = left;
+        left = 0;
+        return n ? " (" + std::to_string(n) + " like this left out)" : "";
+    }
+};
+
 // A pose: axes and position. Panels face +z, lasers and heads look along -z.
 struct Pose {
     V3 x{1, 0, 0}, y{0, 1, 0}, z{0, 0, 1}, p;
@@ -66,6 +130,28 @@ struct Hit {
     float x = 0, y = 0;  // metres from the panel's centre, right and up
     float dist = 0;      // metres along the laser
 };
+// How many degrees one pose is turned against another
+inline float turned(const Pose &a, const Pose &b) { return std::max(angle(a.y, b.y), angle(a.z, b.z)); }
+
+// From a controller to where it points, learned from SteamVR's pose action. A controller is rigid, so this stays true
+// when SteamVR silences the action. Only a steady one is taken: several samples that agree while the controller barely
+// turns. The two poses are read one after the other, so in a fast swing they do not belong together.
+struct Offset {
+    static constexpr double RUN = 0.1;
+    static constexpr int SAMPLES = 3;
+    static constexpr float TURN = 3, AGREE = 1.5f, APART = 0.02f;  // degrees, degrees, metres
+    bool known = false;
+    Pose off;  // the steady one
+    Pose dev0, off0;
+    double t0 = 0;
+    int n = 0;
+    void update(const Pose &dev, const Pose &now, double t) {
+        if (n && (turned(dev0, dev) > TURN || turned(off0, now) > AGREE || len(now.p - off0.p) > APART)) n = 0;
+        if (!n) t0 = t, dev0 = dev, off0 = now;
+        if (++n >= SAMPLES && t - t0 >= RUN) off = now, known = true, n = 0;
+    }
+};
+
 // Where the laser meets the front of a w x h panel, with a margin around it.
 inline Hit hit_panel(const Pose &laser, const Pose &panel, float w, float h, float margin) {
     Hit r;
@@ -97,6 +183,17 @@ inline Pose below(const Pose &panel, float h, float gap, float under_h) {
     return r;
 }
 
+// Where SteamVR's keyboard goes when it opens for the window: under its lower edge, a little nearer to the wearer and
+// tilted back like a desk. The distances are a first guess, nobody has seen them in a headset.
+inline Pose keyboard_pose(const Pose &win, float h) {
+    constexpr float DROP = 0.32f, NEARER = 0.15f, TILT = 35 / DEG;
+    Pose r = win;
+    r.y = win.y * std::cos(TILT) - win.z * std::sin(TILT);
+    r.z = win.z * std::cos(TILT) + win.y * std::sin(TILT);
+    r.p = win.p - win.y * (h / 2 + DROP) + win.z * NEARER;
+    return r;
+}
+
 // Whether a panel may take the laser (and with it the controllers) from the game. Turning it on needs a laser that
 // rests on the panel: one that sweeps across it, as in a rhythm game, does not count. A held button keeps it.
 // Pass one combined hit for everything that takes the laser (picture, active corner, window bar, question bar), with
@@ -104,15 +201,21 @@ inline Pose below(const Pose &panel, float h, float gap, float under_h) {
 // directly: the laser would have to go off the picture while it is still on.
 struct Aim {
     static constexpr double DWELL = 0.15, LINGER = 0.3;
-    static constexpr double SPAN = 0.05;  // the speed is taken over at least this long, or tracking noise looks fast
-    static constexpr double MISS = 0.05;  // off the panel this long does not restart the dwell
+    static constexpr double SPAN = 0.1;   // the speed is taken over at least this long, or a trembling hand looks fast
+    static constexpr double MISS = 0.07;  // off the panel this long does not restart the dwell: a tremor at the edge
     static constexpr double GAP = 0.15;   // no update for longer than this while off: start over (a 100 ms wait takes a little more)
     static constexpr float MAX_SPEED = 1.0f, ARRIVE = 0.0f, LEAVE = 0.08f;  // m/s across the panel; margins in metres
+    // Radians a resting hand may shake on top of that. An angle, because the same shake covers more metres on a panel
+    // that is far away: without it a window moved to 2 m or more often never got the laser. A swing is far faster.
+    static constexpr float SHAKE = 0.02f;
     struct Sample {
         float x = 0, y = 0;
         double t = -1;  // below 0: none
     };
+    enum Wait { NEW, FAST, SLIPPED };  // what restarted the dwell last, for the log
     bool on = false;
+    Wait wait = NEW;
+    float speed = 0;  // m/s, when it was FAST
     double since = -1, last = -1, last_t = -1, gone = -1;  // gone: off the panel since
     Sample ref, next;  // where the laser was: ref is SPAN old or more, as soon as there was time for that
     float margin() const { return on ? LEAVE : ARRIVE; }
@@ -123,12 +226,15 @@ struct Aim {
         last_t = t;
         if (!on && !h.on && gone < 0) gone = t;
         if (!on && h.on) {
-            if (ref.t < 0 || (gone >= 0 && t - gone > MISS)) since = -1, ref = next = {h.x, h.y, t};  // new on the panel
-            else if (t - next.t >= SPAN) ref = next, next = {h.x, h.y, t};
+            if (ref.t < 0 || (gone >= 0 && t - gone > MISS)) {  // new on the panel
+                wait = ref.t < 0 ? NEW : SLIPPED;
+                since = -1, ref = next = {h.x, h.y, t};
+            } else if (t - next.t >= SPAN) ref = next, next = {h.x, h.y, t};
             gone = -1;
             const double age = t - ref.t;
-            const bool calm = age < SPAN || std::hypot(h.x - ref.x, h.y - ref.y) <= MAX_SPEED * (float)age;
-            if (!calm) since = -1;
+            const float moved = std::hypot(h.x - ref.x, h.y - ref.y);
+            const bool calm = age < SPAN || moved <= MAX_SPEED * (float)age + SHAKE * h.dist;
+            if (!calm) since = -1, wait = FAST, speed = moved / (float)age;
             else if (since < 0) since = t;
             on = calm && t - since >= DWELL;
         }
@@ -390,16 +496,53 @@ inline bool in_view(const Pose &head, const Pose &win, float w, bool was) {
     return angle(head.z * -1, to) - half < (was ? 72.0f : 62.0f);
 }
 // The wrist buttons show when the wrist is held up near the head, turned to the face and looked at. A wrist turned
-// in the lap is too low, however it is turned and wherever the wearer looks. Heights in metres from the eyes.
+// in the lap is too low, however it is turned and wherever the wearer looks. Heights in metres from the eyes. A forearm
+// is rarely turned just so: the buttons may face well past the eyes before they stay away, and further before they go.
 constexpr float RAISED = -0.25f, LOWERED = -0.32f, TOO_HIGH = 0.3f;
-inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) {
-    V3 to = chip.p - head.p;
-    if (to.y < (was ? LOWERED : RAISED) || to.y > TOO_HIGH) return false;
-    return len(to) < 0.8f && angle(chip.z, to * -1) < (was ? 60.0f : 45.0f) && angle(head.z * -1, to) < (was ? 40.0f : 25.0f);
+constexpr float TURN_SHOW = 60, TURN_KEEP = 80, LOOK_SHOW = 25, LOOK_KEEP = 40;  // degrees
+// What keeps them away, or NONE
+inline Why wrist_why(const Pose &head, const Pose &chip, bool was) {
+    const V3 to = chip.p - head.p;
+    if (to.y < (was ? LOWERED : RAISED)) return Why::TOO_LOW;
+    if (to.y > TOO_HIGH) return Why::TOO_HIGH;
+    if (len(to) >= 0.8f) return Why::TOO_FAR;
+    if (angle(chip.z, to * -1) >= (was ? TURN_KEEP : TURN_SHOW)) return Why::TURNED_AWAY;
+    if (angle(head.z * -1, to) >= (was ? LOOK_KEEP : LOOK_SHOW)) return Why::NOT_LOOKED_AT;
+    return Why::NONE;
 }
-// On top of the wrist, readable from the elbow side: 5 cm above the controller's pose, 8 cm toward the arm (the
-// place Frame Dock found for the Frame's controllers, MIT).
-inline Pose wrist_offset() { return {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}, {0, 0.05f, 0.08f}}; }
+inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) { return wrist_why(head, chip, was) == Why::NONE; }
+
+// Where the wrist buttons sit: on the back of the hand that holds the controller, in the controller's own axes. In a
+// neutral grip its +x points to the right for both hands, however the pose is tilted around x, so the back of the left
+// hand looks to -x and that of the right hand to +x. +z is toward the arm (openvr.h: -z is forward). side: 0 left.
+// The distances are guesses at half a hand plus a margin; nobody has seen them in a headset.
+constexpr float WRIST_OUT = 0.06f, WRIST_BACK = 0.03f;
+// The middle of the hand on the Frame's controller, seen from the point that SteamVR tracks, for when its model does not
+// know. 0.26.0 had the buttons 5 cm up and 8 cm back, and the owner saw them on the front of the grip, where the thumb
+// rests: so the grip is 8 cm back, and up is the thumb's side. The 1 cm is a guess.
+constexpr V3 FRAME_GRIP{0, 0.01f, 0.08f};
+constexpr float WRIST_REACH = 0.30f;  // metres from the controller: further away they cannot be put by hand
+inline V3 wrist_normal(int side) { return {side ? 1.0f : -1.0f, 0, 0}; }
+inline V3 wrist_place(int side, V3 hand_middle) { return hand_middle + wrist_normal(side) * WRIST_OUT + V3{0, 0, WRIST_BACK}; }
+// The buttons turn about their own middle in quarter turns, so that their text stands upright however the arm is held.
+inline V3 wrist_up(int quarter) {
+    const V3 up[4] = {{0, 1, 0}, {0, 0, -1}, {0, -1, 0}, {0, 0, 1}};
+    return up[quarter & 3];
+}
+// The quarter turn whose top is nearest to the head's up. `now` (below 0: none) is kept until another is clearly better,
+// about 60 degrees from the top that it has: else it would flicker on the diagonal, or with the panel lying flat.
+inline int wrist_quarter(const Pose &arm, V3 up, int now) {
+    int best = 0;
+    for (int k = 1; k < 4; k++)
+        if (dot(rotate(arm, wrist_up(k)), up) > dot(rotate(arm, wrist_up(best)), up)) best = k;
+    if (now < 0) return best;
+    return dot(rotate(arm, wrist_up(best)), up) - dot(rotate(arm, wrist_up(now)), up) > 0.35f ? best : now;
+}
+// The buttons as seen from the controller: at `place`, facing outward, `quarter` turned
+inline Pose wrist_pose(int side, V3 place, int quarter) {
+    const V3 z = wrist_normal(side), y = wrist_up(quarter);
+    return {cross(y, z), y, z, place};
+}
 
 // SteamVR moves the origin of its room: a recentre, or a temporary room while it looks for the real one. Every place
 // then has new numbers, and a window that keeps its old ones jumps. update() gives the correction for the window, once,
@@ -444,6 +587,17 @@ struct Settings {
     static constexpr float MIN_W = 0.5f, MAX_W = 2.6f;
     float width = 1.0f, dist = 1.2f, up = -0.1f;
     std::string button = "dpad_down";
+    // Where the wrist buttons were put by hand, from the device, for the left and the right hand. A controller and a
+    // tracked hand are tracked at different points: a place that is right for one is wrong for the other.
+    struct Put {
+        V3 at;
+        bool set = false;
+    };
+    Put wrist[2][2];  // [tracked hand][side]
+    static const char *wrist_key(int hand, int side) {
+        static const char *const K[2][2] = {{"wrist_left", "wrist_right"}, {"wrist_left_hand", "wrist_right_hand"}};
+        return K[hand][side];
+    }
     static bool button_name(const std::string &s) { return !s.empty() && s.size() < 32 && s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos; }
     void clamp() {
         auto fix = [](float &v, float lo, float hi, float def) { v = std::isfinite(v) ? std::clamp(v, lo, hi) : def; };
@@ -461,6 +615,11 @@ struct Settings {
             else if (!strcmp(k, "distance")) dist = n;
             else if (!strcmp(k, "height")) up = n;
             else if (!strcmp(k, "button") && button_name(v)) button = v;
+            for (int i = 0; i < 4; i++) {
+                V3 p;
+                if (!strcmp(k, wrist_key(i / 2, i % 2)) && sscanf(v, "%f,%f,%f", &p.x, &p.y, &p.z) == 3 && len(p) <= WRIST_REACH)
+                    wrist[i / 2][i % 2] = {p, true};  // len() of garbage is not <= anything
+            }
         }
         fclose(f);
         clamp();
@@ -471,6 +630,10 @@ struct Settings {
         FILE *f = fopen(tmp.c_str(), "w");
         if (!f) return false;
         bool ok = fprintf(f, "width = %.3f\ndistance = %.3f\nheight = %.3f\nbutton = %s\n", width, dist, up, button.c_str()) > 0;
+        for (int i = 0; i < 4; i++) {
+            const Put &p = wrist[i / 2][i % 2];
+            if (p.set) ok = fprintf(f, "%s = %.4f,%.4f,%.4f\n", wrist_key(i / 2, i % 2), p.at.x, p.at.y, p.at.z) > 0 && ok;
+        }
         ok = fclose(f) == 0 && ok;
         return ok && rename(tmp.c_str(), path.c_str()) == 0;
     }

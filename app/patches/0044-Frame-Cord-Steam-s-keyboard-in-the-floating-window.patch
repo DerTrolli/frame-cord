@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 12:49:14 +0000
+Subject: [PATCH] Frame Cord: Steam's keyboard in the floating window
+
+A field of the floating window asks the helper for SteamVR's keyboard, or
+the one installed in its place, and Discord keeps the whole window. The
+keyboard inside the page is used when it is chosen ("Keyboard in the
+window"), when the helper cannot ask, and for the rest of the run after
+SteamVR brought none. Tested against a mock of SteamVR, not tried in a
+headset.
+---
+ src/main/frameOverlay.ts                      |  40 ++++++-
+ src/main/frameOverlayCore.ts                  | 100 +++++++++++++++---
+ src/main/frameWindow.ts                       |   2 +
+ .../components/settings/FrameWindow.tsx       |   9 +-
+ src/renderer/frame/overlayScreenKeyboard.ts   |  10 +-
+ src/shared/settings.d.ts                      |   2 +
+ 6 files changed, 135 insertions(+), 28 deletions(-)
+
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index 0b7d719..7fd102d 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -8,7 +8,7 @@
+ // announced over a Unix socket to the fc-overlay helper (app/fc-overlay), which shows it in a tab of the SteamVR
+ // menu and in a floating window, and sends back their mouse/scroll/visibility events. The window stays the normal
+ // flat window (frame subscription); an offscreen one works too (paint events). The page reports focus in editable
+-// elements (SteamVR's keyboard in the tab, a keyboard inside the page for the floating window) and the call state
++// elements (SteamVR's keyboard, or a keyboard inside the page for the floating window) and the call state
+ // (drawn on the buttons), whose presses come back as mute/deafen/leave actions or as a restart of the whole app.
+ // When it is on and how it is wired into the app is in frameWindow.ts. This file has no dependency on the rest of
+ // the app, so the end-to-end test loads it on its own.
+@@ -39,6 +39,7 @@ import {
+     isCallAction,
+     isLayout,
+     isPermanentFailure,
++    KeyboardChoice,
+     KeyboardLayout,
+     KeyboardRouter,
+     keyOps,
+@@ -101,6 +102,8 @@ export interface FrameOverlayOptions {
+     /** What "Restart Frame Cord" runs (default ~/.local/bin/frame-cord, FRAME_CORD_LAUNCHER). */
+     launcher?: string;
+     log?: (msg: string) => void;
++    /** Which keyboard the floating window gets. Without it the one inside the page. */
++    keyboardChoice?: () => KeyboardChoice;
+     /** The language of the keyboard inside the page, and where a change made there is kept. */
+     layout?: () => KeyboardLayout;
+     saveLayout?: (layout: KeyboardLayout) => void;
+@@ -172,7 +175,8 @@ export class FrameOverlay {
+     private framesSent = 0;
+     private framesSkipped = 0;
+     private gaveUp = false;
+-    private readonly keyboard = new KeyboardRouter();
++    private readonly keyboard: KeyboardRouter;
++    private readonly toldKeyboard = new Set<string>(); // each choice is logged once per run
+     private callState: CallState = { muted: false, deafened: false, inCall: false };
+     private restarts = 0;
+     private typing: Promise<void> = Promise.resolve();
+@@ -181,7 +185,9 @@ export class FrameOverlay {
+         if (!this.fromPage(e) || !r || typeof r !== "object") return;
+         const { max, desc } = r;
+         const report = { editing: !!r.editing, multi: !!r.multi, max, desc, press: !!r.press };
+-        this.send(this.keyboard.report(report, Date.now() - this.laserAt < LASER_MS));
++        const line = this.keyboard.report(report, Date.now() - this.laserAt < LASER_MS);
++        if (line?.includes('"win":1')) this.tellKeyboard("SteamVR's");
++        this.send(line);
+         this.syncPanel(true);
+     };
+     private readonly onPanel = (e: Electron.IpcMainEvent, a: { k?: unknown; v?: unknown }) => {
+@@ -205,7 +211,7 @@ export class FrameOverlay {
+     // a new document has no keyboard open, and a new renderer process would not be watched any more
+     private readonly onLoaded = () => {
+         this.panelSent = false;
+-        this.keyboard.panel = false;
++        this.send(this.keyboard.newPage());
+         this.loaded = true;
+         if (!this.offscreen && this.painting) this.resubscribe();
+     };
+@@ -218,6 +224,7 @@ export class FrameOverlay {
+         this.h = o.height ?? OVERLAY_HEIGHT;
+         this.fps = o.fps ?? OVERLAY_FPS;
+         this.log = o.log ?? (m => console.log("[FrameCord] overlay:", m));
++        this.keyboard = new KeyboardRouter(o.keyboardChoice);
+         this.input = new InputMapper(Date.now, o.scrollPx);
+         this.offscreen = wc.isOffscreen();
+         this.painting = this.offscreen; // offscreen windows start out painting, a frame subscription does not exist yet
+@@ -357,6 +364,7 @@ export class FrameOverlay {
+         const open = this.keyboard.panel;
+         if (open === this.panelSent && !(again && open)) return;
+         if (open !== this.panelSent) this.log(`keyboard in the page ${open ? "opened" : "closed"}`);
++        if (open) this.tellPageKeyboard();
+         this.panelSent = open;
+         try {
+             this.wc.send(IpcEvents.FRAME_OVERLAY_PANEL, { open, layout: this.o.layout?.() ?? "en" });
+@@ -365,6 +373,25 @@ export class FrameOverlay {
+         }
+     }
+ 
++    private tellKeyboard(which: string) {
++        const text = `keyboard in the window: ${which}`;
++        if (this.toldKeyboard.has(text)) return;
++        this.toldKeyboard.add(text);
++        this.log(text);
++    }
++
++    private tellPageKeyboard() {
++        const why = this.keyboard.why();
++        if (!why) return;
++        const reason = {
++            chosen: "it is chosen in the settings",
++            helper: "this helper cannot ask for SteamVR's",
++            none: "SteamVR brought none",
++            once: "SteamVR brought none for this field"
++        }[why];
++        this.tellKeyboard(`Frame Cord's own, because ${reason}`);
++    }
++
+     /** A line to the helper, if there is one connected. */
+     private send(line: string | null) {
+         if (!line || !this.conn || !this.connected) return;
+@@ -603,6 +630,7 @@ export class FrameOverlay {
+                 if (m.v)
+                     this.log(`floating window: ${m.window ? "yes" : "no"}, wrist buttons: ${m.wrist ? "yes" : "no"}`);
+                 this.compositor.connected();
++                this.keyboard.helperAsks = !!m.kbd;
+                 // the window as the last helper left it, before anything can be shown
+                 this.send(this.winLine ?? WIN_FRESH_LINE);
+                 // paint until the first frame is out so that the overlay has a texture, then wait for "visible"
+@@ -649,6 +677,10 @@ export class FrameOverlay {
+             case "kbd_closed":
+                 this.keyboard.closed();
+                 break;
++            case "kbd_none":
++                this.keyboard.none(!!m.once);
++                this.syncPanel();
++                break;
+             case "bar_click":
+                 this.onBarClick(m.id);
+                 break;
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index 1db7647..d0febba 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -166,13 +166,24 @@ export const WIN_FRESH_LINE = `{"t":"win","fresh":1}\n`;
+ export type Surface = "tab" | "win";
+ 
+ export type HelperMessage =
+-    | { t: "hello"; pid: number; w: number; h: number; bar?: 0 | 1; v?: number; window?: 0 | 1; wrist?: 0 | 1 }
++    | {
++          t: "hello";
++          pid: number;
++          w: number;
++          h: number;
++          bar?: 0 | 1;
++          v?: number;
++          window?: 0 | 1;
++          wrist?: 0 | 1;
++          kbd?: 0 | 1;
++      }
+     | { t: "surface"; s: Surface }
+     | { t: "win" } // the window's state: kept and sent back as it is, see FrameOverlay
+     | { t: "quit_app" }
+     | { t: "key"; h: string }
+     | { t: "kbd_done" }
+     | { t: "kbd_closed" }
++    | { t: "kbd_none"; once?: 1 }
+     | { t: "bar_click"; id: string }
+     | { t: "visible"; v: 0 | 1 }
+     | { t: "mouse"; k: "move" | "down" | "up"; x: number; y: number; b: number }
+@@ -329,11 +340,15 @@ export function sanitizeDesc(s: unknown, maxLen = 60) {
+ 
+ export const DEFAULT_MAX_CHARS = 2000;
+ 
+-/** The "kbd" line for the helper (show with the element's properties, or hide). */
+-export function keyboardLine(r: EditReport) {
++/**
++ * The "kbd" line for the helper (show with the element's properties, or hide). win: the field is in the floating
++ * window, a helper that said "kbd" in its hello knows what to do then.
++ */
++export function keyboardLine(r: EditReport, win = false) {
+     if (!r.editing) return `{"t":"kbd","show":0}\n`;
+     const max = Number.isFinite(r.max) && r.max! > 0 && r.max! <= 100000 ? Math.floor(r.max!) : DEFAULT_MAX_CHARS;
+-    return `{"t":"kbd","show":1,"multi":${r.multi ? 1 : 0},"max":${max},"desc":"${sanitizeDesc(r.desc)}"}\n`;
++    const where = win ? `,"win":1` : "";
++    return `{"t":"kbd","show":1,"multi":${r.multi ? 1 : 0},"max":${max},"desc":"${sanitizeDesc(r.desc)}"${where}}\n`;
+ }
+ 
+ /**
+@@ -344,15 +359,17 @@ export function keyboardLine(r: EditReport) {
+ export class KeyboardState {
+     private open = false;
+     private last: EditReport = { editing: false };
++    private win = false; // the last one was for the floating window
+ 
+     /** Returns the line to send to the helper, or null if nothing changes. A repeated report after closed() shows the keyboard again (the user tapped into the element). */
+-    report(r: EditReport): string | null {
++    report(r: EditReport, win = false): string | null {
+         const same =
+             r.editing === this.last.editing &&
+             !!r.multi === !!this.last.multi &&
+             r.max === this.last.max &&
+             r.desc === this.last.desc;
+         this.last = { ...r };
++        this.win = win;
+         if (!r.editing) {
+             if (!this.open) return null;
+             this.open = false;
+@@ -360,16 +377,19 @@ export class KeyboardState {
+         }
+         if (this.open && same) return null;
+         this.open = true;
+-        return keyboardLine(r);
++        return keyboardLine(r, win);
+     }
+     /** The user closed the keyboard (or showing it failed). */
+     closed() {
+         this.open = false;
+     }
+-    /** A new helper: it has no keyboard; if an element still has focus, ask for it again. */
++    /**
++     * A new helper: it has no keyboard; if an element still has focus, ask for it again. Not for the window: it
++     * starts with the tab, and a field of the window is asked for when it is pressed.
++     */
+     reset(): string | null {
+         this.open = false;
+-        return this.last.editing ? this.report({ ...this.last }) : null;
++        return this.last.editing && !this.win ? this.report({ ...this.last }) : null;
+     }
+     isOpen() {
+         return this.open;
+@@ -382,32 +402,64 @@ export class KeyboardState {
+ /** An EditReport with press: the user pressed into the field (not only: the page put the focus there). */
+ export type PageEdit = EditReport & { press?: boolean };
+ 
++/** What the settings say about the keyboard in the floating window: SteamVR's, or the one inside the page. */
++export type KeyboardChoice = "steam" | "own";
++export const keyboardChoice = (v: unknown): KeyboardChoice => (v === "own" ? "own" : "steam");
++
+ /**
+- * Which keyboard serves the focused field. In the menu tab it is SteamVR's (KeyboardState). SteamVR does not draw
+- * that one while the menu is closed, so the floating window gets the keyboard inside the page: for a single line
+- * field as soon as it has the focus, for the message box only when it is pressed, because Discord focuses that by
+- * itself in every channel. Only the laser opens it: the flat window shows the same page and has Steam's keyboard.
+- * "panel" is that keyboard; report() and setSurface() return the line for the helper.
++ * Which keyboard serves the focused field. In the menu tab it is SteamVR's (KeyboardState). In the floating window it
++ * is SteamVR's too, or the one installed in its place, which the helper is asked for with "win". The keyboard inside
++ * the page ("panel") is there when it was chosen, when SteamVR brought none, and with a helper that cannot ask. Either
++ * one opens for a single line field as soon as it has the focus, for the message box only when it is pressed, because
++ * Discord focuses that by itself in every channel. Only the laser opens it: the flat window shows the same page and
++ * has Steam's keyboard. report(), setSurface() and none() return the line for the helper.
+  */
+ export class KeyboardRouter {
+     private readonly sdl = new KeyboardState();
+     private surface: Surface = "tab";
++    private wanted = false; // SteamVR's keyboard is wanted for the fields of the window
++    private noneCame = false;
++    private pageOnce = false; // the page's is open because SteamVR's did not come for this field
+     panel = false;
++    /** The helper understands "win" (its hello says so). */
++    helperAsks = false;
++
++    constructor(private readonly choice: () => KeyboardChoice = () => "own") {}
++
++    /** Why the window gets the keyboard inside the page, or null: it gets SteamVR's. */
++    why(): "chosen" | "helper" | "none" | "once" | null {
++        if (this.choice() === "own") return "chosen";
++        if (!this.helperAsks) return "helper";
++        if (this.noneCame) return "none";
++        return this.pageOnce && this.panel ? "once" : null;
++    }
+ 
+     /** laser: a press of the laser on the window came right before this. */
+     report(r: PageEdit, laser: boolean): string | null {
+         const { press, ...edit } = r;
+         if (edit.editing && this.surface === "win") {
+-            if (laser && (press || !edit.multi)) this.panel = true;
++            const opens = laser && (press || !edit.multi);
++            if (this.why() === null) {
++                // one that is open stays open for the next field, also after a change of the setting
++                this.wanted ||= opens || this.panel;
++                this.panel = false;
++                // The helper leaves a visible one alone, and notices earlier than we do that it is gone
++                if (laser && press) this.sdl.closed();
++                return this.wanted ? this.sdl.report(edit, true) : this.sdl.report({ editing: false });
++            }
++            this.panel ||= opens || this.wanted;
++            this.wanted = false;
+             return this.sdl.report({ editing: false });
+         }
+-        this.panel = false;
++        this.panel = this.wanted = false;
+         return this.sdl.report(edit);
+     }
+     /** A press says where the page is used now; an open keyboard stays until the field reports again. */
+     setSurface(s: Surface): string | null {
+         if (s === this.surface) return null;
+         this.surface = s;
++        this.wanted = false;
++        if (s === "tab") this.sdl.closed(); // the helper closes the window's: a field of the tab asks anew
+         return s === "win" ? this.sdl.report({ editing: false }) : null;
+     }
+     getSurface() {
+@@ -416,11 +468,27 @@ export class KeyboardRouter {
+     /** The user closed SteamVR's keyboard, or it could not be shown. */
+     closed() {
+         this.sdl.closed();
++        this.wanted = false;
++    }
++    /** SteamVR brought no keyboard: the page's, for this field at once and, unless once, for the rest of the run. */
++    none(once = false) {
++        if (!once) this.noneCame = true;
++        if (!this.wanted) return;
++        this.pageOnce = once;
++        this.wanted = false;
++        this.panel = true;
++        this.sdl.closed();
++        this.sdl.report({ editing: false }); // nothing to send: this field is the page keyboard's now
++    }
++    /** A new document: no field, no keyboard. */
++    newPage(): string | null {
++        this.panel = this.wanted = false;
++        return this.surface === "win" ? this.sdl.report({ editing: false }) : null;
+     }
+     /** A new helper knows nothing: it starts with the tab, and is asked again for a focused field. */
+     reset() {
+         this.surface = "tab";
+-        this.panel = false;
++        this.panel = this.wanted = false;
+         return this.sdl.reset();
+     }
+     isOpen() {
+diff --git a/src/main/frameWindow.ts b/src/main/frameWindow.ts
+index fee448d..8d3fbf7 100644
+--- a/src/main/frameWindow.ts
++++ b/src/main/frameWindow.ts
+@@ -21,6 +21,7 @@ import { FrameOverlay } from "./frameOverlay";
+ import {
+     helperWindowArgs,
+     isLayout,
++    keyboardChoice,
+     keyboardLayout,
+     overlayEnabled,
+     overlayHelperPath,
+@@ -102,6 +103,7 @@ export function startFrameWindow(wc: WebContents) {
+             scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined,
+             helperArgs: helperWindowArgs(process.env, Settings.store.frameWrist),
+             log,
++            keyboardChoice: () => keyboardChoice(Settings.store.frameKeyboard),
+             layout,
+             saveLayout: l => (State.store.frameKeyboardLayout = l),
+             quit: () => app.quit(),
+diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
+index 448d4f3..e04d674 100644
+--- a/src/renderer/components/settings/FrameWindow.tsx
++++ b/src/renderer/components/settings/FrameWindow.tsx
+@@ -69,15 +69,18 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
+             </Text>
+             <Select
+                 options={[
+-                    { label: "English", value: "en" },
+-                    { label: "Deutsch", value: "de" }
++                    { label: "Steam's keyboard, or the one you installed instead", value: "steam" },
++                    { label: "Frame Cord's, English", value: "en" },
++                    { label: "Frame Cord's, German", value: "de" }
+                 ]}
+                 closeOnSelect={true}
+                 select={v => {
++                    settings.frameKeyboard = v === "steam" ? "steam" : "own";
++                    if (v === "steam") return;
+                     VesktopNative.frameWindow.setLayout(v);
+                     setStatus(s => s && { ...s, layout: v });
+                 }}
+-                isSelected={v => v === status?.layout}
++                isSelected={v => v === (settings.frameKeyboard === "own" ? status?.layout : "steam")}
+                 serialize={s => s}
+             />
+ 
+diff --git a/src/renderer/frame/overlayScreenKeyboard.ts b/src/renderer/frame/overlayScreenKeyboard.ts
+index 645f092..ce56c4e 100644
+--- a/src/renderer/frame/overlayScreenKeyboard.ts
++++ b/src/renderer/frame/overlayScreenKeyboard.ts
+@@ -4,11 +4,11 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// The keyboard inside the page, for the floating SteamVR window: SteamVR does not draw its own keyboard while
+-// its menu is closed. Big keys for a laser, German and English, no autocorrect. It takes the lower half of the
+-// window and Discord gets the upper half. The main process says when it is open, and types what the keys send
+-// into the focused field, the same way as SteamVR's keyboard. A press on a key never moves the focus and is not
+-// seen by Discord.
++// The keyboard inside the page, for the floating SteamVR window: for when it is chosen in the settings or SteamVR
++// brings none there (the window asks for SteamVR's first, see KeyboardRouter). Big keys for a laser, German and
++// English, no autocorrect. It takes the lower half of the window and Discord gets the upper half. The main process
++// says when it is open, and types what the keys send into the focused field, the same way as SteamVR's keyboard. A
++// press on a key never moves the focus and is not seen by Discord.
+ 
+ export type Lang = "en" | "de";
+ 
+diff --git a/src/shared/settings.d.ts b/src/shared/settings.d.ts
+index 31a44f4..2a66a5c 100644
+--- a/src/shared/settings.d.ts
++++ b/src/shared/settings.d.ts
+@@ -64,6 +64,8 @@ export interface Settings {
+     frameWindow?: boolean;
+     /** Frame Cord: which wrist carries the window's buttons. FRAME_CORD_OVERLAY_WRIST overrides it. */
+     frameWrist?: "left" | "right" | "off";
++    /** Frame Cord: the keyboard in the SteamVR window: SteamVR's (default) or Frame Cord's own inside the page. */
++    frameKeyboard?: "steam" | "own";
+ 
+     keyBinds?: KeyBind[];
+     /** Wayland only. Whether to register our actions with the GlobalShortcuts portal */

@@ -27,7 +27,7 @@ navigator.mediaDevices.getUserMedia = c => {
 
 ss.installStreamStats(window);
 
-let AUS, VAAPI;
+let AUS, AUS2, VAAPI;
 const cases = [];
 const test = (n, f) => cases.push([n, f]);
 
@@ -39,18 +39,31 @@ function fakeEncoder() {
             fe.starts.push(o);
             if (fe.startOk === "throw") throw new Error("ipc failed");
             if (!fe.startOk) return false;
-            fe.timer = setInterval(() => {
-                const au = AUS[fe.i++ % AUS.length];
-                fe.sent++;
-                fe.onUnit?.(au.data.slice(), au.key);
-            }, 1000 / 30);
+            clearInterval(fe.timer);
+            // a change of quality: what happens with it is the test's to say
+            const take = o.take || 0;
+            const what = take ? fe.onTake(o) : "ok";
+            if (what === "fails") setTimeout(() => fe.onEnded?.(1, "no picture at this size"), 300);
+            if (what === "ok") fe.play(o, take);
             return true;
         },
         stop: async id => { fe.stops++; fe.stopIds.push(id); clearInterval(fe.timer); },
-        onFrames: (id, u, e) => {
-            fe.id = id; fe.onUnit = u; fe.onEnded = e;
-            return () => { fe.unsubscribed++; fe.onUnit = null; fe.onEnded = null; };
+        onFrames: (id, u, e, p) => {
+            fe.id = id; fe.onUnit = u; fe.onEnded = e; fe.onPreview = p;
+            return () => { fe.unsubscribed++; fe.onUnit = null; fe.onEnded = null; fe.onPreview = null; };
         }
+    };
+    fe.onTake = () => "ok";
+    /** pictures for a run; a change to 480p gives the smaller set, so the receiver can tell */
+    fe.play = (o, take) => {
+        clearInterval(fe.timer);
+        const units = take && o.height === 480 ? AUS2 : AUS;
+        fe.i = 0;
+        fe.timer = setInterval(() => {
+            const au = units[fe.i++ % units.length];
+            fe.sent++;
+            fe.onUnit?.(au.data.slice(), au.key, take);
+        }, 1000 / 30);
     };
     fe.end = (code, err) => { clearInterval(fe.timer); fe.onEnded(code, err); };
     return fe;
@@ -133,23 +146,30 @@ async function setup({ codec = "H264", worker = true, webcam = true, confirmTime
     return S;
 }
 
+const covering = () => !!document.getElementById("frame-cord-go-live-cover");
 test("H.264: hardware frames reach the receiver at the injected size, worker confirmed", async () => {
     const S = await setup();
     try {
+        // as getDisplayMedia's wrapper leaves it: the window stays covered until the picture goes out
+        cover.coverUntilLive(true);
+        cover.discordHasStream();
+        if (!S.has("frameCordConfirmed")) assert(covering(), "Discord having the stream is not enough");
         await waitFor(() => S.has("frameCordConfirmed"), 15000, "worker frameCordConfirmed");
+        await waitFor(() => !covering(), 1000, "the cover is gone");
+        assert(logs.some(l => /go-live cover off .*"why":"live"/.test(l)), "and says why");
         await waitFor(() => { const v = S.hwVideo(); return v && v.videoWidth === INJ.w; }, 10000, "receiver at 640x360");
         await sleep(1500);
         const a = look(S.hwVideo());
         await sleep(1000);
         const b = look(S.hwVideo());
-        eq([b.w, b.h], [INJ.w, INJ.h], "received size (not the 128x72 placeholder)");
+        eq([b.w, b.h], [INJ.w, INJ.h], "received size (not the placeholder)");
         assert(nonBlack(b), `non-black content: ${JSON.stringify(b)}`);
         assert(b.frames - a.frames >= 10, `frames still flowing: ${a.frames} -> ${b.frames}`);
         assert(logs.some(l => l.includes("streaming with the hardware encoder")), "hwStream logged hardware mode");
         // Chromium only ever encodes the small placeholder; the real size goes to the hardware encoder
-        eq([hw.PLACEHOLDER_SIZE.width, hw.PLACEHOLDER_SIZE.height], [128, 72], "placeholder size const");
+        eq([hw.PLACEHOLDER_SIZE.width, hw.PLACEHOLDER_SIZE.height], [288, 162], "placeholder size const");
         const ob = await waitFor(async () => [...(await S.pc1.getStats()).values()].find(r => r.type === "outbound-rtp" && r.kind === "video" && r.mid === "0" && r.frameWidth), 5000, "outbound frameWidth");
-        eq([ob.frameWidth, ob.frameHeight], [128, 72], "sent placeholder size (outbound-rtp)");
+        eq([ob.frameWidth, ob.frameHeight], [288, 162], "sent placeholder size (outbound-rtp)");
         assert(/^hw/.test(S.fe.starts[0].streamId), "start carries a stream id: " + JSON.stringify(S.fe.starts));
         eq({ ...S.fe.starts[0], streamId: "-" }, { width: 1280, height: 720, fps: 30, streamId: "-" }, "encoder start args");
         eq(S.fe.stops, 0, "encoder not stopped");
@@ -184,6 +204,7 @@ test("H.264: a webcam-like second sender in the same connection/worker is NOT sw
 test("VP8 forced: worker reports frameCordCodec, encoder stopped, stream continues from the camera", async () => {
     const S = await setup({ codec: "VP8" });
     try {
+        cover.coverUntilLive(true);
         await waitFor(() => S.msgs.find(m => m && m.frameCordCodec), 15000, "frameCordCodec");
         eq(S.msgs.find(m => m && m.frameCordCodec).frameCordCodec, "video/VP8", "codec reported");
         await waitFor(() => S.fe.stops >= 1, 5000, "hardware encoder stop");
@@ -196,6 +217,7 @@ test("VP8 forced: worker reports frameCordCodec, encoder stopped, stream continu
         const a = look(S.hwVideo()); await sleep(1000); const b = look(S.hwVideo());
         assert(b.frames - a.frames >= 10, `frames flowing after fallback ${a.frames} -> ${b.frames}`);
         eq(S.fe.sent < 400, true, "sanity");
+        assert(!covering() && logs.some(l => /cover off .*live, encoded in software/.test(l)), "the cover went with the first camera picture");
     } finally { S.close(); }
 });
 test("encoder ends mid-stream: falls back to the camera, receiver leaves the injected picture", async () => {
@@ -215,9 +237,13 @@ test("encoder ends mid-stream: falls back to the camera, receiver leaves the inj
 test("no encryption worker registered: times out and falls back to the camera", async () => {
     const S = await setup({ worker: false, confirmTimeoutMs: 1500 });
     try {
+        const marks = async () => ss.summarize(await S.pc1.getStats(), new Map()).map(s => [s.placeholder, s.viewersGet]);
+        await waitFor(async () => (await marks()).some(m => m[0]), 1500, "the stand-in is marked before anything of it is swapped");
+        eq((await marks()).filter(m => m[0]), [[true, "nothing yet, the stream is starting"]], "what viewers get meanwhile; a camera beside it is not marked");
         await waitFor(() => S.fallbackGum().length >= 1, 8000, "fallback camera");
         await waitFor(() => { const v = S.hwVideo(); return v && nonBlack(look(v)); }, 15000, "camera picture");
         assert(logs.some(l => l.includes("worker never swapped a frame") || l.includes("stream not found")), "timeout reason logged: " + logs.join("|"));
+        assert(!(await marks()).some(m => m[0]), "the camera's picture is a real one");
     } finally { S.close(); }
 });
 test("stopping the stream stops the encoder and does not open the camera", async () => {
@@ -351,6 +377,67 @@ test("backpressure: frames are written while the queue is short (desiredSize 0/-
     } finally { window.MediaStreamTrackGenerator = Real; stream?.getVideoTracks()[0].stop(); }
 });
 
+/** The main process's small picture, here one bright half and one dark half, five times a second. */
+function sendPreview(fe) {
+    const { width: w, height: h } = hw.PLACEHOLDER_SIZE;
+    const frame = new Uint8Array(w * h * 1.5).fill(128);
+    for (let i = 0; i < w * h; i++) frame[i] = i % w < w / 2 ? 200 : 40;
+    return setInterval(() => fe.onPreview?.(frame.slice()), 200);
+}
+
+/** The picture the streamer sees: the next frame of the track Discord was given. */
+async function ownPicture(track) {
+    const clone = track.clone();
+    const reader = new MediaStreamTrackProcessor({ track: clone }).readable.getReader();
+    const { value } = await reader.read();
+    const luma = new Uint8Array(value.allocationSize());
+    await value.copyTo(luma);
+    const at = x => luma[value.codedWidth * (value.codedHeight >> 1) + x];
+    const r = [value.codedWidth, value.codedHeight, at(10), at(value.codedWidth - 10)];
+    value.close();
+    await reader.cancel();
+    clone.stop();
+    return r;
+}
+
+test("own preview: blank until the swap works, then the small picture; viewers keep the hardware one", async () => {
+    const S = await setup({ worker: false, confirmTimeoutMs: 60000 });
+    let timer;
+    try {
+        timer = sendPreview(S.fe);
+        await sleep(600);
+        eq(await ownPicture(S.stream.getVideoTracks()[0]), [288, 162, 16, 16], "nothing swaps: nothing that could leak");
+    } finally { clearInterval(timer); S.close(); }
+    const T = await setup();
+    try {
+        await waitFor(() => T.has("frameCordConfirmed"), 15000, "confirmed");
+        timer = sendPreview(T.fe);
+        await sleep(600);
+        eq(await ownPicture(T.stream.getVideoTracks()[0]), [288, 162, 200, 40], "the streamer sees the picture");
+        await waitFor(() => T.hwVideo()?.videoWidth === INJ.w, 10000, "viewer");
+        assert(logs.some(l => l.includes("own preview is there")), "logged");
+        assert(logs.some(l => l.includes("hw-encode sending") && l.includes('"brightness":')), "what goes out is logged");
+        clearInterval(timer);
+        await sleep(2500);
+        eq(await ownPicture(T.stream.getVideoTracks()[0]), [288, 162, 16, 16], "no old picture is kept up");
+    } finally { clearInterval(timer); T.close(); }
+});
+
+test("a placeholder never reaches viewers, also when the worker knows another SSRC than the sender has", async () => {
+    const S = await setup({ hwOpts: { pollMs: 60000 } });
+    let timer;
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        timer = sendPreview(S.fe);
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "injected picture");
+        S.worker.postMessage({ frameCordHw: true, ssrc: 1, id: S.fe.starts[0].streamId });
+        for (let i = 0; i < 20; i++) {
+            await sleep(100);
+            eq([S.hwVideo().videoWidth, S.hwVideo().videoHeight], [INJ.w, INJ.h], "what viewers get");
+        }
+    } finally { clearInterval(timer); S.close(); }
+});
+
 const toasts = [];
 /** The headset view on a Frame with a Nitro account; the encoder behaves per the size asked for. */
 async function headsetView({ quality, delivers, premiumType = 2, firstFrameMs = 2500 }) {
@@ -449,8 +536,184 @@ test("the encoder gives up during a stream: camera at 720p at most, said once", 
     } finally { off(); S.close(); }
 });
 
+// ---- a change of size or frame rate while streaming --------------------------------------------
+
+const SD = { width: 854, height: 480, fps: 30 };
+const HD = { width: 1280, height: 720, fps: 30 };
+
+/** A confirmed stream the receiver sees, and what the change listeners were told. */
+async function live(hwOpts = {}) {
+    const S = await setup({ webcam: false, hwOpts: { changeDelayMs: 200, pollMs: 300, ...hwOpts } });
+    S.track = S.stream.getVideoTracks()[0];
+    S.changes = [];
+    S.off = hw.onQualityChanged((track, running, failed) => S.changes.push({ track, running, failed }));
+    await waitFor(() => S.has("frameCordConfirmed"), 15000, "worker frameCordConfirmed");
+    await waitFor(() => { const v = S.hwVideo(); return v && v.videoWidth === INJ.w; }, 10000, "receiver at 640x360");
+    S.change = size => hw.changeHardwareStream(S.track, size);
+    S.end = () => { S.off(); S.close(); };
+    return S;
+}
+const line = text => logs.find(l => l.includes(text));
+
+test("change: several in a row restart the encoder once, for the last one, on the same stream and track", async () => {
+    const S = await live();
+    try {
+        assert(S.change({ width: 1280, height: 720, fps: 60 }), "waits for the encoder");
+        assert(S.change(SD), "and again");
+        assert(!covering(), "a change during the stream covers nothing");
+        await waitFor(() => S.changes.length, 8000, "listeners told");
+        eq(S.fe.starts.slice(1), [{ ...SD, streamId: S.fe.id, take: 1 }], "one restart, the last choice, the same stream");
+        eq(S.fe.stops, 0, "the camera is not let go: nothing was stopped");
+        eq(S.changes, [{ track: S.track, running: SD, failed: null }], "told what runs");
+        eq(hw.hardwareSize(S.track), { width: 854, height: 480 }, "the size Discord's limits follow");
+        eq(S.track.readyState, "live", "same track");
+        await waitFor(() => S.hwVideo().videoWidth === 320, 10000, "viewers get the new picture");
+        assert(/changed to 854x480 at 30 fps, \d+ ms without a picture/.test(line("changed to")), "logged: " + line("changed to"));
+        eq(S.fallbackGum().length, 0, "no fallback");
+    } finally { S.end(); }
+});
+
+test("change: the same size and rate again restarts nothing", async () => {
+    const S = await live();
+    try {
+        eq(S.change(HD), false, "nothing to wait for");
+        await sleep(700);
+        eq(S.fe.starts.length, 1, "no restart");
+        eq(S.changes, [], "nobody told");
+    } finally { S.end(); }
+});
+
+test("change: the placeholder's timestamps follow the new frame rate", async () => {
+    const S = await live();
+    const reader = new MediaStreamTrackProcessor({ track: S.track.clone() }).readable.getReader();
+    const step = async () => {
+        const stamps = [];
+        while (stamps.length < 2) {
+            const { value } = await reader.read();
+            stamps.push(value.timestamp);
+            value.close();
+        }
+        return stamps[1] - stamps[0];
+    };
+    try {
+        eq(await step(), 33333, "30 fps");
+        S.change({ ...HD, fps: 60 });
+        await waitFor(() => S.changes.length, 8000, "changed");
+        for (let i = 0; i < 12; i++) await step(); // what was queued before
+        eq(await step(), 16667, "60 fps");
+    } finally { reader.cancel(); S.end(); }
+});
+
+test("change: a setting without a picture goes back to the one that worked, and says which failed", async () => {
+    const S = await live();
+    try {
+        const HD1080 = { width: 1920, height: 1080, fps: 30 };
+        S.fe.onTake = o => (o.height === 1080 ? "fails" : "ok");
+        S.change(HD1080);
+        await waitFor(() => S.changes.length, 8000, "listeners told");
+        eq(S.fe.starts.slice(1).map(o => [o.height, o.take]), [[1080, 1], [720, 2]], "tried, then back");
+        eq(S.changes[0].running, HD, "what runs");
+        eq(S.changes[0].failed, HD1080, "what failed");
+        eq(hw.hardwareSize(S.track), { width: 1280, height: 720 }, "limits unchanged");
+        const before = S.hwVideo().getVideoPlaybackQuality().totalVideoFrames;
+        await waitFor(() => S.hwVideo().getVideoPlaybackQuality().totalVideoFrames > before + 10, 8000, "picture goes on");
+        eq(S.fallbackGum().length, 0, "still the hardware encoder");
+    } finally { S.end(); }
+});
+
+test("change: when the old setting gives no picture either, the camera takes over", async () => {
+    const S = await live();
+    try {
+        S.fe.onTake = () => "fails";
+        S.change(SD);
+        await waitFor(() => S.fallbackGum().length, 8000, "camera");
+        eq(S.fallbackGum()[0].video.height, { ideal: 480, max: 480 }, "at what was asked for");
+        eq(S.fe.starts.length, 3, "new setting, old setting, then no more");
+        eq(S.changes, [], "nothing runs on the encoder any more");
+    } finally { S.end(); }
+});
+
+test("change: stopping the stream in the middle ends it, with nothing started afterwards", async () => {
+    for (const when of ["before the restart", "during the restart"]) {
+        const S = await live();
+        try {
+            S.fe.onTake = () => "silent";
+            S.change(SD);
+            if (when === "during the restart") await waitFor(() => S.fe.starts.length === 2, 5000, "restart asked");
+            S.track.stop();
+            await sleep(800);
+            eq(S.fe.starts.length, when === "during the restart" ? 2 : 1, when + ": starts");
+            eq(S.fe.stopIds, [S.fe.id], when + ": stopped");
+            eq(S.changes, [], when + ": nobody told");
+            eq(S.fallbackGum().length, 0, when + ": no camera");
+        } finally { S.end(); }
+    }
+});
+
+test("change: a silent camera is waited for, and the latest choice is not lost meanwhile", async () => {
+    const S = await live();
+    try {
+        S.fe.onTake = o => (o.take === 1 ? "silent" : "ok");
+        S.change(SD);
+        await waitFor(() => S.fe.starts.length === 2, 5000, "restart asked");
+        S.change({ ...SD, fps: 60 });
+        await sleep(1500);
+        eq(S.fe.starts.length, 2, "one restart at a time");
+        eq(S.changes, [], "not judged");
+        eq(S.fallbackGum().length, 0, "not given up");
+        S.fe.play(SD, 1); // the camera is back
+        await waitFor(() => S.changes.length, 8000, "then the next one");
+        eq(S.fe.starts.map(o => o.fps), [30, 30, 60], "the newer choice follows");
+        eq(S.changes[0].running, { ...SD, fps: 60 }, "runs");
+    } finally { S.end(); }
+});
+
+test("change: in the camera fallback the camera follows, and Discord's limits are told again", async () => {
+    const S = await live();
+    const told = [];
+    const off = hw.onSoftwareFallback(() => told.push(S.track.getSettings().height));
+    try {
+        S.fe.end(1, "ffmpeg died");
+        await waitFor(() => told.length, 8000, "fallback");
+        const camera = () => gumCalls.filter(c => c.video?.deviceId?.exact === S.camId).length;
+        eq(S.change(SD), false, "nothing to wait for");
+        await waitFor(() => told.length > 1, 8000, "told about the new size");
+        await waitFor(() => S.track.getSettings().height === 480, 8000, "the track has it");
+        eq(camera(), 1, "the camera was not reopened");
+        eq(S.fe.starts.length, 1, "no encoder start");
+    } finally { off(); S.end(); }
+});
+
+test("sending line: what WebRTC sent is the hardware encoder's bytes; stream-stats marks the placeholder", async () => {
+    const S = await live({ since: Date.now() });
+    try {
+        await waitFor(() => line("hw-encode sending"), 8000, "first line");
+        logs.length = 0;
+        await waitFor(() => line("hw-encode sending"), 15000, "a full 10 s line");
+        const sent = JSON.parse(line("hw-encode sending").replace(/^.*sending /, ""));
+        assert(sent.rtpBytes > sent.bytes * 0.7 && sent.rtpBytes < sent.bytes * 1.3, "encoder " + sent.bytes + " vs sent " + sent.rtpBytes);
+        eq([sent.pli >= 0, sent.fir >= 0, sent.nack >= 0], [true, true, true], "receiver's requests: " + JSON.stringify(sent));
+        assert(sent.lost >= 0, "loss as the receiver reports it: " + JSON.stringify(sent));
+        const stats = ss.summarize(await S.pc1.getStats(), new Map());
+        eq(stats.map(s => [s.width, s.placeholder, s.viewersGet]), [[288, true, "the hardware encoder's 1280x720 at 30 fps"]], "marked");
+        S.track.stop();
+        eq(ss.summarize(await S.pc1.getStats(), new Map()).filter(s => s.placeholder), [], "not after the stream");
+    } finally { S.end(); }
+});
+
+test("times: the first picture and the confirmed swap are logged with the time since the pick", async () => {
+    const S = await live({ since: Date.now() - 1000 });
+    try {
+        for (const what of ["first picture from the encoder", "streaming with the hardware encoder"]) {
+            const ms = JSON.parse(line(what).replace(/^[^{]*/, "")).msSincePick;
+            assert(ms >= 1000 && ms < 20000, what + ": " + line(what));
+        }
+    } finally { S.end(); }
+});
+
 window.runAll = async only => {
     AUS = (await (await fetch("/aus.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
+    AUS2 = (await (await fetch("/aus2.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
     VAAPI = await (await fetch("/vaapi.js")).text();
     const out = [];
     for (const [name, fn] of cases) {

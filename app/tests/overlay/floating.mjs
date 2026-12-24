@@ -861,6 +861,682 @@ test("settings: size, distance and the button come from the file; another button
     } finally { await s.close(); }
 });
 
+// ---- hands that move like real ones, and what the log says when there is no laser -------------------------------
+
+/** Keeps a hand aimed for ms: at(seconds) gives the point in the window, metres right of and above its middle. */
+const follow = async (s, hand, ms, at) => {
+    for (const t0 = Date.now(); Date.now() - t0 < ms; await sleep(12)) s.point(hand, ...at((Date.now() - t0) / 1000));
+};
+
+test("a trembling hand on a window 3 m away gets the laser and keeps it", async () => {
+    const conf = path.join(work, "far.conf");
+    fs.writeFileSync(conf, "distance = 3.0\n");
+    const s = await world({ args: ["--state", conf] });
+    try {
+        const shake = 2.8 * 1.2 / 57.3;  // 1.2 degrees, seen from 2.8 m away
+        await follow(s, "right", 1500, t => [shake * Math.sin(50 * t), shake * Math.sin(58 * t + 1)]);
+        assert(s.on(), "on\n" + s.out);
+        await follow(s, "right", 1500, t => [shake * Math.sin(50 * t), shake * Math.sin(58 * t + 1)]);
+        eq(s.laser(), ["on"], "and stays on");
+    } finally { await s.close(); }
+});
+
+test("after a move the laser waits for the hand: let go while still moving and point beside the window", async () => {
+    const s = await world();
+    try {
+        s.point("right", 0, 0); await s.lit(); await sleep(150);
+        s.event("btn right grab 1"); await sleep(250);
+        for (let i = 1; i <= 12; i++) { s.point("right", i * 0.04, 0); await sleep(30); }
+        s.point("right", 0.75, 0);
+        s.event("btn right grab 0");
+        const t0 = Date.now();
+        await sleep(700);
+        assert(s.on(), "still on 0.7 s after the release\n" + s.out);
+        s.point("right", 0, 0); await sleep(700);
+        eq(s.laser(), ["on"], "and never went off for a hand that came back");
+        s.event("btn right grab 1"); await sleep(250); s.point("right", 0.1, 0); await sleep(250); s.event("btn right grab 0");
+        s.rest("right");
+        await s.lit(false);
+        assert(Date.now() - t0 > 1500, "it goes off again once the hand is gone");
+        assert(/window: held by the right hand \(grab button, from a SteamVR action\)/.test(s.out) && /window: let go after \d+\.\d s/.test(s.out), "moves are logged\n" + s.out);
+        assert(/laser off after \d+\.\d s: the hand left the window/.test(s.out), "why it went off\n" + s.out);
+    } finally { await s.close(); }
+});
+
+test("the log says why a hand on the window has no laser, once: too fast, not this hand, a grip too soon, no ray", async () => {
+    const s = await world();
+    try {
+        // to and fro at 2 m/s without leaving it, as in a game
+        await follow(s, "right", 1600, t => [Math.abs((t * 2) % 1.6 - 0.8) - 0.4, 0]);
+        eq(s.laser(), [], "no laser");
+        eq((s.out.match(/no laser: the right hand points at the window, but the hand moves too fast/g) ?? []).length, 1, "said once\n" + s.out);
+        s.rest("right"); await sleep(200);
+        s.event("btn right grab 1"); await sleep(50);
+        s.point("right", 0, 0); await sleep(50);
+        s.event("btn right grab 0"); await sleep(50);
+        s.event("btn right grab 1"); await sleep(50);
+        assert(/the right grab button does not move it: the laser was not on it yet/.test(s.out), "grip\n" + s.out);
+        s.event("btn right grab 0");
+        // SteamVR's one laser is with the right hand until the left one pulls its trigger
+        s.rest("right"); await s.lit(false);
+        s.point("left", 0, 0); await s.lit(); await sleep(900);
+        assert(/the left hand points at the window, but SteamVR's laser is not on it/.test(s.out), "other hand\n" + s.out);
+    } finally { await s.close(); }
+    const n = await world({ before: ["model 0", "tips 0"] });
+    try {
+        await sleep(2400);
+        assert(/no laser: nothing says where the right hand points/.test(n.out), "no ray\n" + n.out);
+    } finally { await n.close(); }
+});
+
+test("wrist buttons that stay away say why: no call, too low, turned away", async () => {
+    for (const [call, line, why] of [[false, "wrist left -0.05 1.5 -0.4", /only there during a call/], [true, "wrist left -0.05 1.3 -0.5", /the wrist is too low/], [true, "hand left -0.05 1.5 -0.4 -0.05 0.5 -0.8", /not turned to the face \(\d+ degrees/]]) {
+        const s = await world({ call, args: ["--window-hidden"], closed: true });
+        try {
+            s.event(line);
+            await waitFor(() => why.test(s.out), 3000, "why " + why + "\n" + s.out);
+            assert(!s.shown(CHIP), "not shown");
+        } finally { await s.close(); }
+    }
+});
+
+// ---- the aim when SteamVR silences the action, and what the log says when a laser goes -------------------------
+
+const times = (s, re) => (s.out.match(new RegExp(re, "g")) ?? []).length;
+
+test("SteamVR silences the action while its laser is on and the model's tip points elsewhere: the laser stays", async () => {
+    const s = await world({ before: ["silent 1", "modeltip -12"] });
+    try {
+        await sleep(400);  // the offset is learned from the resting hand
+        s.point("right", 0.45, 0); await s.lit();  // the model's tip would be off the window from here
+        await sleep(2000);
+        eq(s.laser(), ["on"], "on, and stays on\n" + s.out);
+        assert(/the right hand points with the last known offset \(the pose action is silent\), the ray moved 0\.\d degrees/.test(s.out), "said why\n" + s.out);
+        assert(times(s, "aim: the right hand") <= 3, "no flood\n" + s.out);
+    } finally { await s.close(); }
+});
+
+test("a bad last sample before the action falls silent does not move a controller's aim; a tracked hand follows its newest", async () => {
+    for (const type of ["frame_controller", "fht_hand"]) {
+        const s = await world({ before: ["model 0", `type right ${type}`] });
+        try {
+            s.point("right", 0.4, 0); await s.lit(); await sleep(400);
+            s.event("glitch right -25");
+            await sleep(900);
+            assert(s.out.includes("last known offset (the pose action is silent)"), "silent\n" + s.out);
+            if (type === "fht_hand") {
+                eq(s.laser(), ["on", "off"], "a hand's tip is not rigid: the last one counts");
+                await waitFor(() => /laser off after \d+\.\d s: the hand left the window, aimed with the last known offset\n/.test(s.out), 1000, "nothing jumped at the change of source\n" + s.out);
+            } else eq(s.laser(), ["on"], "the steady offset\n" + s.out);
+        } finally { await s.close(); }
+    }
+});
+
+// The log of Dec 24: three times off and back within 0.2 s, each with a tracked hand on its last known offset
+test("a tracked hand whose last offset has gone stale keeps the laser while SteamVR's own is on the window, and loses it after", async () => {
+    const s = await world({ call: true, before: ["model 0", "silent 1", "type right fht_hand"] });
+    const shaky = async (ms, x) => {
+        for (const end = Date.now() + ms; Date.now() < end; await sleep(40)) s.point("right", x + 0.01 * (Date.now() % 2), 0);
+    };
+    try {
+        s.point("right", 0.4, 0); await s.lit(); await sleep(100);
+        s.event("silent 0"); s.event("glitch right -25");  // the last offset we heard is 25 degrees off
+        await shaky(2500, 0.4);
+        eq(s.laser(), ["on"], "SteamVR's laser is on it all the time\n" + s.out);
+        const t0 = Date.now();
+        await shaky(300, 2);
+        await s.lit(false);
+        assert(Date.now() - t0 < 1500, `off after ${Date.now() - t0} ms`);
+    } finally { await s.close(); }
+});
+
+test("a ray that jumps to another source does not take the laser at once, and the line says what it was", async () => {
+    const s = await world({ before: ["tips 0", "modeltip 12"] });
+    try {
+        s.point("right", 0.65, 0); await s.lit();  // the model's tip is left of that: on the window
+        await sleep(200);
+        const t0 = Date.now();
+        s.event("tips 1");
+        await sleep(550);
+        assert(s.on(), "a moment's grace\n" + s.out);
+        await s.lit(false);
+        assert(Date.now() - t0 < 1700, "then it goes");
+        assert(/the right hand points with the pose action \(the pose action is back\), the ray moved \d+\.\d degrees/.test(s.out), "why\n" + s.out);
+        await waitFor(() => /laser off after \d+\.\d s: the hand left the window \(\d\.\d s after the aim jumped \d+ degrees\)/.test(s.out), 1000, "off\n" + s.out);
+    } finally { await s.close(); }
+});
+
+test("every laser off says why and for how long; every grab and resize says how it began and ended", async () => {
+    const s = await world();
+    const on = async () => { s.point("right", 0, 0); await s.lit(); await sleep(120); };
+    const off = why => waitFor(() => new RegExp(`laser off after \\d+\\.\\d s: ${why}`).test(s.out), 2500, why + "\n" + s.out.slice(-1500));
+    const said = re => waitFor(() => re.test(s.out), 2500, re + "\n" + s.out.slice(-1500));
+    const grip = async () => { s.event("btn right grab 1"); await sleep(250); };
+    try {
+        await on(); await s.show(); await off("the window is hidden");
+        await s.show(); await waitFor(() => s.shown(WIN), 2000, "shown");
+        await on(); s.event("level 3"); await off("the headset is in standby"); s.event("level 1");
+        await on(); s.event("hand right lost"); await off("the hand is not tracked"); s.event("hand right back");
+        await on(); s.event("hand right gone"); await off("the controller is gone or not tracked"); s.event("hand right back");
+
+        await on(); await grip(); s.event("btn right grab 0");
+        await said(/window: let go after \d+\.\d s: the grab button was let go, \d\.\d m from the head/);
+        await on(); await grip(); await s.show(); await said(/let go after \d+\.\d s: the window is hidden/); s.event("btn right grab 0");
+        await s.show(); await waitFor(() => s.shown(WIN), 2000, "shown");
+        await on(); await grip(); s.event("level 3"); await said(/let go after \d+\.\d s: the headset is in standby/); s.event("btn right grab 0"); s.event("level 1");
+        await on(); await grip(); s.event("hand right lost"); await said(/let go after \d+\.\d s: the hand was lost/); s.event("btn right grab 0"); s.event("hand right back");
+        await on(); await grip(); s.event("zero 0.3 0 -0.2 20"); await said(/let go after \d+\.\d s: the room has a new origin/); s.event("btn right grab 0");
+        s.event("zero 0 0 0"); await sleep(300);
+
+        s.point("right", 0.515, -0.327); await s.lit(); await sleep(150);
+        s.event("trigger right 1"); await said(/window: resizing with the right hand \(trigger on a corner\)/);
+        await sleep(200); s.event("trigger right 0");
+        await said(/window: resize ended after \d+\.\d s: the trigger was let go, \d\.\d\d m wide/);
+
+        await on(); s.proc.kill("SIGTERM"); await s.exited; await off("the helper is leaving SteamVR");
+        eq(times(s, "laser on: the"), times(s, "laser off after"), "each on has its off with a reason\n" + s.out);
+        assert(!s.out.includes("no reason"), s.out);
+    } finally { await s.close(); }
+});
+
+test("a game's grip presses do not fill the log: one line about a refused grab in ten seconds", async () => {
+    const s = await world();
+    try {
+        for (let i = 0; i < 4; i++) {
+            s.point("right", 0, 0); await sleep(40); s.event("btn right grab 1"); await sleep(80);
+            s.event("btn right grab 0"); s.rest("right"); await sleep(120);
+        }
+        eq(times(s, "grab button does not move it"), 1, s.out);
+    } finally { await s.close(); }
+});
+
+// ---- the wrist buttons on the back of the hand ------------------------------------------------------------------
+
+/** How the buttons sit on their controller, as SteamVR was told last: axes and position in the controller's own. */
+const worn = s => {
+    const m = [...s.mocklog().matchAll(new RegExp(`^SetOverlayTransformTrackedDeviceRelative handle=${CHIP} .* m=(\\S+)$`, "gm"))].pop();
+    assert(m, "not on a controller");
+    const v = m[1].split(/[/,]/).map(Number);
+    return { x: [v[0], v[4], v[8]], y: [v[1], v[5], v[9]], z: [v[2], v[6], v[10]], p: [v[3], v[7], v[11]] };
+};
+const vec = (a, b, m) => a.forEach((v, i) => near(a[i], b[i], 0.002, `${m} ${i}: ${a}`));
+const AT = [-0.05, 1.5, -0.4];  // where the buttons are held up, for the left hand
+
+test("wrist buttons: on the back of either hand, upright however the arm is held, still there when turned a little, never in the lap", async () => {
+    for (const [hand, side, x] of [["left", -1, -0.05], ["right", 1, 0.05]]) {
+        const s = await world({ call: true, args: ["--window-hidden", "--wrist", hand], closed: true });
+        const hold = (y, roll = 0, turn = 0) => s.event(`wrist ${hand} ${x} ${y} -0.4 ${roll} ${turn}`);
+        const down = async () => { hold(1.0); await waitFor(() => !s.shown(CHIP), 1500, "lowered\n" + s.out.slice(-800)); };
+        const up = async (roll, turn) => { hold(1.5, roll, turn); await waitFor(() => s.shown(CHIP), 1500, `shown ${roll} ${turn}\n` + s.out.slice(-800)); };
+        try {
+            const tops = new Set();
+            for (const roll of [0, 90, 180, 270]) {
+                await up(roll, 0);
+                const p = s.pose(CHIP);
+                assert(p.y[1] > 0.9, `${hand} upright with the arm turned ${roll}: top ${p.y}`);
+                vec(p.p, [x, 1.5, -0.4], "in the room");
+                vec(worn(s).z, [side, 0, 0], "outward from the back of the hand");
+                vec(worn(s).p, [side * 0.06, -0.03, 0.09], "beside the handgrip, toward the arm");
+                tops.add(worn(s).y.map(Math.round).join());
+                await down();
+            }
+            eq(tops.size, 4, "another quarter turn for each");
+            // turned while they are shown: the top follows, they do not go
+            await up(0, 0);
+            const first = worn(s).y.map(Math.round).join();
+            hold(1.5, 90); await waitFor(() => worn(s).y.map(Math.round).join() !== first, 1500, "turned over\n" + s.out.slice(-800));
+            assert(s.shown(CHIP), "stays");
+            // 50 degrees away still shows, 70 stays, 85 goes
+            await down(); await up(0, 50);
+            hold(1.5, 0, 70); await sleep(500);
+            assert(s.shown(CHIP), "70 degrees: stays\n" + s.out.slice(-800));
+            hold(1.5, 0, 85); await waitFor(() => !s.shown(CHIP), 1500, "85 degrees: gone");
+            await waitFor(() => /wrist buttons: hidden: the wrist is not turned to the face \(8\d degrees off\)/.test(s.out), 1000, "why\n" + s.out.slice(-800));
+            hold(1.5, 0, 70); await sleep(600);
+            assert(!s.shown(CHIP), "70 degrees: does not come back");
+            hold(1.0, 0, 0); await sleep(600);
+            assert(!s.shown(CHIP), "never in the lap");
+        } finally { await s.close(); }
+    }
+});
+
+test("wrist buttons: the log says where they are, on what controller model, and why they come and go", async () => {
+    const s = await world({ call: true, args: ["--window-hidden"], closed: true });
+    const said = re => waitFor(() => re.test(s.out), 2500, re + "\n" + s.out.slice(-1500));
+    try {
+        s.event(`wrist left ${AT.join(" ")}`);
+        await said(/wrist buttons: shown: in a call, the left wrist is raised, turned to the face and looked at/);
+        await said(/wrist buttons: on the left hand, -6\.0,-3\.0,9\.0 cm from the controller \(right, up, back\), face turned -90 degrees about up, top turned \d+ degrees, from the model's handgrip/);
+        assert(/left controller model: tip 0\.0,-2\.0,-6\.0 cm, 40 degrees off forward; handgrip 0\.0,-3\.0,6\.0 cm, 20 degrees off forward/.test(s.out), s.out);
+        eq(times(s, "left controller model:"), 1, "once");
+        s.event("wrist left -0.05 1.0 -0.4"); await said(/wrist buttons: hidden: the wrist is too low \(\d+ cm under the eyes\)/);
+        s.event(`wrist left ${AT.join(" ")}`); await waitFor(() => s.shown(CHIP), 2000, "up");
+        s.event("head 0 1.6 0 90"); await said(/hidden: it is not looked at \(\d+ degrees off\)/);
+        s.event("head 0 1.6 0"); await waitFor(() => s.shown(CHIP), 2000, "up");
+        s.event("hand left lost"); await said(/hidden: the controller is gone or not tracked/);
+        s.event("hand left back"); await waitFor(() => s.shown(CHIP), 2000, "up");
+        s.event("level 3"); await said(/hidden: the headset is in standby/);
+        s.event("level 1"); await waitFor(() => s.shown(CHIP), 2000, "up");
+        eq(times(s, "wrist buttons: on the left hand"), 1, "the place is said again only when it changes\n" + s.out);
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 0 }); await said(/hidden: there is no call/);
+        s.send({ t: "bar", muted: 0, deaf: 0, call: 1 }); await waitFor(() => times(s, "wrist buttons: on the left hand") === 2, 2000, "again in the next call\n" + s.out);
+        eq(times(s, "wrist buttons: shown"), times(s, "wrist buttons: hidden") + 1, "each show and hide");
+    } finally { await s.close(); }
+    // The model does not know the hand's middle: the Frame's grip is 8 cm behind the tracked point (the owner saw it there)
+    for (const [type, from, place] of [["frame_controller", "the grip's usual place", [-0.06, 0.01, 0.11]], ["fht_hand", "the device pose", [-0.06, 0, 0.03]]]) {
+        const n = await world({ call: true, args: ["--window-hidden"], closed: true, before: ["handgrip 0", `type left ${type}`] });
+        try {
+            n.event(`wrist left ${AT.join(" ")}`);
+            await waitFor(() => new RegExp(`cm from the controller.*from ${from}`).test(n.out), 2500, "no handgrip\n" + n.out);
+            vec(worn(n).p, place, type);
+            assert(/handgrip none/.test(n.out), n.out);
+        } finally { await n.close(); }
+    }
+});
+
+test("wrist buttons: grab with the other hand's laser moves them and not the window; the place is kept, also after a restart; too far is refused", async () => {
+    for (const web of [false, true]) {
+        const conf = path.join(work, `wrist-${web}.conf`);
+        const args = ["--state", conf];
+        const grip = (s, v) => web ? s.web.send(`right /input/grip/click ${v}`) : s.event(`btn right grab ${v}`);
+        const hold = async (s, at = AT) => {
+            s.hands.right = [0, 1.5, -0.1];  // from here the window is behind the buttons
+            s.event(`wrist left ${AT.join(" ")}`);
+            await waitFor(() => s.shown(CHIP), 2000, "shown\n" + s.out);
+            s.aim("right", at); await s.lit(true, "framecord.wrist"); await s.lit(); await sleep(100);
+        };
+        let kept;
+        const s = await world({ call: true, web, args });
+        try {
+            await hold(s);
+            const was = worn(s), win = s.pose(WIN).p;
+            grip(s, 1); await sleep(200);
+            s.aim("right", [AT[0], AT[1] + 0.08, AT[2]]); await sleep(300);
+            assert(s.on("framecord.wrist") && s.shown(CHIP), "held\n" + s.out);
+            grip(s, 0); await sleep(200);
+            kept = worn(s).p;
+            near(Math.hypot(...kept.map((v, i) => v - was.p[i])), 0.08, 0.01, "8 cm from where they were");
+            eq(s.pose(WIN).p, win, "the window stays");
+            assert(!/window: held by/.test(s.out), "not both\n" + s.out);
+            assert(new RegExp(`wrist buttons: held by the right hand \\(grab button, from ${web ? "the web socket" : "a SteamVR action"}\\)`).test(s.out), s.out);
+            assert(/wrist buttons: let go after \d+\.\d s: the grab button was let go, the new place is kept/.test(s.out), s.out);
+            assert(/cm from the controller.*placed by hand/.test(s.out), s.out);
+            const file = /^wrist_left = (.*)$/m.exec(fs.readFileSync(conf, "utf8"))[1].split(",").map(Number);
+            vec(file, kept, "saved");
+            // and they stay on the arm: nothing moves them when the laser does, after the release
+            s.rest("right"); await sleep(200);
+            vec(worn(s).p, kept, "let go");
+        } finally { await s.close(); }
+        const r = await world({ call: true, web, args });
+        try {
+            // they are now where they were put, 8 cm above the usual place
+            const at = [AT[0], AT[1] + 0.08, AT[2]];
+            await hold(r, at);
+            vec(worn(r).p, kept, "after a restart");
+            grip(r, 1); await sleep(200);
+            r.aim("right", [at[0], at[1] + 0.45, at[2]]); await sleep(300);
+            grip(r, 0); await sleep(200);
+            assert(/the grab button was let go, refused, \d+ cm from the controller and 30 are allowed/.test(r.out), "refused\n" + r.out);
+            vec(worn(r).p, kept, "as before");
+            vec(/^wrist_left = (.*)$/m.exec(fs.readFileSync(conf, "utf8"))[1].split(",").map(Number), kept, "file as before");
+            r.aim("right", [at[0], at[1] + 0.45, at[2]]);
+            await waitFor(() => /laser off: wrist buttons, after \d+\.\d s: the hand left the wrist buttons/.test(r.out), 2000, "said\n" + r.out);
+        } finally { await r.close(); }
+        // a tracked hand is tracked at another point: the controller's place is not for it
+        const h = await world({ call: true, web, args, closed: true, before: ["handgrip 0", "type left fht_hand"] });
+        try {
+            h.event(`wrist left ${AT.join(" ")}`);
+            await waitFor(() => /cm from the controller.*from the device pose/.test(h.out), 2500, "its own place\n" + h.out);
+            vec(worn(h).p, [-0.06, 0, 0.03], "tracked hand");
+        } finally { await h.close(); }
+    }
+});
+
+// ---- SteamVR's keyboard for a field in the window (keyboard.hpp) ----------------------------------------------
+
+const ask = (s, o = {}) => s.send({ t: "kbd", show: 1, win: 1, multi: 1, max: 2000, desc: "Message", ...o });
+const lines = (s, re) => [...s.mocklog().matchAll(new RegExp(re, "gm"))].length;
+const asked = s => lines(s, "^ShowKeyboard ");
+const askedOverlay = s => lines(s, "^ShowKeyboardForOverlay ");
+const hidden = s => lines(s, "^HideKeyboard$");
+const placed = s => lines(s, "^SetKeyboardTransformAbsolute ");
+const got = (s, t) => s.msgs.filter(m => m.t === t).length;
+/** The room position of a point of the keyboard, metres right of and above its middle. */
+const onKeyboard = (s, x, y) => {
+    const m = [...s.mocklog().matchAll(/^SetKeyboardTransformAbsolute origin=1 m=(\S+)$/gm)].pop();
+    const v = m[1].split(/[/,]/).map(Number);
+    return [0, 1, 2].map(i => v[i * 4 + 3] + v[i * 4] * x + v[i * 4 + 1] * y);
+};
+/** Which call brings a keyboard; waits until the mock has read it. */
+const mode = async (s, m) => {
+    s.event("kb " + m);
+    await waitFor(() => s.mocklog().includes("EVENTS script: kb " + m), 2000, "kb " + m);
+};
+const opened = async s => { ask(s); await waitFor(() => placed(s) === 1, 3000, "keyboard\n" + s.out.slice(-1500)); };
+
+test("keyboard: ShowKeyboard with a value of our own, placed once under the window, tilted; another field keeps it", async () => {
+    const s = await world();
+    try {
+        eq(s.msgs.find(m => m.t === "hello").kbd, 1, "hello says that win is understood");
+        await opened(s);
+        assert(/^ShowKeyboard mode=0 line=1 flags=5 desc=Message max=2000 text= uv=\d{15,}$/m.test(s.mocklog()), "minimal, not modal\n" + s.mocklog());
+        const k = onKeyboard(s, 0, 0), top = onKeyboard(s, 0, 0.1);
+        near(k[0], 0, 0.01, "in the middle"), assert(k[1] < 1.5 - 0.3125 - 0.2, "under the lower edge: " + k), assert(k[2] > -1.2 + 0.1, "nearer: " + k);
+        assert(top[1] > k[1] && top[2] < k[2] - 0.03, "the top leans away, like a desk: " + top);
+        ask(s, { multi: 0, max: 100, desc: "Search" });
+        await sleep(400);
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s), got(s, "kbd_none"), got(s, "kbd_closed")], [1, 0, 1, 0, 0, 0], "stays as it is");
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => hidden(s) === 1, 1000, "HideKeyboard when the field is left");
+        await sleep(200);
+        eq(got(s, "kbd_closed"), 0, "the app knows already");
+    } finally { await s.close(); }
+});
+
+test("keyboard: only ShowKeyboardForOverlay brings one: tried after 1.5 s, and first from then on", async () => {
+    const s = await world();
+    try {
+        await mode(s, "overlay");
+        const t0 = Date.now();
+        ask(s);
+        await waitFor(() => placed(s) === 1, 4000, "keyboard\n" + s.out);
+        assert(Date.now() - t0 >= 1400, "the first call had its time");
+        const m = s.mocklog();
+        assert(m.indexOf("ShowKeyboard mode") < m.indexOf("HideKeyboard") && m.indexOf("HideKeyboard") < m.indexOf("ShowKeyboardForOverlay"), "hidden in between\n" + m);
+        assert(new RegExp(`^ShowKeyboardForOverlay handle=${WIN} mode=0 line=1 flags=5 `, "m").test(m), "for the window");
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => hidden(s) === 2, 1000, "closed");
+        ask(s);
+        await waitFor(() => placed(s) === 2, 1000, "again, at once");
+        eq([asked(s), askedOverlay(s), got(s, "kbd_none")], [1, 2, 0], "the way that worked comes first");
+    } finally { await s.close(); }
+});
+
+test("keyboard: ShowKeyboard fails: the overlay call at once", async () => {
+    const s = await world();
+    try {
+        await mode(s, "error");
+        const t0 = Date.now();
+        await opened(s);
+        assert(Date.now() - t0 < 1400, "no waiting for a call that failed");
+        eq([asked(s), askedOverlay(s), got(s, "kbd_none")], [1, 1, 0], "calls");
+    } finally { await s.close(); }
+});
+
+test("keyboard: neither call brings one: kbd_none for that field, after a second one at once for the rest of the run", async () => {
+    const s = await world();
+    try {
+        await mode(s, "never");
+        const t0 = Date.now();
+        ask(s);
+        eq((await s.msg(m => m.t === "kbd_none", "kbd_none", 6000)).once, 1, "it may only have been slow");
+        assert(Date.now() - t0 >= 2900, "both calls had their time");
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s), got(s, "kbd_closed")], [1, 1, 0, 2, 0], "calls");
+        ask(s);
+        await waitFor(() => got(s, "kbd_none") === 2, 6000, "the second field");
+        ask(s);
+        await waitFor(() => got(s, "kbd_none") === 3, 500, "at once");
+        eq([asked(s), askedOverlay(s)], [2, 2], "not asked again");
+        eq(s.msgs.filter(m => m.t === "kbd_none").map(m => m.once), [1, undefined, undefined], "for good");
+    } finally { await s.close(); }
+});
+
+test("keyboard: it comes after both calls were given up: closed again, and the next field gets it", async () => {
+    const s = await world();
+    try {
+        await mode(s, "never");
+        ask(s);
+        await s.msg(m => m.t === "kbd_none", "kbd_none", 6000);
+        s.event("kbshow");
+        await waitFor(() => hidden(s) === 3, 1500, "closed\n" + s.out.slice(-1500));
+        s.event("kbshow");  // only once: this one is somebody else's
+        await sleep(400);
+        eq([hidden(s), got(s, "key"), s.laser()], [3, 0, []], "left alone");
+        s.event("kbgone");
+        await mode(s, "plain");
+        await opened(s);
+        eq(got(s, "kbd_none"), 1, "a slow first time does not count for good");
+    } finally { await s.close(); }
+});
+
+test("keyboard: another program's is open: not asked for, moved, pointed at or closed", async () => {
+    const s = await world();
+    try {
+        s.event("kbshow");
+        await sleep(200);
+        ask(s);
+        eq((await s.msg(m => m.t === "kbd_none", "kbd_none", 500)).once, 1, "for this field only");
+        s.send({ t: "kbd", show: 0 });
+        await sleep(300);
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s)], [0, 0, 0, 0], "calls");
+        s.event("kbgone");
+        await sleep(200);
+        await opened(s);
+    } finally { await s.close(); }
+});
+
+test("keyboard: SteamVR refuses because one is in use: nothing to close, and it is asked again for every field", async () => {
+    const s = await world();
+    try {
+        await mode(s, "busy");
+        for (let i = 1; i <= 3; i++) {
+            ask(s);
+            await waitFor(() => got(s, "kbd_none") === i, 500, "at once");
+        }
+        eq([asked(s), askedOverlay(s), hidden(s), s.msgs.filter(m => m.t === "kbd_none" && m.once).length], [3, 3, 0, 3], "calls");
+        await mode(s, "plain");
+        await opened(s);
+    } finally { await s.close(); }
+});
+
+test("keyboard: closed at once while SteamVR goes on calling it visible: closed for us too, and no laser there", async () => {
+    const s = await world();
+    try {
+        await mode(s, "stuck");
+        await opened(s);
+        s.event("kbclosed global");
+        await s.msg(m => m.t === "kbd_closed", "closed", 2500);
+        s.aim("right", onKeyboard(s, 0, 0));
+        await sleep(600);
+        eq(s.laser(), [], "no laser");
+    } finally { await s.close(); }
+});
+
+test("keyboard: gone without an event: the field pressed right after brings a new one", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        s.event("kbgone");
+        await sleep(250);
+        ask(s);
+        await waitFor(() => placed(s) === 2, 700, "asked again\n" + s.out.slice(-1500));
+        await sleep(1200);
+        eq([asked(s), got(s, "kbd_closed")], [2, 0], "and it stays");
+    } finally { await s.close(); }
+});
+
+test("keyboard: SteamVR's is closed at once and a replacement is there: that is not closed; it closes when nothing is visible", async () => {
+    const s = await world();
+    try {
+        await mode(s, "replaced");
+        await opened(s);
+        await sleep(600);
+        eq([got(s, "kbd_closed"), got(s, "kbd_none"), askedOverlay(s), hidden(s)], [0, 0, 0, 0], "still open");
+        s.event("kbclosed global");  // a second one, right after: the replacement is visible
+        await sleep(300);
+        eq(got(s, "kbd_closed"), 0, "still open");
+        s.event("kbgone");
+        const t0 = Date.now();
+        await s.msg(m => m.t === "kbd_closed", "closed", 3000);
+        assert(Date.now() - t0 >= 900, "not at the first look");
+    } finally { await s.close(); }
+});
+
+test("keyboard: its text goes to the app once, also when two queues bring it; another program's is ignored", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        for (const l of ["kbchar both 6c", "kbchar both 6c", "kbchar global 58 foreign", "kbchar global e282ac", "kbdone both", "kbdone global"]) s.event(l);
+        await waitFor(() => got(s, "kbd_done") === 2, 2000, "done");
+        await sleep(200);
+        eq(s.msgs.filter(m => m.t === "key").map(m => m.h), ["6c", "6c", "e282ac"], "two l, not four, and no X");
+        await sleep(2100);
+        s.event("kbclosed both");
+        await s.msg(m => m.t === "kbd_closed", "closed by the user");
+        await sleep(200);
+        eq([got(s, "kbd_closed"), hidden(s)], [1, 0], "once, and nothing left to hide");
+        s.event("kbchar global 61");
+        await sleep(200);
+        eq(got(s, "key"), 3, "nothing after it is closed");
+    } finally { await s.close(); }
+});
+
+test("keyboard from the window's own queue: ShowKeyboardForOverlay's text arrives there", async () => {
+    const s = await world();
+    try {
+        await mode(s, "overlay");
+        await opened(s);
+        s.event("kbchar window 68");
+        await s.msg(m => m.t === "key", "a character");
+        s.event("kbchar both 69"), s.event("kbdone window");
+        await s.msg(m => m.t === "kbd_done", "done");
+        eq(s.msgs.filter(m => m.t === "key").map(m => m.h), ["68", "69"], "each once");
+    } finally { await s.close(); }
+});
+
+test("keyboard and laser: on while a hand points at the keyboard, off beside it; open alone keeps nothing; no grab there", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        await sleep(500);
+        eq(s.laser(), [], "an open keyboard alone");
+        s.aim("right", onKeyboard(s, 0.2, 0));
+        await s.lit();
+        await sleep(600);
+        assert(s.on(), "stays on");
+        assert(!s.shown(CORNER), "no corner mark for the keyboard");
+        const p = s.pose(WIN).p;
+        s.event("btn right grab 1"); await sleep(250); s.aim("right", onKeyboard(s, -0.2, 0)); await sleep(400); s.event("btn right grab 0");
+        eq(s.pose(WIN).p, p, "the keyboard does not take the window along");
+        eq(placed(s), 1, "and is not placed again");
+        s.aim("right", onKeyboard(s, 0.9, 0));
+        await s.lit(false);
+        s.aim("right", onKeyboard(s, 0, 0));
+        await s.lit();
+        s.event("kbgone");
+        await s.lit(false);
+        eq(s.laser(), ["on", "off", "on", "off"], "the one switch, on the window");
+    } finally { await s.close(); }
+});
+
+test("keyboard: hidden or locked window, standby, the menu tab and quitting all close it", async () => {
+    const open = async () => {
+        const s = await world();
+        await opened(s);
+        return s;
+    };
+    const closed = async (s, what) => {
+        await waitFor(() => got(s, "kbd_closed") === 1 && hidden(s) === 1, 2000, what + "\n" + s.out.slice(-1500));
+    };
+    const refused = async (s, what) => {
+        ask(s);
+        await waitFor(() => got(s, "kbd_closed") === 2, 1000, "refused: " + what);
+        eq([asked(s), askedOverlay(s)], [1, 0], "not asked for: " + what);
+    };
+    // Locked, but it takes clicks: the page is told to open its own keyboard
+    const own = async (s, what) => {
+        ask(s);
+        await waitFor(() => got(s, "kbd_none") === 1, 1000, "own keyboard: " + what);
+        eq([asked(s), askedOverlay(s), got(s, "kbd_closed"), s.msgs.find(m => m.t === "kbd_none").once], [1, 0, 1, 1], what);
+    };
+    const cases = {
+        hidden: async s => { await s.show(); },
+        locked: async s => { await s.clickBar(PIN); await s.look("open, pinned"); s.rest("right"); await sleep(200); await s.show(); },
+        standby: async s => { s.event("level 3"); },
+        "menu tab": async s => { s.event("shown"); s.event("move 100 100"); s.event("down 100 100"); s.event("up 100 100"); }
+    };
+    for (const [what, act] of Object.entries(cases)) {
+        const s = await open();
+        try {
+            await act(s);
+            await closed(s, what);
+            await (what === "locked" ? own : refused)(s, what);
+        } finally { await s.close(); }
+    }
+    for (const how of ["term", "quit"]) {
+        const s = await open();
+        try {
+            s.aim("right", onKeyboard(s, 0, 0)); await s.lit();
+            if (how === "term") s.proc.kill("SIGTERM"); else s.event("quit");
+            await s.exited;
+            await closed(s, how);
+            const m = s.mocklog(), order = ["LASER off framecord.window", "\nHideKeyboard", `HideOverlay handle=${WIN}`, "\nVR_ShutdownInternal"].map(x => m.lastIndexOf(x));
+            assert(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), how + " order " + order);
+        } finally { await s.close(); }
+    }
+});
+
+test("keyboard: the menu tab's own request closes the window's, and the tab keyboard sends each key too", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        s.event("shown");
+        await waitFor(() => /dashboard overlay visible/.test(s.out), 2000, "tab\n" + s.out);
+        s.send({ t: "kbd", show: 1, multi: 0, max: 30, desc: "Tab field" });
+        await waitFor(() => /^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=5 desc=Tab field max=30 text= uv=0$/m.test(s.mocklog()), 2000, "tab keyboard\n" + s.mocklog());
+        assert(s.mocklog().indexOf("HideKeyboard") < s.mocklog().indexOf("desc=Tab field"), "the window's is closed first");
+        eq(got(s, "kbd_closed"), 0, "the app asked for another one, nothing to tell");
+    } finally { await s.close(); }
+});
+
+test("--no-tab: no tab and no call bar in SteamVR's menu; the window works, and the settings' buttons show, unlock and put it back", async () => {
+    const s = await world({ args: ["--no-tab"], closed: true });
+    try {
+        const handle = key => Number(new RegExp(`^CreateOverlay key=framecord\\.${key} .* handle=(\\d+)$`, "m").exec(s.mocklog())[1]);
+        const win = handle("window");
+        await waitFor(() => s.shown(win), 4000, "window shown\n" + s.out);
+        assert(!/CreateDashboardOverlay|framecord\.callbar/.test(s.mocklog()), "no tab, no call bar\n" + s.mocklog());
+        const hello = s.msgs.find(x => x.t === "hello");
+        eq([hello.dashboard, hello.bar, hello.window], [0, 0, 1], "hello");
+        await s.msg(x => x.t === "visible" && x.v === 1, "the app paints for the window");
+        await waitFor(() => texCount(s.mocklog(), win) >= 1, 2000, "the page's image");
+        const press = what => s.send({ t: "window", do: what });
+        press("put_back");
+        await waitFor(() => !s.shown(win), 2000, "put back");
+        await waitFor(() => s.state()?.open === 0, 1000, "reported");
+        press("show");
+        await waitFor(() => s.shown(win), 2000, "shown again");
+        // pinned and locked by the double press: show unlocks it
+        const bar = handle("windowbar");
+        s.aim("right", s.at(win, 0, 0));
+        const q = s.pose(bar);
+        s.aim("right", q.p.map((v, i) => v + q.x[i] * (PIN - 256) * 0.075 / 96));
+        await s.lit(); await sleep(80); await s.click();
+        await waitFor(() => s.state()?.pin === 1, 2000, "pinned");
+        s.rest("right");
+        await s.show();
+        await waitFor(() => s.state()?.lock === 1, 2000, "locked");
+        press("show");
+        await waitFor(() => s.state()?.lock === 0 && s.state()?.open === 1, 2000, "unlocked");
+        assert(/window: show asked for in the settings/.test(s.out), "logged");
+        assert(!/SetOverlayTexture failed/.test(s.out), s.out);
+        s.send({ t: "quit" });
+        eq(await Promise.race([s.exited, sleep(5000).then(() => "timeout")]), { code: 0, sig: null }, "clean exit");
+    } finally { await s.close(); }
+});
+
+test("--no-tab with the window closed at the start: it has a picture and shows when asked", async () => {
+    const s = await world({ args: ["--no-tab", "--window-hidden"], closed: true });
+    try {
+        const win = Number(/^CreateOverlay key=framecord\.window .* handle=(\d+)$/m.exec(s.mocklog())[1]);
+        await waitFor(() => texCount(s.mocklog(), win) >= 1, 3000, "a picture while hidden\n" + s.out);
+        assert(!s.shown(win), "stays closed");
+        s.send({ t: "window", do: "show" });
+        await waitFor(() => s.shown(win), 2000, "shown\n" + s.out);
+        assert(!/SetOverlayTexture failed/.test(s.out), s.out);
+    } finally { await s.close(); }
+});
+
 let failed = 0, ran = 0;
 const queue = results.filter(r => r[0].includes(only));
 // Several at a time: most of the time they wait. FC_JOBS=1 when the machine is too busy for that.

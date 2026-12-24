@@ -39,10 +39,16 @@
 //   head X Y Z [YAW [PITCH]] | head lost | head back                 degrees; yaw left, pitch up
 //   hand left|right X Y Z TX TY TZ                                  at X Y Z, its tip points at TX TY TZ
 //   hand left|right lost | hand left|right back | hand left|right gone
-//   wrist left|right X Y Z                                          held up there with the back of the hand to the head
+//   wrist left|right X Y Z [ROLL [TURN]]                            the wrist buttons' place X Y Z, held up with the back of
+//                                                                   that hand to the head. ROLL degrees about the device's
+//                                                                   x (the arm turns), TURN about its z (away from the face)
 //   trigger left|right 0|1        presses what the laser is on. SteamVR has one laser: a press with the other hand only moves it.
 //   stick DX DY                   a scroll on what the laser is on
 //   btn left show 1, actions 0|1 as below; tips 0|1: the pose actions; model 0|1: the render models know a tip
+//   silent 0|1                    1: SteamVR's actions say nothing while one of our overlays has the laser
+//   modeltip DEG                  the render model's tip points DEG degrees beside the pose action's
+//   handgrip 0|1                  the render models know a handgrip
+//   glitch left|right DEG         that hand's pose action is DEG degrees off once more, then all pose actions are gone
 //   type left|right NAME          controller type
 //   menu 0|1                      1: the open menu is in front of everything, the laser is on that
 //   level N                       EDeviceActivityLevel of the headset
@@ -52,6 +58,16 @@
 // The laser reaches an overlay when it is shown, takes the mouse, and either the dashboard is open or some shown overlay
 // has MakeOverlaysInteractiveIfVisible. "LASER on|off" is logged for that flag; "CLICK LOST" when a release finds no laser.
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
+//
+// Keyboards (world mode): FindOverlay knows the keys of SteamVR's keyboard and of a replacement. A visible one is a
+// target of the laser, 0.8 x 0.32 m, where SetKeyboardTransformAbsolute put it. Lines:
+//   kb plain|overlay|never|error|replaced   which call brings one: ShowKeyboard (default), only ShowKeyboardForOverlay,
+//                                           neither, ShowKeyboard fails, or SteamVR's is closed at once for a replacement
+//   kb busy|stuck                           both calls fail (KeyboardAlreadyInUse); closed at once but still "visible"
+//   kbshow                                  SteamVR's keyboard appears: late, or because another program asked for it
+//   kbchar QUEUE HEX [foreign]              typed text. QUEUE: global, window or both. foreign: another program's value
+//   kbdone QUEUE | kbclosed QUEUE           only the events
+//   kbgone                                  the keyboard disappears without an event
 #include <openvr.h>
 
 #include <algorithm>
@@ -166,7 +182,8 @@ struct World {
     Mat dev[3], zero, zero0;            // device poses as the script says them, in the room of the start; the origin now and at the start
     bool valid[3] = {true, true, true}, there[3] = {true, true, true};
     std::string type[3] = {"", "frame_controller", "frame_controller"};
-    bool tips = true, model = true, menu = false;
+    bool tips = true, model = true, handgrip = true, menu = false, silent = false;
+    float modeltip = 0, glitch[3] = {};
     int level = k_EDeviceActivityLevel_UserInteraction, laser = 1;  // laser: the hand that has it
     std::atomic<int> stall{0}, hang{0};
     VROverlayHandle_t on = 0, pressed = 0;
@@ -175,14 +192,31 @@ struct World {
 } g_world;
 // The tip sits a bit in front of the controller and looks down by 40 degrees, so aiming with the device's own axis misses
 const Mat TIP = turned(0, -0.02f, -0.06f, 0, -40);
+// Where a hand holds the controller: behind and below the device's own point
+const Mat GRIP = turned(0, -0.03f, 0.06f, 0, -20);
 struct Place {
     bool shown = false, interactive = false, takes_mouse = false, in_dashboard = false;
     int device = -1;  // attached to it
     Mat at;
 };
 std::map<VROverlayHandle_t, Place> g_place;
+const char *const KB_KEYS[] = {"valve.steam.gamepadui.keyboard", "system.keyboard", "valve.steam.keyboard", "org.framekeyboard.panel"};
+constexpr VROverlayHandle_t KB = 0x9000;  // fixed handles, so that the numbers of everybody else stay
+constexpr int KB_STEAM = 0, KB_OTHER = 3;
+struct Keyboard {
+    std::string mode = "plain";
+    bool visible[4] = {};
+    uint64_t user = 0;
+    Mat at = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -1}}};
+} g_kb;
 VREvent_t ev(EVREventType t);
 VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
+bool laser_flag() {
+    for (const auto &p : g_place)
+        if (p.second.shown && p.second.interactive) return true;
+    return false;
+}
+bool actions_heard() { return g_actions_active && !(g_world.silent && laser_flag()); }
 bool laser_works() {
     if (g_fc_visible) return true;
     for (const auto &p : g_place)
@@ -218,6 +252,46 @@ void laser() {
     }
     if (best && std::fabs(bx - g_world.x) + std::fabs(by - g_world.y) > 0.5f) send(best, mouse(VREvent_MouseMove, g_world.x = bx, g_world.y = by, 0));
 }
+void keyboard_visible(int i, bool on) {
+    g_kb.visible[i] = on;
+    Place &p = g_place[KB + i];
+    p.shown = p.takes_mouse = on, p.at = g_kb.at;
+    g_width[KB + i] = 0.8f;
+    g_scale[KB + i] = {{1000, 400}};
+    g_ov[KB + i].key = KB_KEYS[i];
+}
+void keyboard_event(const std::string &queue, VREvent_t e) {
+    if (queue != "window") g_global.push_back(e);
+    if (queue != "global")
+        for (auto &q : g_ov)
+            if (q.second.key == "framecord.window") q.second.events.push_back(e);
+}
+VREvent_t keyboard_ev(EVREventType t, uint64_t user, const std::string &hex = "") {
+    VREvent_t e = ev(t);
+    memset(&e.data, 0, sizeof(VREvent_Keyboard_t));
+    e.data.keyboard.uUserValue = user;
+    for (size_t i = 0; i < 7 && i * 2 + 1 < hex.size(); i++) e.data.keyboard.cNewInput[i] = (char)std::stoi(hex.substr(i * 2, 2), nullptr, 16);
+    return e;
+}
+// A call that asks for a keyboard. overlay: ShowKeyboardForOverlay.
+EVROverlayError keyboard_asked(bool overlay, uint64_t user) {
+    const std::string &m = g_kb.mode;
+    g_kb.user = user;
+    if (m == "busy" || (!overlay && m == "error")) return VROverlayError_KeyboardAlreadyInUse;
+    if (overlay ? m == "overlay" || m == "error" : m == "plain") {
+        keyboard_visible(KB_STEAM, true);
+        g_global.push_back(ev(VREvent_KeyboardOpened_Global));
+    } else if (!overlay && m == "stuck") {
+        keyboard_visible(KB_STEAM, true);
+    } else if (!overlay && m == "replaced") {
+        g_global.push_back(ev(VREvent_KeyboardOpened_Global));
+        keyboard_event("global", keyboard_ev(VREvent_KeyboardClosed, user));
+        keyboard_visible(KB_OTHER, true);
+    }
+    laser();
+    return VROverlayError_None;
+}
+
 void press(int s, bool down) {
     if (down && s != g_world.laser && laser_works()) {
         g_world.laser = s;
@@ -259,18 +333,29 @@ bool world_line(const std::string &line) {
         if (c == "head") {
             is >> tx >> ty;
             g_world.dev[0] = turned(x, y, z, tx, ty);
-        } else if (c == "wrist") {  // y of the controller toward the eyes, its z (the arm) down
+        } else if (c == "wrist") {  // the back of the hand (-x left, +x right) toward the eyes, z (the arm) down
             const Mat h = g_world.dev[0];
-            float to[3] = {h.m[0][3] - x, h.m[1][3] - y, h.m[2][3] - z};
+            float roll = 0, turn = 0;
+            is >> roll >> turn;
+            const float side = d == 2 ? 1.0f : -1.0f;
+            const float to[3] = {h.m[0][3] - x, h.m[1][3] - y, h.m[2][3] - z};
             const float n = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
-            const float yy = -to[1] / n;  // z: straight down, made square to y
-            float zz[3] = {yy * to[0] / n * -1, -1 - yy * to[1] / n, yy * to[2] / n * -1};
-            const float zn = std::sqrt(zz[0] * zz[0] + zz[1] * zz[1] + zz[2] * zz[2]);
             Mat m;
-            for (int i = 0; i < 3; i++) m.m[i][1] = to[i] / n, m.m[i][2] = zz[i] / zn;
-            for (int i = 0; i < 3; i++) m.m[i][0] = m.m[(i + 1) % 3][1] * m.m[(i + 2) % 3][2] - m.m[(i + 2) % 3][1] * m.m[(i + 1) % 3][2];
-            // the buttons sit 5 cm above and 8 cm toward the arm: X Y Z is where they are to be
-            for (int i = 0; i < 3; i++) m.m[i][3] = (i == 0 ? x : i == 1 ? y : z) - 0.05f * m.m[i][1] - 0.08f * m.m[i][2];
+            for (int i = 0; i < 3; i++) m.m[i][0] = side * to[i] / n;
+            const float down = -m.m[1][0];  // z: straight down, made square to x
+            float zz[3] = {-down * m.m[0][0], -1 - down * m.m[1][0], -down * m.m[2][0]};
+            const float zn = std::sqrt(zz[0] * zz[0] + zz[1] * zz[1] + zz[2] * zz[2]);
+            for (int i = 0; i < 3; i++) m.m[i][2] = zz[i] / zn;
+            for (int i = 0; i < 3; i++) m.m[i][1] = m.m[(i + 1) % 3][2] * m.m[(i + 2) % 3][0] - m.m[(i + 2) % 3][2] * m.m[(i + 1) % 3][0];
+            const float r = roll * 0.01745329f, t = turn * 0.01745329f;
+            const Mat rx = {{{1, 0, 0, 0}, {0, std::cos(r), -std::sin(r), 0}, {0, std::sin(r), std::cos(r), 0}}};
+            const Mat rz = {{{std::cos(t), -std::sin(t), 0, 0}, {std::sin(t), std::cos(t), 0, 0}, {0, 0, 1, 0}}};
+            m = m * rx * rz;
+            // the buttons sit 6 cm out from the back of the hand and 3 cm toward the arm, from the handgrip if known, else
+            // from where the grip of the Frame's controller is
+            const bool frame = g_world.type[d] == "frame_controller";
+            const float at[3] = {side * 0.06f, g_world.handgrip ? GRIP.m[1][3] : frame ? 0.01f : 0, (g_world.handgrip ? GRIP.m[2][3] : frame ? 0.08f : 0) + 0.03f};
+            for (int i = 0; i < 3; i++) m.m[i][3] = (i == 0 ? x : i == 1 ? y : z) - m.m[i][0] * at[0] - m.m[i][1] * at[1] - m.m[i][2] * at[2];
             g_world.dev[d] = m;
         } else {
             is >> tx >> ty >> tz;
@@ -278,6 +363,19 @@ bool world_line(const std::string &line) {
             const Mat tip = turned(x, y, z, std::atan2(-dx, -dz) * 57.29578f, std::atan2(dy, std::hypot(dx, dz)) * 57.29578f);
             g_world.dev[d] = tip * inv(TIP);
         }
+        return laser(), true;
+    }
+    if (c == "kb") return is >> g_kb.mode, true;
+    if (c == "kbchar" && is >> a) {
+        std::string hex, who;
+        is >> hex >> who;
+        return keyboard_event(a, keyboard_ev(VREvent_KeyboardCharInput, who == "foreign" ? 7 : g_kb.user, hex)), true;
+    }
+    if ((c == "kbdone" || c == "kbclosed") && is >> a)
+        return keyboard_event(a, keyboard_ev(c == "kbdone" ? VREvent_KeyboardDone : VREvent_KeyboardClosed, g_kb.user)), true;
+    if (c == "kbshow") return keyboard_visible(KB_STEAM, true), laser(), true;
+    if (c == "kbgone") {
+        for (int i = 0; i < 4; i++) keyboard_visible(i, false);
         return laser(), true;
     }
     int v = 0;
@@ -291,6 +389,10 @@ bool world_line(const std::string &line) {
     if (c == "tips") return is >> g_world.tips, true;
     if (c == "actions") return is >> g_actions_active, true;
     if (c == "model") return is >> g_world.model, true;
+    if (c == "silent") return is >> g_world.silent, true;
+    if (c == "modeltip") return is >> g_world.modeltip, true;
+    if (c == "handgrip") return is >> g_world.handgrip, true;
+    if (c == "glitch" && is >> a) return is >> g_world.glitch[a == "right" ? 2 : 1], true;
     if (c == "type" && is >> a) return is >> g_world.type[a == "right" ? 2 : 1], true;
     if (c == "menu") return is >> g_world.menu, laser(), true;
     if (c == "level") return is >> g_world.level, true;
@@ -572,8 +674,8 @@ public:
     std::vector<std::string> names;  // actions of fc-game-probe, handle 10 and up
     EVRInputError GetDigitalActionData(VRActionHandle_t a, InputDigitalActionData_t *d, uint32_t, VRInputValueHandle_t) override {
         *d = {};
-        d->bActive = g_actions_active;
-        d->bState = g_actions_active && g_btn[names.at(a - 10)];
+        d->bActive = actions_heard();
+        d->bState = d->bActive && g_btn[names.at(a - 10)];
         return VRInputError_None;
     }
     // the hand's own pose; ComputeOverlayIntersection tells the hands apart by it
@@ -582,9 +684,13 @@ public:
         if (world_mode()) {
             std::lock_guard<std::recursive_mutex> l(g_mu);
             const int i = names.at(a - 10) == "tip_left" ? 1 : 2;
-            d->bActive = g_actions_active && g_world.tips && g_world.there[i];
+            d->bActive = actions_heard() && g_world.tips && g_world.there[i];
             d->pose.bPoseIsValid = d->bActive && g_world.valid[i];
             d->pose.mDeviceToAbsoluteTracking = hmd(g_world.room(i) * TIP);
+            if (g_world.glitch[i] != 0 && d->bActive) {
+                d->pose.mDeviceToAbsoluteTracking = hmd(g_world.room(i) * turned(0, -0.02f, -0.06f, g_world.glitch[i], -40));
+                g_world.glitch[i] = 0, g_world.tips = false;
+            }
             return VRInputError_None;
         }
         TrackedDevicePose_t p[3];
@@ -622,8 +728,10 @@ class FakeModels : public IVRRenderModels {
 public:
 #include "stubs_models.inc"
     bool GetComponentState(const char *model, const char *component, const VRControllerState_t *, const RenderModel_ControllerMode_State_t *, RenderModel_ComponentState_t *s) override {
-        if (!world_mode() || !g_world.model || strcmp(model, "{mock}controller") || strcmp(component, k_pch_Controller_Component_Tip)) return false;
-        s->mTrackingToComponentLocal = hmd(TIP);
+        if (!world_mode() || strcmp(model, "{mock}controller")) return false;
+        if (g_world.model && !strcmp(component, k_pch_Controller_Component_Tip)) s->mTrackingToComponentLocal = hmd(turned(0, -0.02f, -0.06f, g_world.modeltip, -40));
+        else if (g_world.handgrip && !strcmp(component, k_pch_Controller_Component_HandGrip)) s->mTrackingToComponentLocal = hmd(GRIP);
+        else return false;
         return true;
     }
 };
@@ -788,10 +896,48 @@ public:
         if (h == g_fc_bar) g_bar_visible = false;
         return VROverlayError_None;
     }
-    bool IsOverlayVisible(VROverlayHandle_t h) override { return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible); }
+    bool IsOverlayVisible(VROverlayHandle_t h) override {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        if (h >= KB && h < KB + 4) return g_kb.visible[h - KB];
+        return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible);
+    }
+    EVROverlayError FindOverlay(const char *key, VROverlayHandle_t *h) override {
+        for (int i = 0; i < 4; i++)
+            if (!strcmp(key, KB_KEYS[i])) return *h = KB + i, VROverlayError_None;
+        return VROverlayError_UnknownOverlay;
+    }
+    void SetKeyboardTransformAbsolute(ETrackingUniverseOrigin o, const HmdMatrix34_t *m) override {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        rec("SetKeyboardTransformAbsolute origin=%d m=%s", (int)o, mat_str(*m).c_str());
+        memcpy(g_kb.at.m, m->m, sizeof m->m);
+        for (int i = 0; i < 4; i++)
+            if (g_kb.visible[i]) keyboard_visible(i, true);
+        if (world_mode()) laser();
+    }
+    EVROverlayError ShowKeyboard(EGamepadTextInputMode mode, EGamepadTextInputLineMode line, uint32_t flags, const char *desc, uint32_t max,
+                                 const char *text, uint64_t uv) override {
+        rec("ShowKeyboard mode=%d line=%d flags=%u desc=%s max=%u text=%s uv=%llu", (int)mode, (int)line, flags, desc ? desc : "", max,
+            text ? text : "", (unsigned long long)uv);
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        return world_mode() ? keyboard_asked(false, uv) : VROverlayError_None;
+    }
     bool IsDashboardVisible() override { return g_fc_visible; }
     bool ComputeOverlayIntersection(VROverlayHandle_t h, const VROverlayIntersectionParams_t *p, VROverlayIntersectionResults_t *r) override {
         *r = {};
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        if (h >= KB && h < KB + 4) {
+            if (!g_kb.visible[h - KB]) return false;
+            const Mat back = inv(g_kb.at);
+            float o[3], d[3];
+            for (int i = 0; i < 3; i++) {
+                o[i] = back.m[i][3], d[i] = 0;
+                for (int j = 0; j < 3; j++) o[i] += back.m[i][j] * p->vSource.v[j], d[i] += back.m[i][j] * p->vDirection.v[j];
+            }
+            if (d[2] > -0.01f) return false;
+            const float t = -o[2] / d[2], x = o[0] + d[0] * t, y = o[1] + d[1] * t;
+            r->fDistance = t;
+            return t > 0 && std::fabs(x) <= 0.4f && std::fabs(y) <= 0.16f;
+        }
         r->fDistance = 1;
         return h == g_panel && g_aim[p->vSource.v[0] > 0.8f];  // the right hand is at x 1.1, the left one at 0.5
     }
@@ -827,7 +973,10 @@ public:
                                            uint32_t flags, const char *desc, uint32_t max, const char *text, uint64_t uv) override {
         rec("ShowKeyboardForOverlay handle=%llu mode=%d line=%d flags=%u desc=%s max=%u text=%s uv=%llu", (unsigned long long)h, (int)mode, (int)line,
             flags, desc ? desc : "", max, text ? text : "", (unsigned long long)uv);
-        if (getenv("OPENVR_MOCK_EVENTS")) return VROverlayError_None;  // events mode: only what the script sends
+        if (getenv("OPENVR_MOCK_EVENTS")) {  // events mode: only what the script sends
+            std::lock_guard<std::recursive_mutex> l(g_mu);
+            return world_mode() && uv ? keyboard_asked(true, uv) : VROverlayError_None;
+        }
         std::lock_guard<std::recursive_mutex> l(g_mu);
         auto &q = g_ov[h].events;
         q.push_back(chr("h"));
@@ -836,7 +985,16 @@ public:
         q.push_back(ev(VREvent_OverlayHidden));
         return VROverlayError_None;
     }
-    void HideKeyboard() override { rec("HideKeyboard"); }
+    void HideKeyboard() override {
+        rec("HideKeyboard");
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        for (int i = 0; i < 4; i++)
+            if (g_kb.visible[i]) {
+                keyboard_visible(i, false);
+                keyboard_event("global", keyboard_ev(VREvent_KeyboardClosed, g_kb.user));
+            }
+        if (world_mode()) laser();
+    }
 };
 
 FakeCompositor g_comp;
