@@ -150,6 +150,24 @@ test("the SteamVR window is off after a bad run: a message at the start says so,
     eq(await said(true, { trouble: "unclean" }, false), [], "not on a Frame");
 });
 
+test("settings on the Frame: the keyboard in the window is Steam's unless one of Frame Cord's is chosen", async () => {
+    const page = await open({ height: 1100 });
+    await page.evaluate(() => window.t.show("settings"));
+    await page.waitForFunction(() => document.body.textContent.includes("Keyboard in the window"));
+    const options = ["Steam's keyboard, or the one you installed instead", "Frame Cord's, English", "Frame Cord's, German"];
+    const select = () => page.$$eval(".vc-select", (all, first) => all
+        .filter(e => e.dataset.options.startsWith(first))
+        .map(e => [e.dataset.options.split("|"), e.textContent]), options[0]);
+    eq(await select(), [[options, options[0]]], "Steam's by default");
+    await page.evaluate(() => {
+        window.t.Settings.store.frameKeyboard = "own";
+        window.t.show("settings");
+    });
+    await page.waitForFunction(() => [...document.querySelectorAll(".vc-select")].some(e => e.textContent === "Frame Cord's, English"));
+    await picture(page, "settings-keyboard");
+    await page.done();
+});
+
 test("settings on the Frame: only what works there, in five groups", async () => {
     const page = await open({ height: 1100 });
     await page.evaluate(() => window.t.show("settings"));

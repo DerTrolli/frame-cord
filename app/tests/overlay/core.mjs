@@ -314,6 +314,77 @@ test("which keyboard: going from tab to window and back", () => {
     eq([k.getSurface(), k.panel], ["tab", false], "a new helper starts with the tab");
 });
 
+const steam = (choice = () => "steam", asks = true) => {
+    const k = new c.KeyboardRouter(choice);
+    k.helperAsks = asks;
+    k.setSurface("win");
+    return k;
+};
+const winLine = l => l !== null && l.includes('"show":1') && l.includes('"win":1');
+
+test("which keyboard in the window: SteamVR's, asked for with win, under the page keyboard's conditions", () => {
+    const k = steam();
+    eq([k.why(), k.report(line1, false), k.panel], [null, null, false], "without the laser nothing");
+    assert(winLine(k.report(line1, true)) && !k.panel && k.isOpen(), "a single line field, at once");
+    eq(k.report(line1, true), null, "not twice");
+    assert(winLine(k.report({ ...line1, press: true }, true)), "but a press says it again: the keyboard may just be gone");
+    assert(winLine(k.report(box, false)), "the next field, for example after Tab");
+    eq(k.report({ editing: false }, false), '{"t":"kbd","show":0}\n', "left");
+    eq(k.report(box, true), null, "the message box, focused by Discord itself");
+    assert(winLine(k.report({ ...box, press: true }, true)), "pressed");
+    k.closed();
+    eq(k.report(box, false), null, "closed by the user: stays closed");
+    assert(winLine(k.report({ ...box, press: true }, true)), "until the box is pressed again");
+    eq(k.reset(), null, "a new helper starts with the tab: not asked for there");
+    eq(JSON.parse(c.keyboardLine(line1, true)).win, 1, "the line");
+    assert(!c.keyboardLine({ editing: false }, true).includes("win"), "hiding is the same everywhere");
+});
+
+test("which keyboard in the window: none came: the page's at once, and for the rest of the run", () => {
+    const k = steam();
+    k.report({ ...box, press: true }, true);
+    k.none();
+    eq([k.panel, k.why()], [true, "none"], "opens for this field");
+    k.panel = false; // its Hide key
+    eq([k.report(box, false), k.panel], [null, false], "stays hidden");
+    eq([k.report({ ...box, press: true }, true), k.panel], [null, true], "not asked again");
+    const once = steam();
+    once.report({ ...box, press: true }, true);
+    once.none(true);
+    eq([once.panel, once.why()], [true, "once"], "only for this field");
+    eq([once.report({ ...box, press: true }, true), once.panel], [null, true], "pressed again: it stays");
+    once.panel = false; // its Hide key
+    assert(winLine(once.report({ ...box, press: true }, true)) && !once.panel, "the next press asks SteamVR again");
+    const late = steam();
+    late.report(line1, true);
+    late.report({ editing: false }, false);
+    late.none();
+    assert(!late.panel, "the field is gone: nothing opens");
+    eq([late.report(line1, true), late.panel], [null, true], "the next one");
+    late.reset();
+    late.setSurface("win");
+    eq(late.why(), "none", "a new helper does not undo it");
+});
+
+test("which keyboard in the window: the page's when chosen or with an older helper; the setting applies at once", () => {
+    eq([c.keyboardChoice(undefined), c.keyboardChoice("own"), c.keyboardChoice("junk")], ["steam", "own", "steam"], "setting");
+    for (const [k, why] of [[steam(() => "own"), "chosen"], [steam(() => "steam", false), "helper"]]) {
+        eq([k.why(), k.report(line1, true), k.panel], [why, null, true], why);
+    }
+    let choice = "steam";
+    const k = steam(() => choice);
+    k.report(line1, true);
+    choice = "own";
+    eq([k.report(line1, false), k.panel], ['{"t":"kbd","show":0}\n', true], "SteamVR's closes, the page's opens");
+    choice = "steam";
+    assert(winLine(k.report(line1, false)) && !k.panel, "and back");
+    eq(k.newPage(), '{"t":"kbd","show":0}\n', "a new page has no field");
+    k.report(line1, true);
+    k.setSurface("tab");
+    const inTab = k.report(line1, false);
+    assert(inTab.includes('"show":1') && !winLine(inTab), "the menu tab asks anew, for its own keyboard");
+});
+
 test("keyboard language: the chosen one, else German for a German system", () => {
     eq([c.keyboardLayout(undefined, "de-DE"), c.keyboardLayout(undefined, "de"), c.keyboardLayout(undefined, "en-US"), c.keyboardLayout(undefined, "fr"), c.keyboardLayout(undefined, "den")], ["de", "de", "en", "en", "en"], "system");
     eq([c.keyboardLayout("en", "de-DE"), c.keyboardLayout("de", "en-US"), c.keyboardLayout("fr", "de")], ["en", "de", "de"], "chosen");

@@ -2,6 +2,12 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 0.27.0 (not released yet)
+Tested with stand-ins for the headset only. **Nothing of it was tried on a Frame.**
+
+- **Steam's keyboard, or the one installed instead, in the SteamVR window.** A pressed text field asks SteamVR for its keyboard and Discord keeps the whole window. If none appears, Frame Cord's own opens, after the second time for the rest of the run. A keyboard that a game has open is left alone. The setting "Keyboard in the window" picks Steam's or Frame Cord's (English or German). (Patch 0044.)
+- **Keyboard of the tab in the SteamVR menu:** asks SteamVR to send each key as it is pressed. Before, SteamVR may have kept the text to itself (from the comments in its header file, not seen).
+
 ## 0.26.0 (Dec 24)
 Built on Vesktop 1.7.3, like frame.25. Everything here is covered by automated tests with stand-ins for the headset. Nothing of it has been seen on a Frame yet.
 

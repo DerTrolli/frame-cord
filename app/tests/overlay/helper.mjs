@@ -309,9 +309,9 @@ test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> Show
         s.send({ t: "kbd", show: 1, multi: 0, max: 300, desc: "Message #general" });
         await waitFor(() => /ShowKeyboardForOverlay/.test(s.mocklog()), 3000, "ShowKeyboardForOverlay");
         // handle 4096, Normal (0), single line (0), flags 0 (Modal off), description, max chars, existing text empty
-        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=0 desc=Message #general max=300 text= uv=0$/m.test(s.mocklog()), "arguments\n" + s.mocklog());
+        assert(/^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=5 desc=Message #general max=300 text= uv=0$/m.test(s.mocklog()), "arguments\n" + s.mocklog());
         s.send({ t: "kbd", show: 1, multi: 1, max: 2000, desc: "Write" });
-        await waitFor(() => /line=1 flags=0 desc=Write max=2000/.test(s.mocklog()), 3000, "multi line");
+        await waitFor(() => /line=1 flags=5 desc=Write max=2000/.test(s.mocklog()), 3000, "multi line");
         s.send({ t: "kbd", show: 0 });
         await waitFor(() => /^HideKeyboard$/m.test(s.mocklog()), 3000, "HideKeyboard");
     } finally { await s.close(); }
@@ -323,6 +323,17 @@ test("keyboard: control bar flag on the dashboard overlay; kbd show/hide -> Show
         s2.send({ t: "kbd", show: 1, multi: 0, max: 10, desc: "x" });
         await waitFor(() => /flags=5 /.test(s2.mocklog()), 3000, "flags override");
     } finally { await s2.close(); }
+});
+
+test("keyboard: hello says that win is understood; without a window, asking for it there brings kbd_none and no keyboard", async () => {
+    const s = await session("kbdwin", { args: ["--no-window", "--no-wrist"] });
+    try {
+        const hello = await s.msg(m => m.t === "hello", "hello");
+        eq([hello.kbd, hello.window], [1, 0], "hello");
+        s.send({ t: "kbd", show: 1, win: 1, multi: 1, max: 2000, desc: "x" });
+        await s.msg(m => m.t === "kbd_none", "kbd_none");
+        assert(!/ShowKeyboard/.test(s.mocklog()), "nothing asked for\n" + s.mocklog());
+    } finally { await s.close(); }
 });
 
 test("keyboard: characters (letters, backspace, newline, UTF-8) and done/closed come back; closed globally only for our overlay", async () => {

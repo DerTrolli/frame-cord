@@ -27,7 +27,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 9 | One release with 5, 7 and 8 | 5, 7, 8 | | **Done**: 1.7.3-frame.25, Dec 24. The test round comes after it, by the owner's choice |
 | 10 | Window in the helper ([step 1](OVERLAY-WINDOW.md#step-1-the-window-in-the-helper-appfc-overlay)) | | | **Done**, in 0.26.0. Built for both ways of reading the buttons. Not tried on a headset |
 | 11 | Window, app side (patch 0043, [step 2](OVERLAY-WINDOW.md#step-2-the-app-side-electron-patch-0043)), without Touch and Gaze select | 10 | | **Done**, in 0.26.0. Not tried on a headset |
-| 17 | **Steam's keyboard, or the one installed instead, in the window** ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Asked for by the owner on Dec 24. Also the first update that the update button can show | 15 | | **Next to build** |
+| 17 | **Steam's keyboard, or the one installed instead, in the window** ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Asked for by the owner on Dec 24. Also the first update that the update button can show | 15 | | **Built for 0.27.0, not released.** Tested against the mock only; to try on the headset |
 | 16 | Touch and Gaze select know the window and leave a locked one alone ([step 3](OVERLAY-WINDOW.md#step-3-touch-and-gaze-select-in-frame-hand-tests)) | 12 | The hand-tracking project | To do |
 | 12 | Window on the headset (steps 9 and 10 of the test round), then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 6 | Owner, after the trial's numbers | Only if the trial shows a clear gain |

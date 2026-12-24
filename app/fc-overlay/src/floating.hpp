@@ -4,10 +4,12 @@
 // Four overlays: the window (it shows the same image as the menu tab), the bar under it (Pin, Block input, X, or the
 // question after the X), one corner mark that sits at the corner the laser is nearest to, and the wrist buttons.
 //
-// The laser takes the controllers from the game, so it is on only while a hand rests on a panel (Aim, laser.hpp). It
+// The laser takes the controllers from the game, so it is on only while a hand rests on a panel (Aim, laser.hpp), or on
+// SteamVR's keyboard that a field of the window asked for (keyboard.hpp). It
 // goes off when the window hides or locks, in standby, when tracking is lost, and before the helper leaves.
 #pragma once
 #include "buttons.hpp"
+#include "keyboard.hpp"
 #include "laser.hpp"
 #include "strip.hpp"
 #include "vkup.hpp"
@@ -47,6 +49,7 @@ public:
         line("{\"t\":\"scroll\",\"dx\":%.3f,\"dy\":%.3f}", dx, dy);
     }
     uint32_t held(Surface s) const { return held_[s]; }
+    Surface surface() const { return surface_; }
     // Lets go of what is still pressed there: the surface went away, or the release got lost.
     void release(Surface s) {
         for (uint32_t b : {1u, 2u, 4u})
@@ -108,6 +111,7 @@ public:
         if (!o_.dump.empty()) bar_.dump = o_.dump + ".windowbar", wrist_.dump = o_.dump + ".wrist";
         if (!has_window_) open_.window = false;
         laser_.start(ov, has_window_ ? window_ : vr::k_ulOverlayHandleInvalid, wrist_.ok ? wrist_.handle : vr::k_ulOverlayHandleInvalid, log_);
+        if (has_window_) kbd_.start(ov, window_, send_, log_, now_);
         find_hands();
         open_actions();
         if (has_window_ && !web_.start(o_.port, settings_.button, now, log_)) log_("web socket: cannot start");
@@ -131,6 +135,16 @@ public:
         s.muted = muted, s.deafened = deafened, s.in_call = in_call;
         wrist_.set_state(s);
     }
+    // A field in the window wants SteamVR's keyboard. A window that is hidden or locked gets none.
+    void keyboard(const std::string &desc, uint32_t flags) {
+        if (!has_window_) return send_("{\"t\":\"kbd_none\"}");
+        if (!can_type()) return send_("{\"t\":\"kbd_closed\"}");
+        kbd_.show(desc, flags, now_());
+    }
+    bool keyboard_active() const { return kbd_.active(); }
+    void keyboard_event(const vr::VREvent_t &e, WinKeyboard::Queue q) { kbd_.event(e, q); }
+    void close_keyboard(const char *why, bool tell) { kbd_.close(why, tell); }
+
     // The button in the menu tab: Pop out and Unlock always end with a window that can be used, Put back takes it away.
     void menu_button() {
         if (!has_window_) return;
@@ -160,6 +174,7 @@ public:
     }
 
     void vr_event(const vr::VREvent_t &e) {
+        kbd_.event(e, WinKeyboard::GLOBAL);
         if (e.eventType == vr::VREvent_TrackedDeviceRoleChanged || e.eventType == vr::VREvent_TrackedDeviceActivated || e.eventType == vr::VREvent_TrackedDeviceDeactivated) next_find_ = 0;
     }
 
@@ -186,6 +201,8 @@ public:
         quit_.update(t);
         if (!decided_ && t >= decide_until_) decided_ = true;
         apply();
+        if (kbd_.active() && !can_type()) kbd_.close(away_ ? "standby" : page_->surface() == Page::TAB ? "the menu tab is used" : "the window is hidden or locked", true);
+        if (kbd_.step(t, can_type())) kbd_.place(fw::keyboard_pose(win_, height()));
         aim(t);
         carry(t);
         place_parts();
@@ -211,6 +228,7 @@ public:
     // ---- leaving, in the order SteamVR needs (fc-overlay.cpp has the pauses)
     void hide_all() {
         laser_.off();
+        kbd_.close("leaving SteamVR", true);
         page_->release(Page::WINDOW), page_->flush();
         if (made_) ov_->HideOverlay(window_);
         if (bar_.made) ov_->HideOverlay(bar_.handle);
@@ -255,6 +273,7 @@ private:
         fw::Pose model, learned;   // from the device to its tip
         const char *ray_from = "";
         fw::Hit hit, wrist_hit;
+        bool on_keyboard = false;  // the hit is on SteamVR's keyboard: nothing of the window is meant
         fw::Aim aim, wrist_aim;
         btn::Button button[btn::COUNT];
         bool grab_was = false;
@@ -287,6 +306,7 @@ private:
     vr::VROverlayHandle_t window_ = vr::k_ulOverlayHandleInvalid, corner_ = vr::k_ulOverlayHandleInvalid;
     bool made_ = false, corner_made_ = false, has_window_ = false;
     Strip bar_, wrist_;
+    WinKeyboard kbd_;
     vku::Upload mark_[2];  // plain and lit; drawn again when it goes to another corner
     Laser laser_;
     WebButtons web_;
@@ -323,6 +343,7 @@ private:
     long laser_count_ = 0, doubles_ = 0, moves_ = 0, resizes_ = 0;
 
     float height() const { return settings_.width * aspect_; }
+    bool can_type() const { return shown_ && !open_.locked && !away_ && !closing_ && page_->surface() != Page::TAB; }
 
     // ---- controllers and hands
 
@@ -460,7 +481,7 @@ private:
         if (down && !h.grab_was) {
             say_source("the grab button", h.button[btn::GRAB], said_grab_);
             // Only a press with the laser already on the window: something held in the game does not take it along.
-            if (h.aim.on && h.hit.on && !grab_.on && !covered()) grab_works_ = true, start_grab(s, false, t);
+            if (h.aim.on && h.hit.on && !h.on_keyboard && !grab_.on && !covered()) grab_works_ = true, start_grab(s, false, t);
         } else if (!down && grab_.on && grab_.hand == s && !grab_by_trigger_) end_grab();
         h.grab_was = down;
     }
@@ -546,7 +567,7 @@ private:
                 if (!carry_stick(e) && open_.clicks() && shown_ && !resize_.on) page_->scroll(e.data.scroll.xdelta, e.data.scroll.ydelta);
                 break;
             case vr::VREvent_ImageFailed: log_("window: ImageFailed"); break;
-            default: break;
+            default: kbd_.event(e, WinKeyboard::WINDOW); break;
         }
     }
     // The trigger was let go. True: it was moving or resizing the window, or this was a short click on the edge.
@@ -681,12 +702,16 @@ private:
         for (int s = 0; s < 2; s++) {
             Hand &h = hands_[s];
             h.hit = fw::Hit();
+            h.on_keyboard = false;
             if (!can) {
                 h.aim.reset();
                 continue;
             }
             if (h.has_ray) h.hit = combined(h.ray, h.aim.margin());
             else if (h.aim.on && t - last_mouse_ < 1 && (last_mouse_hand_ == s || last_mouse_hand_ < 0)) h.hit = mouse_hit_;  // no ray any more, but SteamVR's laser is still on it
+            // The keyboard is one more target of the same rules, with x and y in the window's plane like the others
+            float far = 0;
+            if (h.has_ray && kbd_.hit(h.ray, far) && (!h.hit.on || far < h.hit.dist)) h.hit.on = h.on_keyboard = true;
             if (press_.on && (press_.hand == s || press_.hand < 0)) {
                 // A window that cannot get any larger or smaller lets the laser run ahead of its corner
                 if (!h.has_ray) press_.near_t = std::max(press_.near_t, last_mouse_);
@@ -767,7 +792,7 @@ private:
         // The corner mark: only while a hand is at the window, at the corner nearest to its laser
         const Hand *near = nullptr;
         for (const Hand &h : hands_)
-            if (h.aim.on && h.hit.on && !near) near = &h;
+            if (h.aim.on && h.hit.on && !h.on_keyboard && !near) near = &h;
         const bool mark = controls && !grab_.on && (resize_.on || near);
         if (mark) {
             float sx = resize_.on ? resize_.sx : near->hit.x > 0 ? 1.0f : -1.0f, sy = resize_.on ? resize_.sy : near->hit.y > 0 ? 1.0f : -1.0f;

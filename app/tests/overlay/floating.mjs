@@ -861,6 +861,297 @@ test("settings: size, distance and the button come from the file; another button
     } finally { await s.close(); }
 });
 
+// ---- SteamVR's keyboard for a field in the window (keyboard.hpp) ----------------------------------------------
+
+const ask = (s, o = {}) => s.send({ t: "kbd", show: 1, win: 1, multi: 1, max: 2000, desc: "Message", ...o });
+const lines = (s, re) => [...s.mocklog().matchAll(new RegExp(re, "gm"))].length;
+const asked = s => lines(s, "^ShowKeyboard ");
+const askedOverlay = s => lines(s, "^ShowKeyboardForOverlay ");
+const hidden = s => lines(s, "^HideKeyboard$");
+const placed = s => lines(s, "^SetKeyboardTransformAbsolute ");
+const got = (s, t) => s.msgs.filter(m => m.t === t).length;
+/** The room position of a point of the keyboard, metres right of and above its middle. */
+const onKeyboard = (s, x, y) => {
+    const m = [...s.mocklog().matchAll(/^SetKeyboardTransformAbsolute origin=1 m=(\S+)$/gm)].pop();
+    const v = m[1].split(/[/,]/).map(Number);
+    return [0, 1, 2].map(i => v[i * 4 + 3] + v[i * 4] * x + v[i * 4 + 1] * y);
+};
+/** Which call brings a keyboard; waits until the mock has read it. */
+const mode = async (s, m) => {
+    s.event("kb " + m);
+    await waitFor(() => s.mocklog().includes("EVENTS script: kb " + m), 2000, "kb " + m);
+};
+const opened = async s => { ask(s); await waitFor(() => placed(s) === 1, 3000, "keyboard\n" + s.out.slice(-1500)); };
+
+test("keyboard: ShowKeyboard with a value of our own, placed once under the window, tilted; another field keeps it", async () => {
+    const s = await world();
+    try {
+        eq(s.msgs.find(m => m.t === "hello").kbd, 1, "hello says that win is understood");
+        await opened(s);
+        assert(/^ShowKeyboard mode=0 line=1 flags=5 desc=Message max=2000 text= uv=\d{15,}$/m.test(s.mocklog()), "minimal, not modal\n" + s.mocklog());
+        const k = onKeyboard(s, 0, 0), top = onKeyboard(s, 0, 0.1);
+        near(k[0], 0, 0.01, "in the middle"), assert(k[1] < 1.5 - 0.3125 - 0.2, "under the lower edge: " + k), assert(k[2] > -1.2 + 0.1, "nearer: " + k);
+        assert(top[1] > k[1] && top[2] < k[2] - 0.03, "the top leans away, like a desk: " + top);
+        ask(s, { multi: 0, max: 100, desc: "Search" });
+        await sleep(400);
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s), got(s, "kbd_none"), got(s, "kbd_closed")], [1, 0, 1, 0, 0, 0], "stays as it is");
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => hidden(s) === 1, 1000, "HideKeyboard when the field is left");
+        await sleep(200);
+        eq(got(s, "kbd_closed"), 0, "the app knows already");
+    } finally { await s.close(); }
+});
+
+test("keyboard: only ShowKeyboardForOverlay brings one: tried after 1.5 s, and first from then on", async () => {
+    const s = await world();
+    try {
+        await mode(s, "overlay");
+        const t0 = Date.now();
+        ask(s);
+        await waitFor(() => placed(s) === 1, 4000, "keyboard\n" + s.out);
+        assert(Date.now() - t0 >= 1400, "the first call had its time");
+        const m = s.mocklog();
+        assert(m.indexOf("ShowKeyboard mode") < m.indexOf("HideKeyboard") && m.indexOf("HideKeyboard") < m.indexOf("ShowKeyboardForOverlay"), "hidden in between\n" + m);
+        assert(new RegExp(`^ShowKeyboardForOverlay handle=${WIN} mode=0 line=1 flags=5 `, "m").test(m), "for the window");
+        s.send({ t: "kbd", show: 0 });
+        await waitFor(() => hidden(s) === 2, 1000, "closed");
+        ask(s);
+        await waitFor(() => placed(s) === 2, 1000, "again, at once");
+        eq([asked(s), askedOverlay(s), got(s, "kbd_none")], [1, 2, 0], "the way that worked comes first");
+    } finally { await s.close(); }
+});
+
+test("keyboard: ShowKeyboard fails: the overlay call at once", async () => {
+    const s = await world();
+    try {
+        await mode(s, "error");
+        const t0 = Date.now();
+        await opened(s);
+        assert(Date.now() - t0 < 1400, "no waiting for a call that failed");
+        eq([asked(s), askedOverlay(s), got(s, "kbd_none")], [1, 1, 0], "calls");
+    } finally { await s.close(); }
+});
+
+test("keyboard: neither call brings one: kbd_none for that field, after a second one at once for the rest of the run", async () => {
+    const s = await world();
+    try {
+        await mode(s, "never");
+        const t0 = Date.now();
+        ask(s);
+        eq((await s.msg(m => m.t === "kbd_none", "kbd_none", 6000)).once, 1, "it may only have been slow");
+        assert(Date.now() - t0 >= 2900, "both calls had their time");
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s), got(s, "kbd_closed")], [1, 1, 0, 2, 0], "calls");
+        ask(s);
+        await waitFor(() => got(s, "kbd_none") === 2, 6000, "the second field");
+        ask(s);
+        await waitFor(() => got(s, "kbd_none") === 3, 500, "at once");
+        eq([asked(s), askedOverlay(s)], [2, 2], "not asked again");
+        eq(s.msgs.filter(m => m.t === "kbd_none").map(m => m.once), [1, undefined, undefined], "for good");
+    } finally { await s.close(); }
+});
+
+test("keyboard: it comes after both calls were given up: closed again, and the next field gets it", async () => {
+    const s = await world();
+    try {
+        await mode(s, "never");
+        ask(s);
+        await s.msg(m => m.t === "kbd_none", "kbd_none", 6000);
+        s.event("kbshow");
+        await waitFor(() => hidden(s) === 3, 1500, "closed\n" + s.out.slice(-1500));
+        s.event("kbshow");  // only once: this one is somebody else's
+        await sleep(400);
+        eq([hidden(s), got(s, "key"), s.laser()], [3, 0, []], "left alone");
+        s.event("kbgone");
+        await mode(s, "plain");
+        await opened(s);
+        eq(got(s, "kbd_none"), 1, "a slow first time does not count for good");
+    } finally { await s.close(); }
+});
+
+test("keyboard: another program's is open: not asked for, moved, pointed at or closed", async () => {
+    const s = await world();
+    try {
+        s.event("kbshow");
+        await sleep(200);
+        ask(s);
+        eq((await s.msg(m => m.t === "kbd_none", "kbd_none", 500)).once, 1, "for this field only");
+        s.send({ t: "kbd", show: 0 });
+        await sleep(300);
+        eq([asked(s), askedOverlay(s), placed(s), hidden(s)], [0, 0, 0, 0], "calls");
+        s.event("kbgone");
+        await sleep(200);
+        await opened(s);
+    } finally { await s.close(); }
+});
+
+test("keyboard: SteamVR refuses because one is in use: nothing to close, and it is asked again for every field", async () => {
+    const s = await world();
+    try {
+        await mode(s, "busy");
+        for (let i = 1; i <= 3; i++) {
+            ask(s);
+            await waitFor(() => got(s, "kbd_none") === i, 500, "at once");
+        }
+        eq([asked(s), askedOverlay(s), hidden(s), s.msgs.filter(m => m.t === "kbd_none" && m.once).length], [3, 3, 0, 3], "calls");
+        await mode(s, "plain");
+        await opened(s);
+    } finally { await s.close(); }
+});
+
+test("keyboard: closed at once while SteamVR goes on calling it visible: closed for us too, and no laser there", async () => {
+    const s = await world();
+    try {
+        await mode(s, "stuck");
+        await opened(s);
+        s.event("kbclosed global");
+        await s.msg(m => m.t === "kbd_closed", "closed", 2500);
+        s.aim("right", onKeyboard(s, 0, 0));
+        await sleep(600);
+        eq(s.laser(), [], "no laser");
+    } finally { await s.close(); }
+});
+
+test("keyboard: gone without an event: the field pressed right after brings a new one", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        s.event("kbgone");
+        await sleep(250);
+        ask(s);
+        await waitFor(() => placed(s) === 2, 700, "asked again\n" + s.out.slice(-1500));
+        await sleep(1200);
+        eq([asked(s), got(s, "kbd_closed")], [2, 0], "and it stays");
+    } finally { await s.close(); }
+});
+
+test("keyboard: SteamVR's is closed at once and a replacement is there: that is not closed; it closes when nothing is visible", async () => {
+    const s = await world();
+    try {
+        await mode(s, "replaced");
+        await opened(s);
+        await sleep(600);
+        eq([got(s, "kbd_closed"), got(s, "kbd_none"), askedOverlay(s), hidden(s)], [0, 0, 0, 0], "still open");
+        s.event("kbclosed global");  // a second one, right after: the replacement is visible
+        await sleep(300);
+        eq(got(s, "kbd_closed"), 0, "still open");
+        s.event("kbgone");
+        const t0 = Date.now();
+        await s.msg(m => m.t === "kbd_closed", "closed", 3000);
+        assert(Date.now() - t0 >= 900, "not at the first look");
+    } finally { await s.close(); }
+});
+
+test("keyboard: its text goes to the app once, also when two queues bring it; another program's is ignored", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        for (const l of ["kbchar both 6c", "kbchar both 6c", "kbchar global 58 foreign", "kbchar global e282ac", "kbdone both", "kbdone global"]) s.event(l);
+        await waitFor(() => got(s, "kbd_done") === 2, 2000, "done");
+        await sleep(200);
+        eq(s.msgs.filter(m => m.t === "key").map(m => m.h), ["6c", "6c", "e282ac"], "two l, not four, and no X");
+        await sleep(2100);
+        s.event("kbclosed both");
+        await s.msg(m => m.t === "kbd_closed", "closed by the user");
+        await sleep(200);
+        eq([got(s, "kbd_closed"), hidden(s)], [1, 0], "once, and nothing left to hide");
+        s.event("kbchar global 61");
+        await sleep(200);
+        eq(got(s, "key"), 3, "nothing after it is closed");
+    } finally { await s.close(); }
+});
+
+test("keyboard from the window's own queue: ShowKeyboardForOverlay's text arrives there", async () => {
+    const s = await world();
+    try {
+        await mode(s, "overlay");
+        await opened(s);
+        s.event("kbchar window 68");
+        await s.msg(m => m.t === "key", "a character");
+        s.event("kbchar both 69"), s.event("kbdone window");
+        await s.msg(m => m.t === "kbd_done", "done");
+        eq(s.msgs.filter(m => m.t === "key").map(m => m.h), ["68", "69"], "each once");
+    } finally { await s.close(); }
+});
+
+test("keyboard and laser: on while a hand points at the keyboard, off beside it; open alone keeps nothing; no grab there", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        await sleep(500);
+        eq(s.laser(), [], "an open keyboard alone");
+        s.aim("right", onKeyboard(s, 0.2, 0));
+        await s.lit();
+        await sleep(600);
+        assert(s.on(), "stays on");
+        assert(!s.shown(CORNER), "no corner mark for the keyboard");
+        const p = s.pose(WIN).p;
+        s.event("btn right grab 1"); await sleep(250); s.aim("right", onKeyboard(s, -0.2, 0)); await sleep(400); s.event("btn right grab 0");
+        eq(s.pose(WIN).p, p, "the keyboard does not take the window along");
+        eq(placed(s), 1, "and is not placed again");
+        s.aim("right", onKeyboard(s, 0.9, 0));
+        await s.lit(false);
+        s.aim("right", onKeyboard(s, 0, 0));
+        await s.lit();
+        s.event("kbgone");
+        await s.lit(false);
+        eq(s.laser(), ["on", "off", "on", "off"], "the one switch, on the window");
+    } finally { await s.close(); }
+});
+
+test("keyboard: hidden or locked window, standby, the menu tab and quitting all close it", async () => {
+    const open = async () => {
+        const s = await world();
+        await opened(s);
+        return s;
+    };
+    const closed = async (s, what) => {
+        await waitFor(() => got(s, "kbd_closed") === 1 && hidden(s) === 1, 2000, what + "\n" + s.out.slice(-1500));
+    };
+    const refused = async (s, what) => {
+        ask(s);
+        await waitFor(() => got(s, "kbd_closed") === 2, 1000, "refused: " + what);
+        eq([asked(s), askedOverlay(s)], [1, 0], "not asked for: " + what);
+    };
+    const cases = {
+        hidden: async s => { await s.show(); },
+        locked: async s => { await s.clickBar(PIN); await s.look("open, pinned"); s.rest("right"); await sleep(200); await s.show(); },
+        standby: async s => { s.event("level 3"); },
+        "menu tab": async s => { s.event("shown"); s.event("move 100 100"); s.event("down 100 100"); s.event("up 100 100"); }
+    };
+    for (const [what, act] of Object.entries(cases)) {
+        const s = await open();
+        try {
+            await act(s);
+            await closed(s, what);
+            await refused(s, what);
+        } finally { await s.close(); }
+    }
+    for (const how of ["term", "quit"]) {
+        const s = await open();
+        try {
+            s.aim("right", onKeyboard(s, 0, 0)); await s.lit();
+            if (how === "term") s.proc.kill("SIGTERM"); else s.event("quit");
+            await s.exited;
+            await closed(s, how);
+            const m = s.mocklog(), order = ["LASER off framecord.window", "\nHideKeyboard", `HideOverlay handle=${WIN}`, "\nVR_ShutdownInternal"].map(x => m.lastIndexOf(x));
+            assert(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), how + " order " + order);
+        } finally { await s.close(); }
+    }
+});
+
+test("keyboard: the menu tab's own request closes the window's, and the tab keyboard sends each key too", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        s.event("shown");
+        await waitFor(() => /dashboard overlay visible/.test(s.out), 2000, "tab\n" + s.out);
+        s.send({ t: "kbd", show: 1, multi: 0, max: 30, desc: "Tab field" });
+        await waitFor(() => /^ShowKeyboardForOverlay handle=4096 mode=0 line=0 flags=5 desc=Tab field max=30 text= uv=0$/m.test(s.mocklog()), 2000, "tab keyboard\n" + s.mocklog());
+        assert(s.mocklog().indexOf("HideKeyboard") < s.mocklog().indexOf("desc=Tab field"), "the window's is closed first");
+        eq(got(s, "kbd_closed"), 0, "the app asked for another one, nothing to tell");
+    } finally { await s.close(); }
+});
+
 let failed = 0, ran = 0;
 const queue = results.filter(r => r[0].includes(only));
 // Several at a time: most of the time they wait. FC_JOBS=1 when the machine is too busy for that.

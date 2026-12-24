@@ -4,15 +4,15 @@ Checked Dec 24, 2026 against the code and the pull requests. The older dated log
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **The newest version is 0.26.0, one big update: the floating SteamVR window with wrist buttons (off until switched on), an update button, Frame Cord's own launch screen and settings page, and new Go Live choices.** All of it passed the automated tests, none of it has been seen on a headset. The owner tests it next ([test round](DEVICE.md#test-round-for-0260)). What they reported about frame.25 is [below](#frame25-on-the-headset). After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. **The newest version is 0.26.0, one big update: the floating SteamVR window with wrist buttons (off until switched on), an update button, Frame Cord's own launch screen and settings page, and new Go Live choices.** All of it passed the automated tests, none of it has been seen on a headset. The owner has it installed and tests it next ([test round](DEVICE.md#test-round-for-0260)). **0.27.0 is built and not released:** Steam's keyboard, or the installed one, in the floating window ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). It waits until the owner is through the first steps of that round, so that the version does not change under the test. What they reported about frame.25 is [below](#frame25-on-the-headset). After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
 
 ## Releases and what is installed
 
 | Item | State |
 | --- | --- |
 | Newest version | [`app-v0.26.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) (Dec 24), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
-| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 42 patches. 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
-| On the owner's headset | **1.7.3-frame.25** (Dec 24, the owner's terminal). It had installed itself in the background. 0.26.0 comes the same way. |
+| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 42 patches, 43 from 0.27.0. 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
+| On the owner's headset | **0.26.0** (Dec 24, the owner's terminal). It had installed itself in the background. |
 
 ## Pull requests
 
@@ -22,6 +22,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | --- | --- |
 | The app of 0.26.0 | All pass: headset view 33, unit 115, welcome screen 8, end to end 17, settings and picker 13, launch screen 10, update button 47 |
 | The SteamVR window and tab, against a mock of SteamVR | All pass: app side 28, page 10, rules 1769 checks, helper 25, window and wrist buttons 29, end to end with real Electron 38, probes all |
+| The same for 0.27.0 | All pass: app side 31, page 10, rules 1769 checks, helper 26, window and wrist buttons 44, end to end 40, probes all; unit 115, settings and picker 14 |
 | Installer and launcher, with stand-ins for the app, SteamVR and GitHub | 72 of 72 |
 
 CI runs upstream's own lint and type checks and builds and launches the real ARM64 app, since Dec 24 on pull requests too.
@@ -84,4 +85,5 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 12. **Changing the quality of a running hardware stream does nothing**, and going from 60 to 30 fps probably makes it stutter until it is restarted (from the code).
 13. **1080p30 may give no picture.** An unpadded 1080p hung ffmpeg on Dec 14; the padded one was never tried. Then the stream starts at 720p after 10 s and says so.
 14. The SteamVR window: whether its laser gives the controllers back to a game, also after a crash of the helper, is tested against a mock only. Hence off by default and the start check.
-15. Vencord's own Updater tab still tells people to install Vesktop. That text is Vencord's.
+15. The keyboard of the tab in the SteamVR menu may type nothing up to 0.26.0 (from the comments in `openvr.h`, [details](ARCHITECTURE.md#phase-2-keyboard-call-bar-restart-same-opt-in)). Changed in 0.27.0, to confirm on the headset.
+16. Vencord's own Updater tab still tells people to install Vesktop. That text is Vencord's.

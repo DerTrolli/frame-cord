@@ -16,6 +16,7 @@ Written 2026-12-23, controls changed the same day after Trolli's feedback. This 
 | The floating window and the wrist buttons in the helper (step 1): laser, moving, resizing, double press, pin, lock, Block input, the X with its question, state after a restart | Built Dec 24, tested against a mock with scripted head, hands and buttons. **Not tried on a Frame.** |
 | New button rows in the Trolli Tools style (`strips.hpp`, `labels.hpp`) | In use, also for the call bar in the menu tab. |
 | The app side (step 2, patch 0043): the setting, a keyboard inside the window, leaving the call before closing, protection after a bad run, `install.sh --window-check` | Built Dec 24, tested against the mock with real Electron. **Not tried on a Frame.** |
+| Steam's keyboard, or the installed one, in the window (step 6, patch 0044, for 0.27.0) | Built Dec 24, tested against the mock with real Electron. **Nothing of it was tried on a headset.** |
 
 ## 2. What it should look like
 
@@ -28,7 +29,7 @@ Trolli described these controls in several messages on 2026-12-23. They follow X
 | ![Carrying the window](overlay-window/move.png) | ![Pulling a corner](overlay-window/resize.png) |
 | **Locked above a game** | **Close Frame Cord** |
 | ![Locked window above a game](overlay-window/locked.png) | ![Question after the X](overlay-window/close.png) |
-| **Typing in a game** | **From the SteamVR menu** |
+| **Typing in a game** (Frame Cord's own keyboard) | **From the SteamVR menu** |
 | ![Keyboard inside the window](overlay-window/keyboard.png) | ![Pop out in the menu tab](overlay-window/menu-tab.png) |
 
 | Action | Controllers | Tracked hands |
@@ -204,12 +205,13 @@ Drop the opt-in once step 4 has passed. Then update README, STATUS, DECISIONS an
 **Later, not part of this:** resizing with two hands, a shared-texture path without copies, and mute by holding a fist close to the face. The fist gesture waits for the result of `fc-input-probe`.
 
 ### Step 6: Steam's keyboard in the window
-**Next, asked for by the owner on Dec 24** (findings K and L). Ours stays only as the fallback.
+**Built Dec 24 for 0.27.0** (asked for by the owner that day, findings K and L), tested against the mock only. **Nothing of it was tried on a headset.** Ours stays as the fallback and as a choice. How it works is in sections [9](#the-keyboard-of-a-field-in-the-window) and [10](#10-how-the-app-does-it).
 
-1. The helper asks SteamVR for the keyboard when a field in the window is pressed: `ShowKeyboard` first, `ShowKeyboardForOverlay` with the window second. Its text already has a way into the page, the one of the menu tab.
-2. It looks whether the keyboard really came (its overlay is visible, or SteamVR's opened event), and says so to the app. Only if nothing came after a moment, the page's own keyboard opens.
-3. While it is open, the window's own laser switch must not fight with SteamVR's. Closing it, hiding the window and quitting all close the keyboard, so that the game gets the controllers back.
-4. Mock tests for: it comes, it does not come, it is closed by the user, the helper ends while it is open. Then one try in the headset, first without a game, then in one.
+1. The helper asks SteamVR for the keyboard when a field in the window is pressed: `ShowKeyboard` first, `ShowKeyboardForOverlay` with the window second.
+2. A keyboard counts only when one of the known keyboard overlays is visible. SteamVR's opened event is not enough, because "accepted but not drawn" was seen elsewhere. If neither call brings one, the page's own keyboard opens.
+3. A visible keyboard is one more target of the window's aim rules, so the laser stays on while a hand points at it. Hiding or locking the window, the menu tab, standby and quitting close the keyboard.
+
+**What only the headset can answer:** whether either call draws a keyboard for a helper during a game, whether its characters arrive (ours carry our user value, a replacement may not keep it), whether `ComputeOverlayIntersection` hits another program's keyboard overlay (if not, the laser goes off there and the keyboard cannot be used in a game), where `SetKeyboardTransformAbsolute` really puts it, and whether the game gets its controllers back. Also open, because the helper only sees what `IsOverlayVisible` says: whether that is true for a keyboard that is not drawn (then nothing falls back; choose Frame Cord's own in the settings), and whether a keyboard stays open when the helper dies while it is up (kill `fc-overlay` over SSH and look).
 
 ## 6. Decided, verified, assumed, open
 
@@ -257,7 +259,7 @@ Record these in DECISIONS.md.
 | A fist keeps the laser steady, and double ring pinches are rare by accident | **Only on the headset** (H) | Pinch the edge to move, Pop out in the menu to show |
 | The raised wrist limits fit a person | **Only on the headset** | Change the numbers |
 | The Frame lists Frame Cord in its app list | **Probably already does** (J) | Add it to Steam as a non-Steam app |
-| Steam's keyboard can be used in the window during a game | **Only on the headset** (8, K) | Our own keyboard in the page, which 0.26.0 has |
+| Steam's keyboard can be used in the window during a game | **Only on the headset** (8, K) | Our own keyboard in the page, chosen in the settings |
 | The window is cheap enough while shown | **Only on the headset**: the total cost was never measured | Lower frame rate |
 | Shared textures (14) can remove the copies | **Not for this plan**: Electron gives file handles that need an extra native module to pass on | Keep the copies |
 
@@ -322,7 +324,7 @@ It starts the installed Frame Cord with the window for 45 s and closes it again,
 2. Look around: a window with Discord stands in front of you. Point at it and press the trigger on a channel. Scroll with the stick.
 3. Press down on the left D-pad twice: the window goes. Twice again: it comes back. If nothing happens, open the SteamVR menu, Frame Cord tab, Pop out.
 4. Hold grab on the window and move it. Push the stick forward and back while holding. Pull a corner.
-5. Press into the message box: the keyboard appears in the lower half of the window. Type a word, press Delete and Enter, switch DE/EN, press Hide. It is a stand-in until Steam's keyboard is tried there (step 6), so only say whether typing works.
+5. **On 0.26.0** the keyboard is Frame Cord's own, in the lower half of the window: type a word, press Delete and Enter, switch DE/EN, press Hide. **From 0.27.0:** without a game, press into the message box. Steam's keyboard (or the one you installed instead) should appear under the window. Say which keyboard you see, or whether Frame Cord's own appeared in the window after about 3 s. Point at it and type a word, press Delete and Enter. Does each letter arrive once? Close it, press the box again. Then, with a game running, do the same and say whether the game gets the controllers back when you point away. Frame Cord's own keyboard can be chosen under "Keyboard in the window": type, switch DE/EN, press Hide. The log says which way was used: `grep "keyboard" ~/.local/share/frame-cord/app.log | tail -20`.
 6. Open the SteamVR menu: the Frame Cord tab shows the same picture, with its call bar, and SteamVR's keyboard for text.
 7. Join a voice channel. Raise your wrist and look at it: Mute and Full mute. Press them with the other hand.
 8. Start a game. The window stays. The game keeps the controllers until you point at the window. Note what the game does on the double press, the grab and the stick.
@@ -340,12 +342,14 @@ If something is wrong: switch "SteamVR window" off and Restart now. The normal f
 | `app/fc-overlay/src/floating.hpp` | The window and the wrist buttons: connects the rules to SteamVR |
 | `app/fc-overlay/src/window.hpp` | The rules, without any SteamVR call |
 | `app/fc-overlay/src/laser.hpp` | The switch that takes the controllers from the game, with its watchdog |
+| `app/fc-overlay/src/keyboard.hpp` | SteamVR's keyboard for a field in the window: which call, whether it came, its text |
 | `app/fc-overlay/src/buttons.hpp`, `websocket.hpp`, `json.hpp` | Double press and grab button: from SteamVR's web socket or as SteamVR actions |
 | `app/fc-overlay/src/strip.hpp`, `strips.hpp`, `labels.hpp` | A button row as an overlay, how it looks, and its labels |
 | `app/fc-overlay/src/vkup.hpp` | Vulkan images and uploads |
 | `app/fc-overlay/tools/gen-labels.py`, `fonts/` | Makes the labels from the Inter font (SIL Open Font License, `fonts/OFL.txt`) |
 | `app/tests/overlay/window-test.cpp`, `floating.mjs` | Tests of the rules, and of the helper with all of it |
 | `app/patches/0024`, `0025`, `0029` | Electron side of the released overlay |
+| `app/patches/0044` | Steam's keyboard in the window, app side: the router, the setting, the fallback |
 | `app/patches/0043` | The app side of the window: `src/main/frameOverlay*.ts`, `frameWindow.ts`, `src/renderer/frame/overlayScreenKeyboard.ts`, the settings section `FrameWindow.tsx` |
 | `app/tests/overlay/flat.cjs` | The app side end to end, with a normal flat window |
 
@@ -361,7 +365,9 @@ From the helper to the app:
 
 | Line | When and what |
 |---|---|
-| `{"t":"hello", ..., "v":2, "window":1, "wrist":1}` | As before, plus: `v` 2 means this helper knows the lines in this section; whether the window and the wrist buttons could be made |
+| `{"t":"hello", ..., "v":2, "window":1, "wrist":1, "kbd":1}` | As before, plus: `v` 2 means this helper knows the lines in this section; whether the window and the wrist buttons could be made; `kbd` 1 that it understands `"win":1` |
+| `{"t":"kbd_none","once":1}` | SteamVR brought no keyboard for the window, neither way. The app opens the page's own: for this field with `once`, without it for the rest of the run |
+| `key`, `kbd_done`, `kbd_closed` | As for the menu tab's keyboard, also for the window's |
 | `{"t":"visible","v":1}` | **Same meaning as always: somebody can see the page, so paint.** Now true for the menu tab or for the window (open, in view, headset worn). Going from one to the other sends nothing |
 | `{"t":"surface","s":"win"}` or `"tab"` | Where the page is used now: where it was pressed last, or the only one of the two that is on. Comes before the mouse line of a press there. For the choice of keyboard |
 | `{"t":"win","open":1,"pin":0,"lock":0,"block":0,"w":1.250,"pose":"12 numbers"}` | The state of the window after every change, not while it is being moved. `w` is its width in metres. `pose` (three rows of four, separated by commas) is missing until it was placed once. **Keep the line as it is, nothing in it needs to be understood** |
@@ -376,20 +382,35 @@ From the app to the helper:
 | the last `win` line, unchanged | Right after `hello`, when an earlier helper of this same app sent one. The window is then exactly as it was, and stays hidden, locked or blocked in front of a running game |
 | `{"t":"win","fresh":1}` | Right after `hello`, when there is none: the app has just started. The window opens |
 | `{"t":"quit_ack"}` | At once after `quit_app` |
-| `kbd`, `bar`, `restart_ack`, `frame`, `quit` | As before. `kbd` still means SteamVR's keyboard for the menu tab: while the tab is closed it is answered with `kbd_closed` |
+| `{"t":"kbd","show":1,"win":1,"multi":1,"max":2000,"desc":"..."}` | A field in the floating window wants SteamVR's keyboard. Only sent to a helper whose `hello` says `kbd` |
+| `kbd`, `bar`, `restart_ack`, `frame`, `quit` | As before. Without `win`, `kbd` still means SteamVR's keyboard for the menu tab: while the tab is closed it is answered with `kbd_closed`. `show` 0 closes whichever is open |
 
 What happens when one side is older:
 
 - **Old app, new helper:** the app never answers `hello` with a `win` line. The helper waits 1.5 s and then opens the window as after a fresh start. After a crash of the helper alone, pin, lock and Block input are lost. Yes after the X is not answered: after 5 s the helper ends the launcher and the app itself. Tested with the app of frame.25 (`e2e.mjs`) up to a click in the page; the ending is tested with a stand-in for the app.
+- **Helper of 0.26.0, newer app:** no `kbd` in `hello`, so the app never sends `win` and the window gets the page's keyboard. An app of 0.26.0 never sends `win` to a newer helper and ignores `kbd` in `hello`.
 - **New app, old helper:** no `v` in `hello`. The helper ignores the `win` line, never sends `surface` or `quit_app`, and there is only the menu tab. Do not give an old helper the options below: it would end with exit code 2, and the app does not start it again. App and helper ship in one tarball, so this only happens with `FRAME_CORD_OVERLAY_BIN`.
 
 Options: `--no-window`, `--no-wrist` (with both, the helper behaves as in frame.25: no pose, no button and no laser is touched), `--wrist left|right`, `--window-hidden`, `--state FILE`.
+
+### The keyboard of a field in the window
+
+In `keyboard.hpp`. **Nothing of it was tried on a headset.**
+
+- **Asking.** `ShowKeyboard` with a user value of our own, not modal, `KeyboardFlag_Minimal` (each key is sent as it is pressed) and arrow keys. Always for several lines and 2000 characters, because an open keyboard also serves the next field. If the call fails or no keyboard is visible after 1.5 s: `ShowKeyboardForOverlay` with the window, after a `HideKeyboard` if SteamVR had accepted the first call. The call that worked is tried first next time.
+- **None comes.** `kbd_none` with `once`: the page's own keyboard for this field. After a second field without one `kbd_none` without `once`, and from then on at once for the rest of the run: the first time may only have been slow. `KeyboardAlreadyInUse` never counts towards that. One that appears up to 3 s after we gave up is closed again.
+- **Somebody else's.** One that was visible before we asked, a game's for example, is not ours: not asked, moved, pointed at or closed, and this field gets the page's own. In the 2 s after ours closed it is taken for ours.
+- **Is it there?** `FindOverlay` of `valve.steam.gamepadui.keyboard`, `system.keyboard`, `valve.steam.keyboard` and `org.framekeyboard.panel`, then `IsOverlayVisible`. By key only, never a scan.
+- **Text.** Events of the global queue count only with our user value. Events of the window's own queue count as they are. If two queues bring the same, the one that spoke first counts.
+- **Closed.** A "closed" event within 2 s of asking does not count by itself: a replacement may be hiding SteamVR's. SteamVR's own overlay then no longer counts as visible, even if SteamVR still says so. No keyboard visible for 1 s does count. Later the event counts. A press into the field while none is visible asks again.
+- **Place.** Once, when it first appears: `SetKeyboardTransformAbsolute`, under the window's lower edge, 0.15 m nearer and tilted back 35 degrees. The numbers are guesses.
+- **We close it** (`HideKeyboard`, `kbd_closed`) when the window is hidden, locked or closed, when the menu tab is used, in standby and before the helper leaves SteamVR. Not when SteamVR's server is gone.
 
 ### Who has the controllers
 
 `VROverlayFlags_MakeOverlaysInteractiveIfVisible` is the one thing that takes them from the game. It is set in one place, `laser.hpp`, on the window or on the wrist buttons, never on both bars or the corner. It goes off:
 
-- 0.3 s after no hand points at the window any more, or 1 s after the hand of a held button left it (a release can get lost);
+- 0.3 s after no hand points at the window, or at a visible keyboard that a field of it asked for, or 1 s after the hand of a held button left it (a release can get lost);
 - at once when the window hides or locks with Block input, in standby, and before anything else when the helper leaves for any reason it can still react to;
 - after 0.5 s when the helper's loop hangs: a second thread does it. If that call hangs too, the process ends itself after 3 s with exit code 8;
 - when the helper crashes or is killed: SteamVR removes the overlays of a program that is gone. **Not verified on the Frame.**
@@ -429,7 +450,7 @@ Code in the patched Vesktop: `src/main/frameWindow.ts` (on or off, protection, t
 
 **The picture.** The window is a normal one: 1280x800, not full screen, shown as usual. While the helper says somebody can see the page, the app subscribes to its frames (`beginFrameSubscription`), at most 30 a second, and unsubscribes otherwise. A window of another size is shown as a whole with bars, and the laser is mapped to match. Whether such a window keeps drawing under gamescope while nothing shows it is **not verified**: the log says "the window delivers no frames" if it does not, and `FRAME_CORD_OVERLAY_OFFSCREEN=1` goes back to the offscreen window of the first version, without a flat window.
 
-**The keyboard.** Where the page was last used (`surface`) decides. In the menu tab it is SteamVR's, as before. In the floating window it is drawn inside the page: it takes the lower half, Discord gets the upper half. It opens when a text field is pressed or a single-line field gets focus, so Discord putting the focus into the message box by itself opens nothing. Only the laser opens it: a press or a focus more than 1.5 s after the laser's last press comes from the flat window, which shows the same page and has Steam's keyboard. It types through the same path as SteamVR's characters. No autocorrect and no suggestions. German and English; the choice is kept in the app's state, the first one follows the system language. The keys keep clear of the window's edge, where holding the trigger would move the window.
+**The keyboard.** Where the page was last used (`surface`) decides. In the menu tab it is SteamVR's, as before. In the floating window it is SteamVR's too (`kbd` with `win`), or the replacement that answers to it, and Discord keeps the whole window. The page's own keyboard is used there when it is chosen in the settings ("Keyboard in the window", `frameKeyboard` `steam` or `own`; a change applies from the next field), when the helper says `kbd_none` (for that field, or for the rest of the run) or cannot ask. The log says once which one and why. The page's takes the lower half, Discord gets the upper half. Either one opens when a text field is pressed or a single-line field gets focus, so Discord putting the focus into the message box by itself opens nothing. Only the laser opens it: a press or a focus more than 1.5 s after the laser's last press comes from the flat window, which shows the same page and has Steam's keyboard. It types through the same path as SteamVR's characters. No autocorrect and no suggestions. German and English; the choice is kept in the app's state, the first one follows the system language. The keys keep clear of the window's edge, where holding the trigger would move the window.
 
 **Quitting.** `quit_app` is answered with `quit_ack` at once, then the call is left, at most 2 s are waited for Discord to report it, and the app quits the normal way. If that hangs, it ends itself after 5 s.
 

@@ -97,6 +97,17 @@ inline Pose below(const Pose &panel, float h, float gap, float under_h) {
     return r;
 }
 
+// Where SteamVR's keyboard goes when it opens for the window: under its lower edge, a little nearer to the wearer and
+// tilted back like a desk. The distances are a first guess, nobody has seen them in a headset.
+inline Pose keyboard_pose(const Pose &win, float h) {
+    constexpr float DROP = 0.32f, NEARER = 0.15f, TILT = 35 / DEG;
+    Pose r = win;
+    r.y = win.y * std::cos(TILT) - win.z * std::sin(TILT);
+    r.z = win.z * std::cos(TILT) + win.y * std::sin(TILT);
+    r.p = win.p - win.y * (h / 2 + DROP) + win.z * NEARER;
+    return r;
+}
+
 // Whether a panel may take the laser (and with it the controllers) from the game. Turning it on needs a laser that
 // rests on the panel: one that sweeps across it, as in a rhythm game, does not count. A held button keeps it.
 // Pass one combined hit for everything that takes the laser (picture, active corner, window bar, question bar), with

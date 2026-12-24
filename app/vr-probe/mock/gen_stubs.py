@@ -15,7 +15,7 @@ SKIP = {
                    "SetOverlayWidthInMeters", "SetOverlayInputMethod", "SetOverlayMouseScale",
                    "SetOverlayRaw", "SetOverlayTexture", "ClearOverlayTexture", "SetOverlayTransformAbsolute",
                    "SetOverlayTransformTrackedDeviceRelative", "GetTransformForOverlayCoordinates", "ShowOverlay", "PollNextOverlayEvent",
-                   "ShowKeyboardForOverlay", "HideKeyboard", "HideOverlay", "IsOverlayVisible",
+                   "ShowKeyboardForOverlay", "ShowKeyboard", "HideKeyboard", "SetKeyboardTransformAbsolute", "FindOverlay", "HideOverlay", "IsOverlayVisible",
                    "IsDashboardVisible", "ComputeOverlayIntersection", "IsHoverTargetOverlay"},
     "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired"},
     "IVRInput": {"SetActionManifestPath", "GetActionSetHandle", "GetActionHandle", "UpdateActionState",

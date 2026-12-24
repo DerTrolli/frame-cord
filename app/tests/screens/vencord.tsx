@@ -64,7 +64,7 @@ export const ErrorBoundary: any = ({ children }: any) => children;
 ErrorBoundary.wrap = (component: any) => component;
 
 export const Select = ({ options, isSelected, placeholder }: any) => (
-    <div className="vc-select">
+    <div className="vc-select" data-options={options.map((o: any) => o.label).join("|")}>
         {options.find((o: any) => isSelected(o.value))?.label ?? placeholder ?? "Select"}
     </div>
 );

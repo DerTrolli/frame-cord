@@ -4,7 +4,7 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 
 ## Where to start
 
-One big update, 0.26.0, went out on Dec 24: floating SteamVR window (off by default), update button, Frame Cord's own look, new Go Live choices. The owner tests it on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-0260) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-24-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
+One big update, 0.26.0, went out on Dec 24: floating SteamVR window (off by default), update button, Frame Cord's own look, new Go Live choices. 0.27.0 (Steam's keyboard in that window) is built and waits for the first results. The owner tests 0.26.0 on the headset: ask for the results of the [test round](docs/DEVICE.md#test-round-for-0260) first, write them into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-24-2026) that waits for nobody. Read everything below before changing anything. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 

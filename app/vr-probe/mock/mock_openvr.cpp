@@ -52,6 +52,16 @@
 // The laser reaches an overlay when it is shown, takes the mouse, and either the dashboard is open or some shown overlay
 // has MakeOverlaysInteractiveIfVisible. "LASER on|off" is logged for that flag; "CLICK LOST" when a release finds no laser.
 // Mouse coordinates follow OpenVR: GL space, (0,0) at the bottom left, scaled by the mouse scale.
+//
+// Keyboards (world mode): FindOverlay knows the keys of SteamVR's keyboard and of a replacement. A visible one is a
+// target of the laser, 0.8 x 0.32 m, where SetKeyboardTransformAbsolute put it. Lines:
+//   kb plain|overlay|never|error|replaced   which call brings one: ShowKeyboard (default), only ShowKeyboardForOverlay,
+//                                           neither, ShowKeyboard fails, or SteamVR's is closed at once for a replacement
+//   kb busy|stuck                           both calls fail (KeyboardAlreadyInUse); closed at once but still "visible"
+//   kbshow                                  SteamVR's keyboard appears: late, or because another program asked for it
+//   kbchar QUEUE HEX [foreign]              typed text. QUEUE: global, window or both. foreign: another program's value
+//   kbdone QUEUE | kbclosed QUEUE           only the events
+//   kbgone                                  the keyboard disappears without an event
 #include <openvr.h>
 
 #include <algorithm>
@@ -181,6 +191,15 @@ struct Place {
     Mat at;
 };
 std::map<VROverlayHandle_t, Place> g_place;
+const char *const KB_KEYS[] = {"valve.steam.gamepadui.keyboard", "system.keyboard", "valve.steam.keyboard", "org.framekeyboard.panel"};
+constexpr VROverlayHandle_t KB = 0x9000;  // fixed handles, so that the numbers of everybody else stay
+constexpr int KB_STEAM = 0, KB_OTHER = 3;
+struct Keyboard {
+    std::string mode = "plain";
+    bool visible[4] = {};
+    uint64_t user = 0;
+    Mat at = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -1}}};
+} g_kb;
 VREvent_t ev(EVREventType t);
 VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
 bool laser_works() {
@@ -218,6 +237,46 @@ void laser() {
     }
     if (best && std::fabs(bx - g_world.x) + std::fabs(by - g_world.y) > 0.5f) send(best, mouse(VREvent_MouseMove, g_world.x = bx, g_world.y = by, 0));
 }
+void keyboard_visible(int i, bool on) {
+    g_kb.visible[i] = on;
+    Place &p = g_place[KB + i];
+    p.shown = p.takes_mouse = on, p.at = g_kb.at;
+    g_width[KB + i] = 0.8f;
+    g_scale[KB + i] = {{1000, 400}};
+    g_ov[KB + i].key = KB_KEYS[i];
+}
+void keyboard_event(const std::string &queue, VREvent_t e) {
+    if (queue != "window") g_global.push_back(e);
+    if (queue != "global")
+        for (auto &q : g_ov)
+            if (q.second.key == "framecord.window") q.second.events.push_back(e);
+}
+VREvent_t keyboard_ev(EVREventType t, uint64_t user, const std::string &hex = "") {
+    VREvent_t e = ev(t);
+    memset(&e.data, 0, sizeof(VREvent_Keyboard_t));
+    e.data.keyboard.uUserValue = user;
+    for (size_t i = 0; i < 7 && i * 2 + 1 < hex.size(); i++) e.data.keyboard.cNewInput[i] = (char)std::stoi(hex.substr(i * 2, 2), nullptr, 16);
+    return e;
+}
+// A call that asks for a keyboard. overlay: ShowKeyboardForOverlay.
+EVROverlayError keyboard_asked(bool overlay, uint64_t user) {
+    const std::string &m = g_kb.mode;
+    g_kb.user = user;
+    if (m == "busy" || (!overlay && m == "error")) return VROverlayError_KeyboardAlreadyInUse;
+    if (overlay ? m == "overlay" || m == "error" : m == "plain") {
+        keyboard_visible(KB_STEAM, true);
+        g_global.push_back(ev(VREvent_KeyboardOpened_Global));
+    } else if (!overlay && m == "stuck") {
+        keyboard_visible(KB_STEAM, true);
+    } else if (!overlay && m == "replaced") {
+        g_global.push_back(ev(VREvent_KeyboardOpened_Global));
+        keyboard_event("global", keyboard_ev(VREvent_KeyboardClosed, user));
+        keyboard_visible(KB_OTHER, true);
+    }
+    laser();
+    return VROverlayError_None;
+}
+
 void press(int s, bool down) {
     if (down && s != g_world.laser && laser_works()) {
         g_world.laser = s;
@@ -278,6 +337,19 @@ bool world_line(const std::string &line) {
             const Mat tip = turned(x, y, z, std::atan2(-dx, -dz) * 57.29578f, std::atan2(dy, std::hypot(dx, dz)) * 57.29578f);
             g_world.dev[d] = tip * inv(TIP);
         }
+        return laser(), true;
+    }
+    if (c == "kb") return is >> g_kb.mode, true;
+    if (c == "kbchar" && is >> a) {
+        std::string hex, who;
+        is >> hex >> who;
+        return keyboard_event(a, keyboard_ev(VREvent_KeyboardCharInput, who == "foreign" ? 7 : g_kb.user, hex)), true;
+    }
+    if ((c == "kbdone" || c == "kbclosed") && is >> a)
+        return keyboard_event(a, keyboard_ev(c == "kbdone" ? VREvent_KeyboardDone : VREvent_KeyboardClosed, g_kb.user)), true;
+    if (c == "kbshow") return keyboard_visible(KB_STEAM, true), laser(), true;
+    if (c == "kbgone") {
+        for (int i = 0; i < 4; i++) keyboard_visible(i, false);
         return laser(), true;
     }
     int v = 0;
@@ -788,10 +860,48 @@ public:
         if (h == g_fc_bar) g_bar_visible = false;
         return VROverlayError_None;
     }
-    bool IsOverlayVisible(VROverlayHandle_t h) override { return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible); }
+    bool IsOverlayVisible(VROverlayHandle_t h) override {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        if (h >= KB && h < KB + 4) return g_kb.visible[h - KB];
+        return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible);
+    }
+    EVROverlayError FindOverlay(const char *key, VROverlayHandle_t *h) override {
+        for (int i = 0; i < 4; i++)
+            if (!strcmp(key, KB_KEYS[i])) return *h = KB + i, VROverlayError_None;
+        return VROverlayError_UnknownOverlay;
+    }
+    void SetKeyboardTransformAbsolute(ETrackingUniverseOrigin o, const HmdMatrix34_t *m) override {
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        rec("SetKeyboardTransformAbsolute origin=%d m=%s", (int)o, mat_str(*m).c_str());
+        memcpy(g_kb.at.m, m->m, sizeof m->m);
+        for (int i = 0; i < 4; i++)
+            if (g_kb.visible[i]) keyboard_visible(i, true);
+        if (world_mode()) laser();
+    }
+    EVROverlayError ShowKeyboard(EGamepadTextInputMode mode, EGamepadTextInputLineMode line, uint32_t flags, const char *desc, uint32_t max,
+                                 const char *text, uint64_t uv) override {
+        rec("ShowKeyboard mode=%d line=%d flags=%u desc=%s max=%u text=%s uv=%llu", (int)mode, (int)line, flags, desc ? desc : "", max,
+            text ? text : "", (unsigned long long)uv);
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        return world_mode() ? keyboard_asked(false, uv) : VROverlayError_None;
+    }
     bool IsDashboardVisible() override { return g_fc_visible; }
     bool ComputeOverlayIntersection(VROverlayHandle_t h, const VROverlayIntersectionParams_t *p, VROverlayIntersectionResults_t *r) override {
         *r = {};
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        if (h >= KB && h < KB + 4) {
+            if (!g_kb.visible[h - KB]) return false;
+            const Mat back = inv(g_kb.at);
+            float o[3], d[3];
+            for (int i = 0; i < 3; i++) {
+                o[i] = back.m[i][3], d[i] = 0;
+                for (int j = 0; j < 3; j++) o[i] += back.m[i][j] * p->vSource.v[j], d[i] += back.m[i][j] * p->vDirection.v[j];
+            }
+            if (d[2] > -0.01f) return false;
+            const float t = -o[2] / d[2], x = o[0] + d[0] * t, y = o[1] + d[1] * t;
+            r->fDistance = t;
+            return t > 0 && std::fabs(x) <= 0.4f && std::fabs(y) <= 0.16f;
+        }
         r->fDistance = 1;
         return h == g_panel && g_aim[p->vSource.v[0] > 0.8f];  // the right hand is at x 1.1, the left one at 0.5
     }
@@ -827,7 +937,10 @@ public:
                                            uint32_t flags, const char *desc, uint32_t max, const char *text, uint64_t uv) override {
         rec("ShowKeyboardForOverlay handle=%llu mode=%d line=%d flags=%u desc=%s max=%u text=%s uv=%llu", (unsigned long long)h, (int)mode, (int)line,
             flags, desc ? desc : "", max, text ? text : "", (unsigned long long)uv);
-        if (getenv("OPENVR_MOCK_EVENTS")) return VROverlayError_None;  // events mode: only what the script sends
+        if (getenv("OPENVR_MOCK_EVENTS")) {  // events mode: only what the script sends
+            std::lock_guard<std::recursive_mutex> l(g_mu);
+            return world_mode() && uv ? keyboard_asked(true, uv) : VROverlayError_None;
+        }
         std::lock_guard<std::recursive_mutex> l(g_mu);
         auto &q = g_ov[h].events;
         q.push_back(chr("h"));
@@ -836,7 +949,16 @@ public:
         q.push_back(ev(VREvent_OverlayHidden));
         return VROverlayError_None;
     }
-    void HideKeyboard() override { rec("HideKeyboard"); }
+    void HideKeyboard() override {
+        rec("HideKeyboard");
+        std::lock_guard<std::recursive_mutex> l(g_mu);
+        for (int i = 0; i < 4; i++)
+            if (g_kb.visible[i]) {
+                keyboard_visible(i, false);
+                keyboard_event("global", keyboard_ev(VREvent_KeyboardClosed, g_kb.user));
+            }
+        if (world_mode()) laser();
+    }
 };
 
 FakeCompositor g_comp;

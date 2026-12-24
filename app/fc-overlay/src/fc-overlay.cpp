@@ -12,7 +12,8 @@
 // Next to the tab in SteamVR's menu there are:
 //   keyboard   Electron says an editable element has focus -> ShowKeyboardForOverlay (not modal, so the
 //              panel stays usable); KeyboardCharInput / Done / Closed go back as JSON lines. The overlay
-//              also has the control bar keyboard button (VROverlayFlags_EnableControlBarKeyboard).
+//              also has the control bar keyboard button (VROverlayFlags_EnableControlBarKeyboard). A field of the floating
+//              window asks with "win":1 (keyboard.hpp).
 //   call bar   buttons under the tab (640x96, strip.hpp): Mute, Deafen, Leave call, Restart, Pop out.
 //              State comes from Electron, clicks go back to it. Restart: Electron should answer "restart_ack"
 //              within the timeout (default 5 s); if it does not (hung renderer or main), the helper itself
@@ -296,16 +297,6 @@ std::vector<uint8_t> make_thumbnail() {
 
 // ---- small helpers for the keyboard, the call bar and the restart ---------------------------------------
 
-std::string hex_encode(const unsigned char *p, size_t n) {
-    static const char *d = "0123456789abcdef";
-    std::string o;
-    for (size_t i = 0; i < n; i++) {
-        o += d[p[i] >> 4];
-        o += d[p[i] & 15];
-    }
-    return o;
-}
-
 // Starts the launcher fully detached (double fork + setsid, stdio on /dev/null) so that it survives
 // us and is not our child. The launcher stops the running instance (that is us and Electron) and
 // starts a new one. Returns false if the launcher is not executable or fork failed.
@@ -445,7 +436,9 @@ int main(int argc, char **argv) {
     long restart_timeout_ms = 5000;
     float bar_gap_m = 0.14f;  // below the dashboard's own control bar
     bool want_bar = true;
-    uint32_t kbd_flags = 0;  // EKeyboardFlags; Modal stays off so the panel remains usable
+    // Minimal: each key is sent as it is pressed. Without it SteamVR collects the text for GetKeyboardText, which we never
+    // ask for. Modal stays off so the panel remains usable.
+    uint32_t kbd_flags = vr::KeyboardFlag_Minimal | vr::KeyboardFlag_ShowArrowKeys;
     const char *home = getenv("HOME"), *config = getenv("XDG_CONFIG_HOME");
     if (home) launcher = std::string(home) + "/.local/bin/frame-cord";
     if ((config && *config) || home) win.state = (config && *config ? config : std::string(home) + "/.config") + "/frame-cord/overlay-window.conf";
@@ -606,7 +599,8 @@ int main(int argc, char **argv) {
     std::vector<double> set_ms, up_ms;
     auto last_visible_check = Clock::now();
 
-    sock.send_line("{\"t\":\"hello\",\"pid\":%d,\"w\":%u,\"h\":%u,\"dashboard\":%llu,\"bar\":%d,\"v\":2,\"window\":%d,\"wrist\":%d}", (int)getpid(), W, H, (unsigned long long)dash,
+    // "kbd": 1 says that "kbd" lines with "win" are understood
+    sock.send_line("{\"t\":\"hello\",\"pid\":%d,\"w\":%u,\"h\":%u,\"dashboard\":%llu,\"bar\":%d,\"v\":2,\"window\":%d,\"wrist\":%d,\"kbd\":1}", (int)getpid(), W, H, (unsigned long long)dash,
                    bar.ok ? 1 : 0, floating.has_window() ? 1 : 0, floating.has_wrist() ? 1 : 0);
 
     // Returns false when the bar can't sit under the dashboard; then it stays hidden. It must
@@ -657,6 +651,9 @@ int main(int argc, char **argv) {
 
     bool quit = false;
     auto handle_event = [&](const vr::VREvent_t &e) {
+        // While the window has a keyboard, one that shows up here is that one too, and must not be forwarded twice
+        const bool windows_keyboard = floating.keyboard_active();
+        if (windows_keyboard) floating.keyboard_event(e, WinKeyboard::TAB);
         switch (e.eventType) {
             // OpenVR has the origin at the bottom left
             case vr::VREvent_MouseMove: page.move(e.data.mouse.x, (float)H - e.data.mouse.y); break;
@@ -675,20 +672,20 @@ int main(int argc, char **argv) {
                 logf("ImageFailed");
                 break;
             case vr::VREvent_KeyboardCharInput: {
-                // up to 7 bytes of UTF-8 (the field has 8), forwarded as hex so that no escaping is needed
-                size_t n = 0;
-                while (n < sizeof e.data.keyboard.cNewInput && e.data.keyboard.cNewInput[n]) n++;
-                if (n == 0) break;
-                if (g_debug) logf("KeyboardCharInput %zu bytes", n);
-                std::string hex = hex_encode(reinterpret_cast<const unsigned char *>(e.data.keyboard.cNewInput), n);
-                sock.send_line("{\"t\":\"key\",\"h\":\"%s\"}", hex.c_str());
+                if (windows_keyboard) break;
+                const std::string line = key_line(keyboard_data(e));
+                if (line.empty()) break;
+                if (g_debug) logf("KeyboardCharInput");
+                sock.send_line("%s", line.c_str());
                 break;
             }
             case vr::VREvent_KeyboardDone:
+                if (windows_keyboard) break;
                 logf("KeyboardDone");
                 sock.send_line("{\"t\":\"kbd_done\"}");
                 break;
             case vr::VREvent_KeyboardClosed:
+                if (windows_keyboard) break;
                 kbd_open = false;
                 logf("KeyboardClosed");
                 sock.send_line("{\"t\":\"kbd_closed\"}");
@@ -739,17 +736,15 @@ int main(int argc, char **argv) {
             logf("quit requested by Electron");
             g_stop = 1;
         } else if (t == "kbd") {
-            long show = 0, multi = 0, maxc = 0;
+            long show = 0, multi = 0, maxc = 0, win_kbd = 0;
             jint(line, "show", show);
+            jint(line, "win", win_kbd);
+            // one keyboard at a time: whatever is asked for now, the window's ends unless it is for the window again
+            if (!show || !win_kbd) floating.close_keyboard(show ? "the menu tab wants it" : "no field any more", false);
             if (!show) {
                 if (kbd_open) ov->HideKeyboard();
                 kbd_open = false;
                 logf("keyboard hidden");
-                return;
-            }
-            if (!tab) {  // the page can focus a text box by itself, also while a game runs
-                logf("keyboard not shown: the dashboard tab is hidden");
-                sock.send_line("{\"t\":\"kbd_closed\"}");
                 return;
             }
             jint(line, "multi", multi);
@@ -757,6 +752,16 @@ int main(int argc, char **argv) {
             std::string desc;
             jstr(line, "desc", desc);
             if (maxc <= 0 || maxc > 100000) maxc = 2000;
+            if (win_kbd) {
+                if (kbd_open) ov->HideKeyboard(), kbd_open = false;
+                floating.keyboard(desc, kbd_flags);
+                return;
+            }
+            if (!tab) {  // the page can focus a text box by itself, also while a game runs
+                logf("keyboard not shown: the dashboard tab is hidden");
+                sock.send_line("{\"t\":\"kbd_closed\"}");
+                return;
+            }
             vr::EVROverlayError ke = ov->ShowKeyboardForOverlay(dash, vr::k_EGamepadTextInputModeNormal,
                                                                 (vr::EGamepadTextInputLineMode)(multi ? 1 : vr::k_EGamepadTextInputLineModeSingleLine), kbd_flags,
                                                                 desc.c_str(), (uint32_t)maxc, "", 0);
@@ -951,6 +956,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (kbd_open) ov->HideKeyboard();
+    kbd_open = false;  // lines are still read while SteamVR ends, and nothing may be called after VR_Shutdown
     ov->HideOverlay(dash);
     if (bar.made) ov->HideOverlay(bar.handle);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
