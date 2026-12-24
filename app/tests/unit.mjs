@@ -801,6 +801,7 @@ test("ffmpeg gets none of Steam's library paths: probe and stream work with a li
         await until(() => target.sent.some(m => m.ch === "FC_HWENC_ENDED"), 30000, "ended");
         eq(target.sent.filter(m => m.ch === "FC_HWENC_AU").length, 60, "AUs");
         eq(process.env.LD_LIBRARY_PATH, dir, "our own environment stays as it is");
+        eq(c.systemEnv({ LD_LIBRARY_PATH: "x", LD_PRELOAD: "y", HOME: "/h" }), { HOME: "/h" }, "both are gone, the rest stays");
     } finally {
         for (const k of ["LD_LIBRARY_PATH", "LD_PRELOAD"]) if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k];
     }

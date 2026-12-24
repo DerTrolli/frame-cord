@@ -81,7 +81,7 @@ The owner does this after the release, in this order. One step at a time; stop a
 grep -E 'streaming with the hardware encoder|hw-encode unavailable|retrying with CPU scaling|falling back to software' ~/.local/share/frame-cord/app.log
 ```
 
-**Start Frame Cord from Steam for this**, not over SSH: Steam passes on its own library paths, and that alone kept the encoder from starting on Dec 24. `launcher.log` then says `started by Steam: left its library paths out` (launcher v7).
+**Start Frame Cord from Steam for this**, not over SSH: Steam passes on its own library paths, and that alone kept the encoder from starting on Dec 24. The launcher with the fix (v7) arrives during one start and is used from the next: start Frame Cord, wait a minute, close it, start it again. `launcher.log` must then say `started by Steam: left its library paths out`. Without that line the old launcher is still running, and the encoder result says nothing about the fix.
 
 Good: only `streaming with the hardware encoder`. Any other line means the new hardware path did not work, even if the stream looked fine.
 
