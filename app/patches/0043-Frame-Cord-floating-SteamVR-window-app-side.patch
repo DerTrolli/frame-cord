@@ -14,7 +14,7 @@ mock of SteamVR, not tried in a headset.
 ---
  src/main/frame.ts                             |  24 --
  src/main/frameOverlay.ts                      | 347 ++++++++++++++----
- src/main/frameOverlayCore.ts                  | 153 +++++++-
+ src/main/frameOverlayCore.ts                  | 151 +++++++-
  src/main/frameOverlayGuard.ts                 |  94 +++++
  src/main/frameRestart.ts                      |   8 +-
  src/main/frameWindow.ts                       | 131 +++++++
@@ -30,7 +30,7 @@ mock of SteamVR, not tried in a headset.
  src/renderer/index.ts                         |   1 +
  src/shared/IpcEvents.ts                       |   6 +
  src/shared/settings.d.ts                      |   6 +
- 18 files changed, 1121 insertions(+), 156 deletions(-)
+ 18 files changed, 1120 insertions(+), 155 deletions(-)
  create mode 100644 src/main/frameOverlayGuard.ts
  create mode 100644 src/main/frameWindow.ts
  create mode 100644 src/renderer/components/settings/FrameWindow.tsx
@@ -676,7 +676,7 @@ index 30d03c1..3fe4493 100644
 -    }
 -}
 diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
-index 6a49fab..8a86b07 100644
+index 6a49fab..559e2dc 100644
 --- a/src/main/frameOverlayCore.ts
 +++ b/src/main/frameOverlayCore.ts
 @@ -4,10 +4,10 @@
@@ -890,15 +890,6 @@ index 6a49fab..8a86b07 100644
  export type KeyOp =
      | { kind: "text"; text: string }
      | { kind: "key"; key: "Backspace" | "Enter" | "Tab" | "Left" | "Right" | "Up" | "Down" | "Delete" };
-@@ -343,7 +466,7 @@ export function keyOps(text: string): KeyOp[] {
-         if (run) out.push({ kind: "text", text: run });
-         run = "";
-     };
--    for (let i = 0; i < text.length;) {
-+    for (let i = 0; i < text.length; ) {
-         if (text[i] === "\x1b") {
-             const seq = Object.keys(ARROWS).find(k => text.startsWith(k, i));
-             if (seq) {
 diff --git a/src/main/frameOverlayGuard.ts b/src/main/frameOverlayGuard.ts
 new file mode 100644
 index 0000000..66f222d
