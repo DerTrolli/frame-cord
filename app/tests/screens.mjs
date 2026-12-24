@@ -45,6 +45,8 @@ function preload({ frame, stored }) {
     if (stored) localStorage.setItem("VesktopState", JSON.stringify(stored));
     else localStorage.removeItem("VesktopState");
     window.saved = [];
+    // Chromium's own screen capture, which the page's patches wrap
+    navigator.mediaDevices.getDisplayMedia = () => new Promise((answer, refuse) => Object.assign(window, { answer, refuse }));
     const thumbnail = () => {
         const c = document.createElement("canvas");
         c.width = 480; c.height = 270;
@@ -102,6 +104,8 @@ async function open({ frame = true, stored, width = 760, height = 900 } = {}) {
         eq(errors, [], "no page errors");
         await context.close();
     };
+    page.said = [];
+    page.on("console", m => page.said.push(m.text()));
     return page;
 }
 const picture = async (page, name) => {
@@ -168,6 +172,29 @@ test("settings on the Frame: the keyboard in the window is Steam's unless one of
     await page.done();
 });
 
+test("settings on the Frame: with the window running, buttons show and unlock it or put it back", async () => {
+    const page = await open({ frame: true });
+    await page.evaluate(() => window.t.show("settings"));
+    assert(!(await texts(page, "button")).includes("Show window"), "not while the window is off");
+    for (const tab of [false, true]) {
+        await page.evaluate(tab => {
+            const native = window.VesktopNative;
+            window.asked = [];
+            const get = async () => ({ available: true, running: true, tab, env: null, trouble: null, layout: "en" });
+            window.VesktopNative = { ...native, frame: native.frame, frameWindow: { get, action: async what => window.asked.push(what) } };
+            window.t.show("power");
+            window.t.show("settings");
+        }, tab);
+        await page.getByRole("button", { name: "Show window" }).click();
+        await page.getByRole("button", { name: "Put window back" }).click();
+        eq(await page.evaluate(() => window.asked), ["show", "put_back"], "asked");
+        const text = await page.evaluate(() => document.body.textContent);
+        eq(text.includes("Frame Cord tab"), tab, "the tab is only named when there is one");
+    }
+    await picture(page, "settings-window-buttons");
+    await page.done();
+});
+
 test("settings on the Frame: only what works there, in five groups", async () => {
     const page = await open({ height: 1100 });
     await page.evaluate(() => window.t.show("settings"));
@@ -215,6 +242,142 @@ test("settings off the Frame: Vesktop's sections, without the Frame's power one"
     const groups = await texts(page, ".vcd-settings-category-title");
     for (const g of ["Discord Branch", "User Interface", "Behaviour", "Notifications", "Miscellaneous"]) assert(groups.includes(g), g);
     assert(!groups.includes("Frame Cord · Power") && !groups.includes("While you play"), "no Frame groups: " + groups);
+    await page.done();
+});
+
+test("on the Frame one Go Live at a time: more presses open nothing, and after closing it can be asked again", async () => {
+    const page = await open();
+    const press = () => page.evaluate(() => {
+        window.asked ??= [];
+        const n = window.asked.push("open") - 1;
+        navigator.mediaDevices.getDisplayMedia({ video: true }).then(
+            () => (window.asked[n] = "stream"),
+            e => (window.asked[n] = e.name ?? String(e)));
+    });
+    // the camera feed never gets ready: the dialog must not wait for it
+    await page.evaluate(() => {
+        const native = window.VesktopNative;
+        window.VesktopNative = { frame: native.frame, virtmic: native.virtmic, frameEncoder: native.frameEncoder,
+            frameCamera: { ensure: () => new Promise(() => {}), release: async () => {} } };
+        window.t.show("nothing");
+    });
+    for (let i = 0; i < 3; i++) await press();
+    await page.waitForSelector(".vcd-screen-picker-screen-grid", { timeout: 3000 });
+    eq(await page.$$eval(".vc-modal", all => all.length), 1, "one dialog");
+    eq(await page.evaluate(() => window.asked), ["open", "NotAllowedError", "NotAllowedError"], "the others are refused at once");
+    eq(await texts(page, ".vcd-screen-picker-no-picture"), ["Loading preview…"], "the picture is still to come");
+    await picture(page, "picker-loading");
+    await page.locator(".vc-modal footer button", { hasText: "Cancel" }).click();
+    await page.waitForFunction(() => window.asked[0] !== "open");
+    await press();
+    await page.waitForFunction(() => document.querySelector(".vcd-screen-picker-screen-grid"));
+    eq(await page.evaluate(() => window.asked[3]), "open", "asked again after closing");
+    await page.done();
+});
+
+const COVER = "#frame-cord-go-live-cover";
+const coverText = page => page.$eval(COVER, c => c.querySelector("p").textContent).catch(() => null);
+
+test("the cover while Go Live starts takes clicks, Enter and Space, lets other keys through, and is above everything", async () => {
+    const page = await open();
+    await page.evaluate(() => {
+        document.body.insertAdjacentHTML("beforeend", `<div style="position:fixed;inset:0;z-index:2147483647"><button>Share Your Screen</button></div>`);
+        const b = document.querySelector("button");
+        window.presses = 0;
+        window.keys = [];
+        b.onclick = () => window.presses++;
+        b.onkeydown = e => window.keys.push(e.key);
+        b.focus();
+        window.t.cover.coverGoLive("Starting the headset camera");
+    });
+    const at = await page.$eval("button", b => { const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
+    const pressAll = async () => {
+        for (const key of ["Enter", "Space", "m"]) await page.keyboard.press(key);
+        for (let i = 0; i < 3; i++) await page.mouse.click(...at);
+        return page.evaluate(() => [window.presses, window.keys.splice(0)]);
+    };
+    eq(await pressAll(), [0, ["m"]], "nothing presses the button again, push to talk and shortcuts work");
+    eq(await coverText(page), "Starting the headset camera", "it says what is happening");
+    eq(await page.$eval(COVER, c => c.getAttribute("role")), "status", "read out as a status");
+    await page.waitForTimeout(400);
+    eq(await page.$eval(COVER, c => getComputedStyle(c).opacity), "1", "visible");
+    await page.evaluate(() => window.t.cover.coverGoLive("Starting the video encoder"));
+    eq([await coverText(page), await page.$$eval(COVER, all => all.length)], ["Starting the video encoder", 1], "a new text, not a second cover");
+    await page.evaluate(() => window.t.cover.uncoverGoLive("live"));
+    eq(await page.$$eval(COVER, all => all.length), 0, "gone");
+    await page.focus("button");
+    eq(await pressAll(), [5, ["Enter", " ", "m"]], "and everything works again");
+    await page.done();
+});
+
+test("the cover never stays: without news it goes by itself", async () => {
+    const page = await open();
+    await page.clock.install();
+    await page.evaluate(() => window.t.cover.coverGoLive("Starting the video encoder"));
+    await page.clock.runFor(19_000);
+    await page.evaluate(() => window.t.cover.coverGoLive("1080p gave no picture, trying 720p"));
+    await page.clock.runFor(19_000);
+    eq(await coverText(page), "1080p gave no picture, trying 720p", "each step has its own time");
+    await page.clock.runFor(1500);
+    eq(await coverText(page), null, "gone");
+    await page.done();
+});
+
+test("Go Live from press to picture: dialog, cover with its steps, and off once Discord has the stream", async () => {
+    const page = await open();
+    await page.evaluate(() => {
+        const native = window.VesktopNative;
+        window.VesktopNative = { frame: native.frame, virtmic: { ...native.virtmic, unmute() {}, stop: async () => {} }, frameEncoder: native.frameEncoder,
+            frameCamera: { ensure: () => new Promise(r => (window.cameraUp = r)), release: async () => {} } };
+        window.t.show("nothing");
+        const picture = document.createElement("canvas");
+        picture.getContext("2d");
+        // no headset camera is found: the capture of the desktop takes over
+        navigator.mediaDevices.enumerateDevices = async () => [];
+        window.desktop = () => window.answer(picture.captureStream(1));
+        navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => (window.got = "stream"), e => (window.got = String(e)));
+    });
+    await page.waitForSelector(".vcd-screen-picker-screen-grid");
+    eq(await coverText(page), null, "nothing covers the dialog");
+    await page.locator('input[value="framecord:headset"]').dispatchEvent("change");
+    await page.locator(".vc-modal footer button", { hasText: "Go Live" }).click();
+    await page.waitForFunction(id => document.querySelector(id + " p")?.textContent === "Starting the headset camera", COVER);
+    await page.waitForTimeout(400);
+    await picture(page, "go-live-cover");
+    await page.evaluate(() => window.cameraUp());
+    await page.waitForFunction(() => window.answer);
+    await page.evaluate(() => window.desktop());
+    await page.waitForFunction(() => window.got);
+    eq([await page.evaluate(() => window.got), await coverText(page)], ["stream", "Sending the picture to Discord"], "captured, not sent yet");
+    const update = key => page.evaluate(streamKey => window.t.FluxDispatcher.dispatch({ type: "STREAM_UPDATE", streamKey }), key);
+    await update("call:1:2");
+    eq(await coverText(page), "Sending the picture to Discord", "somebody else's stream does not count");
+    await update("call:1:1");
+    eq(await coverText(page), null, "live");
+    await page.done();
+});
+
+test("Go Live cancelled or failed: the cover goes with it", async () => {
+    const page = await open();
+    const ask = () => page.evaluate(() => {
+        window.got = null;
+        navigator.mediaDevices.enumerateDevices = async () => [];
+        navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => (window.got = "stream"), e => (window.got = String(e)));
+    });
+    await page.evaluate(() => window.t.show("nothing"));
+    await ask();
+    await page.locator(".vc-modal footer button", { hasText: "Cancel" }).click();
+    await page.waitForFunction(() => window.got);
+    eq([await page.evaluate(() => window.got), await coverText(page)], ["Aborted", null], "cancelled");
+    assert(page.said.some(l => l.startsWith("[FrameCord] go-live cancelled ")), "and in the log: " + page.said.join("|"));
+    await page.evaluate(() => window.t.show("nothing"));  // the stand-in keeps a closed dialog
+    await ask();
+    await page.locator('input[value="framecord:headset"]').dispatchEvent("change");
+    await page.locator(".vc-modal footer button", { hasText: "Go Live" }).click();
+    await page.waitForFunction(() => window.refuse);
+    await page.evaluate(() => window.refuse(new Error("no capture")));
+    await page.waitForFunction(() => window.got);
+    eq([await page.evaluate(() => window.got), await coverText(page)], ["Error: no capture", null], "failed");
     await page.done();
 });
 
@@ -298,7 +461,7 @@ test("picker: no 1080p for the desktop window, and none after it failed in this 
     await again.done();
 });
 
-test("the sending limit follows the hardware encoder's picture, not the 128x72 stand-in track", async () => {
+test("the sending limit follows the hardware encoder's picture, not the small stand-in track", async () => {
     const page = await open();
     const limits = await page.evaluate(async () => {
         const all = [];
@@ -318,6 +481,142 @@ test("the sending limit follows the hardware encoder's picture, not the 128x72 s
     });
     // encoder rates: 2.5, 4.42 and 4.98 Mbit/s
     eq(limits, [3500000, 5308416, 5971968], "720p30, 720p60, 1080p30");
+    await page.done();
+});
+
+/**
+ * A running headset stream as Discord's web engine holds it: the real hwStream.ts behind a connection
+ * that records the limits it is given. Every encoder run of the stand-in gives one unit at once.
+ */
+const running = (page, height = 720) => page.evaluate(async height => {
+    const t = (window.live = { starts: [], limits: [], dispatched: [], toasts: [], fails: () => false });
+    let onUnit;
+    Object.assign(window.VesktopNative.frameEncoder, {
+        start: async o => {
+            t.starts.push([o.width, o.height, o.fps]);
+            setTimeout(() => (t.fails(o) ? t.ended(1, "no") : onUnit(new Uint8Array(8), true, o.take || 0)), 20);
+            return true;
+        },
+        stop: async () => {},
+        onFrames: (id, unit, ended) => ((onUnit = unit), (t.ended = ended), () => {})
+    });
+    window.Vencord.Webpack = { Common: { UserStore: { getCurrentUser: () => ({ premiumType: 2 }) }, showToast: o => t.toasts.push(o.text) } };
+    Object.assign(window.t.sources.hd, { hardware: true, live: height === 1080, failed: false });
+    window.t.State.store.screenshareQuality = { resolution: String(height), frameRate: "30" };
+    const stream = await window.t.hw.startHardwareStream({ width: (height * 16) / 9, height, fps: 30, cameraDeviceId: "x", confirmTimeoutMs: 60000, changeDelayMs: 100, find: async () => null });
+    const conn = {
+        streamUserId: "1", userId: "1", videoStreamParameters: [{ quality: 100 }],
+        videoQualityManager: { setGoliveQuality: q => t.limits.push([q.bitrateMax, q.encode.framerate]) },
+        input: { getVideoStream: () => stream, getVideoStreamId: () => "s" },
+        updateVideoQuality() {}, handleVideo() {}
+    };
+    t.ask = (resolution, frameRate) => window.VesktopPatchGlobals.updateOngoingStream({ eachConnection: f => f(conn) }, { quality: { resolution, frameRate } });
+    t.stored = () => window.t.State.store.screenshareQuality;
+    window.t.FluxDispatcher.subscribe("STREAM_UPDATE_SETTINGS", e => t.dispatched.push([e.resolution, e.frameRate]));
+    const track = stream.getVideoTracks()[0];
+    t.limited = [];
+    track.applyConstraints = async c => void t.limited.push(c);
+    // what Discord calls again whenever something about the stream changes, a mute too
+    t.again = () => window.VesktopPatchGlobals.applyStreamQuality(conn, track);
+}, height);
+const state = page => page.evaluate(() => ({ starts: window.live.starts, limits: window.live.limits, stored: window.live.stored(), toasts: window.live.toasts }));
+
+test("stream menu: a new quality restarts the encoder, and Discord's limits follow it", async () => {
+    const page = await open();
+    await running(page);
+    await page.evaluate(() => window.live.ask(720, 30));
+    eq((await state(page)).starts.length, 1, "the same again: no restart");
+    await page.evaluate(() => (window.live.limits.length = 0, window.live.ask(720, 60)));
+    eq((await state(page)).limits, [], "not before the encoder has it");
+    await page.waitForFunction(() => window.live.limits.length === 1);
+    eq((await state(page)).starts, [[1280, 720, 30], [1280, 720, 60]], "restarted");
+    eq((await state(page)).limits, [[5308416, 60]], "720p60");
+    await page.done();
+});
+
+// The log of Dec 24: "Applied stream quality" came 0.2 s after each Mute and Full mute
+test("a mute during the stream: Discord applies the quality again, the encoder runs on; its stand-in is never limited", async () => {
+    const page = await open();
+    await running(page);
+    await page.evaluate(() => { for (let i = 0; i < 8; i++) window.live.again(); });
+    await page.waitForTimeout(400);  // longer than changes are collected here
+    eq((await state(page)).starts.length, 1, "no restart");
+    eq((await state(page)).limits, Array(8).fill([3500000, 30]), "the same limits");
+    await page.evaluate(() => (window.live.limits.length = 0, window.live.ask(720, 60)));
+    await page.waitForFunction(() => window.live.limits.length === 1);
+    eq(await page.evaluate(() => window.live.limited), [], "a limit on the stand-in would drop pictures");
+    await page.done();
+});
+
+test("stream menu: 1080p can be picked while streaming; 60 fps leaves it for 720p", async () => {
+    const page = await open();
+    await running(page);
+    await page.evaluate(() => window.live.ask(1080, 30));
+    await page.waitForFunction(() => window.live.limits.length === 1);
+    eq((await state(page)).starts.at(-1), [1920, 1080, 30], "1080p");
+    eq((await state(page)).limits, [[5971968, 30]], "and its limit");
+    await page.evaluate(() => window.live.ask(1080, 60));
+    await page.waitForFunction(() => window.live.limits.length === 2);
+    eq((await state(page)).starts.at(-1), [1280, 720, 60], "as in the Go Live dialog");
+    eq((await state(page)).stored, { resolution: "720", frameRate: "60" }, "stored as sent");
+    await page.done();
+});
+
+test("stream menu: Discord is told what is really sent, so that the next pick does not undo it", async () => {
+    const page = await open();
+    await running(page);
+    const told = () => page.evaluate(() => window.live.dispatched.splice(0));
+    const ask = async (height, fps, runs) => {
+        await page.evaluate(([h, f]) => window.live.ask(h, f), [height, fps]);
+        await page.waitForFunction(n => window.live.starts.length === n, runs);
+        return [await told(), (await state(page)).starts.at(-1).slice(1)];
+    };
+    eq(await ask(720, 60, 2), [[], [720, 60]], "nothing to correct");
+    await page.waitForFunction(() => window.live.limits.length === 1);
+    // the menu hands on both values: 1080p, and the 60 fps from before
+    eq(await ask(1080, 60, 3), [[[1080, 30]], [1080, 30]], "1080p runs at 30");
+    // picked while the encoder is still restarting: 60 fps leaves 1080p, as it does when 1080p runs
+    await page.evaluate(() => window.live.ask(1080, 60));
+    await page.waitForFunction(() => window.live.starts.length === 4);
+    eq([await told(), (await state(page)).starts.at(-1).slice(1)], [[[720, 60]], [720, 60]], "60 fps while it changes");
+    await page.waitForFunction(() => window.live.limits.length >= 2);
+    eq((await state(page)).toasts, [], "nothing was refused");
+    // not possible at all: say so, and the menu goes back
+    await page.evaluate(() => (window.t.sources.hd.failed = true, window.live.ask(1080, 60)));
+    eq(await told(), [[720, 60]], "back in the menu");
+    eq((await state(page)).toasts, ["1080p is not available. Staying at 720p."], "said");
+    eq((await state(page)).starts.length, 4, "no restart for nothing");
+    await page.done();
+});
+
+test("stream menu: 1080p without a picture goes back, is said, and the stored choice is what runs", async () => {
+    const page = await open();
+    await running(page);
+    await page.evaluate(() => (window.live.fails = o => o.height === 1080, window.live.ask(1080, 30)));
+    await page.waitForFunction(() => window.live.limits.length === 1);
+    const now = await state(page);
+    eq(now.starts.map(s => s[1]), [720, 1080, 720], "tried and back");
+    eq(now.stored, { resolution: "720", frameRate: "30" }, "stored");
+    eq(now.toasts, ["1080p at 30 fps did not work. Back to 720p at 30 fps."], "said");
+    eq(await page.evaluate(() => window.t.sources.hd.failed), true, "not offered again");
+    await page.evaluate(() => window.live.ask(1080, 30));
+    eq((await state(page)).starts.length, 3, "and not tried again");
+    await page.done();
+});
+
+test("picker: what it showed is what is handed on, also when 1080p becomes possible after its last drawing", async () => {
+    const page = await open({ height: 1000, stored: { screenshareQuality: { resolution: "1080", frameRate: "30" }, frameQuality720p30: true } });
+    await page.evaluate(list => {
+        window.t.sources.hd.hardware = false; // the encoder has not answered yet
+        window.t.show("nothing");
+        window.picked = window.t.openScreenSharePicker(eval(list)(), false);
+    }, `(${SOURCES})`);
+    await page.locator('input[value="framecord:headset"]').dispatchEvent("change");
+    await page.waitForSelector(".vcd-screen-picker-quality");
+    eq((await radios(page)).resolution, ["480p", "[720p]"], "shown");
+    await page.evaluate(() => (window.t.sources.hd.hardware = true));
+    await page.getByRole("button", { name: "Go Live" }).click();
+    eq(await page.evaluate(async () => (await window.picked).hd), false, "1080p was not on offer");
     await page.done();
 });
 

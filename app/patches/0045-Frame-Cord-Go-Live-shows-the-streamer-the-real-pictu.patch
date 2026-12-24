@@ -1,0 +1,894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:51:17 +0000
+Subject: [PATCH] Frame Cord: Go Live shows the streamer the real picture, its
+ dialog opens at once, and only once
+
+The streamer's own preview was the blank placeholder track: black by design with the hardware
+encoder. ffmpeg now writes a second, small picture (288x162 at 5 fps) from what goes into the
+encoder; it fills the placeholder once the swap works, and the worker never sends a placeholder
+to viewers. On the Frame the dialog no longer waits for the camera feed, and more presses while
+Go Live is being asked for are refused instead of opening more dialogs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameEncoder.ts                      |  59 +++++--
+ src/main/frameEncoderCore.ts                  |  60 +++++++-
+ src/preload/VesktopNative.ts                  |   6 +-
+ src/renderer/components/ScreenSharePicker.tsx |  31 +++-
+ src/renderer/components/screenSharePicker.css |   8 +
+ src/renderer/frame/headsetView.ts             | 145 ++++++++++++++----
+ src/renderer/frame/hwStream.ts                |  68 ++++++--
+ src/renderer/frame/oneAtATime.ts              |  28 ++++
+ src/renderer/patches/screenShareFixes.ts      |   5 +-
+ src/renderer/workers/vaapiH264.js             |  12 +-
+ src/shared/IpcEvents.ts                       |   1 +
+ src/shared/frameStreams.ts                    |  13 +-
+ 12 files changed, 359 insertions(+), 77 deletions(-)
+ create mode 100644 src/renderer/frame/oneAtATime.ts
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index e86deba..694dda8 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -23,6 +23,9 @@ import {
+     ffmpegCommand,
+     findHeadsetCameraDevice,
+     HwEncodeOptions,
++    PREVIEW_BYTES,
++    rawFrames,
++    splitNals,
+     streamBitrate,
+     systemEnv
+ } from "./frameEncoderCore";
+@@ -173,23 +176,46 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
+ 
+     const { cmd, args: spawnArgs } = ffmpegCommand(FFMPEG, args, canPdeathsig() ? SETPRIV : null);
+-    const proc = spawn(cmd, spawnArgs, { stdio: ["ignore", "pipe", "pipe"], detached: true, env: systemEnv() });
++    const proc = spawn(cmd, spawnArgs, {
++        stdio: ["ignore", "pipe", "pipe", o.preview ? "pipe" : "ignore"],
++        detached: true,
++        env: systemEnv()
++    });
+     const me = { proc, target };
+     current = me;
+     let units = 0;
+     let firstUnitAt = 0;
+     let lastUnitAt = 0;
++    let headerSaid = false;
+     const splitter = new AnnexBSplitter(au => {
+         units++;
++        if (!headerSaid && au.key) {
++            headerSaid = true;
++            // profile and level as viewers get them, and the whole header to check the crop with
++            const sps = splitNals(au.data).find(n => (n[0] & 0x1f) === 7);
++            console.log(`[FrameCord] hw-encode stream header ${sps ? Buffer.from(sps).toString("hex") : "missing"}`);
++        }
+         lastUnitAt = Date.now();
+         firstUnitAt ||= lastUnitAt;
+         if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId);
+     });
+     proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
++    const preview = proc.stdio[3] as NodeJS.ReadableStream | null;
++    if (preview) {
++        const frames = rawFrames(PREVIEW_BYTES, frame => {
++            if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_PREVIEW, frame, o.streamId);
++        });
++        preview.on("data", frames);
++        preview.on("error", e => console.log("[FrameCord] hw-encode preview pipe failed", String(e)));
++    }
+     // A GPU path that hangs without output: give up on it and use CPU scaling
++    let hung = false;
+     if (o.scaler === "vulkan" && !o.restarted) {
+         setTimeout(() => {
+-            if (current === me && units === 0) killGroup(proc, "SIGKILL");
++            if (current === me && units === 0) {
++                hung = true;
++                killGroup(proc, "SIGKILL");
++            }
+         }, watchdogMs());
+     }
+     // ffmpeg can stop delivering without exiting, and viewers would keep the frozen picture.
+@@ -203,11 +229,11 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     let silentAt: number | null = null;
+     /** the camera delivered while ffmpeg was quiet: what it had then, and until when it may go on */
+     let verdict: { units: number; at: number } | null = null;
+-    const replace = (used: boolean) => {
++    const replace = (used: boolean, preview = o.preview) => {
+         clearInterval(stallCheck);
+         current = null;
+         killGroup(proc, "SIGKILL");
+-        start(target, { ...o, restarted: true, spent: used });
++        start(target, { ...o, restarted: true, spent: used, preview });
+     };
+     /**
+      * The camera is back after a silence: a fresh ffmpeg, which does not count as the restart. The
+@@ -258,7 +284,8 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+                 return killGroup(proc, "SIGKILL");
+             }
+             console.log("[FrameCord] hw-encode restarting the encoder");
+-            replace(true);
++            // without the preview, in case it is what stopped the pictures
++            replace(true, false);
+         },
+         Math.min(500, stallMs() / 4)
+     );
+@@ -269,11 +296,20 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         clearInterval(stallCheck);
+         splitter.flush();
+         console.log(`[FrameCord] hw-encode stopped (exit ${code}, ${units} frames) ${errTail.trim()}`);
+-        // GPU scaling didn't work on this system: try again with CPU scaling
+-        if (current === me && units === 0 && o.scaler === "vulkan" && !o.restarted) {
+-            current = null;
+-            console.log("[FrameCord] hw-encode retrying with CPU scaling");
+-            return start(target, { ...o, scaler: "cpu" });
++        if (current === me && units === 0 && !o.restarted) {
++            // The preview must not cost the stream anything: an ffmpeg that fails with it is first
++            // tried without it. A hang is the GPU's known way of failing, and there is no time for both.
++            if (o.preview && !hung) {
++                current = null;
++                console.log("[FrameCord] hw-encode retrying without the own preview");
++                return start(target, { ...o, preview: false, previewDropped: true });
++            }
++            // GPU scaling didn't work on this system: try again with CPU scaling
++            if (o.scaler === "vulkan") {
++                current = null;
++                console.log("[FrameCord] hw-encode retrying with CPU scaling");
++                return start(target, { ...o, scaler: "cpu", preview: o.preview || o.previewDropped });
++            }
+         }
+         // an encoder replaced by a newer start() must not end the newer stream
+         if (current !== me) return;
+@@ -318,7 +354,8 @@ export function registerFrameEncoder() {
+             height: o.height,
+             fps: o.fps,
+             bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps),
+-            streamId: currentId
++            streamId: currentId,
++            preview: process.env.FRAME_CORD_HWENC_PREVIEW !== "0"
+         });
+         // asked at every sample: a retry with CPU scaling is a new process
+         startUsageLog(() => current?.proc.pid);
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index fff3da4..085f428 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -30,6 +30,30 @@ export interface HwEncodeOptions {
+     restarted?: boolean;
+     /** the one restart for a stalled encoder has been used */
+     spent?: boolean;
++    /** also write the streamer's own small picture to fd 3 */
++    preview?: boolean;
++    /** this process runs without the preview because one with it gave nothing */
++    previewDropped?: boolean;
++}
++
++/**
++ * The streamer's own picture: what goes into the encoder, small and at a low rate, as raw I420.
++ * The size is the page's placeholder track (hwStream.ts), which is what Discord shows the streamer.
++ */
++export const PREVIEW = { width: 288, height: 162, fps: 5 };
++export const PREVIEW_BYTES = PREVIEW.width * PREVIEW.height * 1.5;
++
++/** Cuts a raw video byte stream into its frames; only the newest of a chunk is of any use. */
++export function rawFrames(size: number, onFrame: (frame: Uint8Array) => void) {
++    let buf = new Uint8Array(0);
++    return (chunk: Uint8Array) => {
++        const merged = new Uint8Array(buf.length + chunk.length);
++        merged.set(buf);
++        merged.set(chunk, buf.length);
++        const whole = Math.floor(merged.length / size);
++        if (whole) onFrame(merged.slice((whole - 1) * size, whole * size));
++        buf = merged.slice(whole * size);
++    };
+ }
+ 
+ export interface AccessUnit {
+@@ -131,12 +155,17 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+     // "none": everything but grey got a wrong colour. The CPU scaler uses BT.601 unless told
+     // otherwise. Convert with BT.709 on both paths and say so in the stream header, so that
+     // viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
+-    const vf =
++    const scaled =
+         env.FRAME_CORD_HWENC_VF ||
+         (vulkan
+             ? `fps=${o.fps},hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
+-            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12`) +
+-            (padded ? `,pad=${pad.width}:${pad.height}` : "");
++            : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12`);
++    const padding = padded ? `pad=${pad.width}:${pad.height}` : "";
++    const vf = [scaled, padding].filter(Boolean).join(",");
++    // With the preview the chain splits after scaling, so the streamer sees what the encoder gets.
++    const graph =
++        `[0:v]${scaled},split=2[pic][small];[pic]${padding || "null"}[main];` +
++        `[small]fps=${PREVIEW.fps},scale=${PREVIEW.width}:${PREVIEW.height}:flags=fast_bilinear,format=yuv420p[preview]`;
+     return [
+         ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
+         "-hide_banner",
+@@ -147,9 +176,7 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         "-flags",
+         "low_delay",
+         ...input,
+-        "-an",
+-        "-vf",
+-        vf,
++        ...(o.preview ? ["-filter_complex", graph, "-map", "[main]"] : ["-an", "-vf", vf]),
+         "-c:v",
+         CODEC,
+         "-b:v",
+@@ -175,7 +202,26 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+                 : ":video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"),
+         "-f",
+         "h264",
+-        "pipe:1"
++        "pipe:1",
++        // The fifo muxer writes from its own thread and drops pictures when the pipe is full: the
++        // preview can never hold the encoder back.
++        ...(o.preview
++            ? [
++                  "-map",
++                  "[preview]",
++                  "-c:v",
++                  "rawvideo",
++                  "-f",
++                  "fifo",
++                  "-fifo_format",
++                  "rawvideo",
++                  "-queue_size",
++                  "2",
++                  "-drop_pkts_on_overflow",
++                  "1",
++                  "pipe:3"
++              ]
++            : [])
+     ];
+ }
+ 
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 4aba788..a660494 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -35,6 +35,7 @@ const frameStreams = new StreamRouter(router => {
+     ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean, id?: string) =>
+         router.unit(data, key, id)
+     );
++    ipcRenderer.on(IpcEvents.FRAME_HWENC_PREVIEW, (_, frame: Uint8Array, id?: string) => router.preview(frame, id));
+     ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string, id?: string) =>
+         router.ended(code, log, id)
+     );
+@@ -162,8 +163,9 @@ export const VesktopNative = {
+         onFrames: (
+             streamId: string,
+             onUnit: (data: Uint8Array, key: boolean) => void,
+-            onEnded: (code: number | null, log: string) => void
+-        ) => frameStreams.add(streamId, onUnit, onEnded)
++            onEnded: (code: number | null, log: string) => void,
++            onPreview?: (frame: Uint8Array) => void
++        ) => frameStreams.add(streamId, onUnit, onEnded, onPreview)
+     },
+     /** Frame Cord: the headset camera feed runs only while something uses it. */
+     frameCamera: {
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index 7270bf8..a88a015 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -74,6 +74,8 @@ interface Source {
+     id: string;
+     name: string;
+     url: string;
++    /** Frame Cord: the picture is still on its way */
++    loading?: boolean;
+ }
+ 
+ export let currentSettings: StreamSettings | null = null;
+@@ -102,13 +104,14 @@ if (isLinux) {
+     });
+ }
+ 
+-export function openScreenSharePicker(screens: Source[], skipPicker: boolean) {
++export function openScreenSharePicker(screens: Source[], skipPicker: boolean, headsetPicture?: Promise<string>) {
+     let didSubmit = false;
+     return new Promise<StreamPick>((resolve, reject) => {
+         const key = openModal(
+             props => (
+                 <ModalComponent
+                     screens={screens}
++                    headsetPicture={headsetPicture}
+                     modalProps={props}
+                     submit={async v => {
+                         didSubmit = true;
+@@ -159,7 +162,7 @@ export function openScreenSharePicker(screens: Source[], skipPicker: boolean) {
+ function ScreenPicker({ screens, chooseScreen }: { screens: Source[]; chooseScreen: (id: string) => void }) {
+     return (
+         <div className={cl("screen-grid")}>
+-            {screens.map(({ id, name, url }) => (
++            {screens.map(({ id, name, url, loading }) => (
+                 <label key={id} className={cl("screen-label")}>
+                     <input
+                         type="radio"
+@@ -169,7 +172,7 @@ function ScreenPicker({ screens, chooseScreen }: { screens: Source[]; chooseScre
+                         onChange={() => chooseScreen(id)}
+                     />
+ 
+-                    <img src={url} alt="" />
++                    <ScreenPicture id={id} url={url} loading={loading} />
+                     <Paragraph className={cl("screen-name")}>{name}</Paragraph>
+                 </label>
+             ))}
+@@ -177,6 +180,12 @@ function ScreenPicker({ screens, chooseScreen }: { screens: Source[]; chooseScre
+     );
+ }
+ 
++/** Frame Cord: the headset view's picture may come later, or not at all. */
++function ScreenPicture({ id, url, loading }: { id: string; url: string; loading?: boolean }) {
++    if (url || id !== HEADSET_ID) return <img src={url} alt="" />;
++    return <Paragraph className={cl("no-picture")}>{loading ? "Loading preview…" : "No preview"}</Paragraph>;
++}
++
+ function AudioSettingsModal({
+     modalProps,
+     close,
+@@ -349,7 +358,7 @@ function StreamSettingsUi({
+                 : VesktopNative.capturer.getLargeThumbnail(source.id),
+         {
+             fallbackValue: source.url,
+-            deps: [source.id]
++            deps: [source.id, source.url]
+         }
+     );
+ 
+@@ -371,7 +380,11 @@ function StreamSettingsUi({
+                 What you're streaming
+             </Heading>
+             <Card className={cl("card", "preview")}>
+-                <img src={thumb} alt="" className={cl(isLinux ? "preview-img-linux" : "preview-img")} />
++                {thumb || source.id !== HEADSET_ID ? (
++                    <img src={thumb} alt="" className={cl(isLinux ? "preview-img-linux" : "preview-img")} />
++                ) : (
++                    <ScreenPicture id={source.id} url="" loading={source.loading} />
++                )}
+                 <Paragraph>{source.name}</Paragraph>
+             </Card>
+ 
+@@ -713,18 +726,24 @@ function AudioSourcePickerLinux({
+ }
+ 
+ function ModalComponent({
+-    screens,
++    screens: listed,
++    headsetPicture,
+     modalProps,
+     submit,
+     close,
+     skipPicker
+ }: {
+     screens: Source[];
++    headsetPicture?: Promise<string>;
+     modalProps: any;
+     submit: (data: StreamPick) => void;
+     close: () => void;
+     skipPicker: boolean;
+ }) {
++    const [late] = useAwaiter(() => headsetPicture ?? Promise.resolve(undefined), { fallbackValue: undefined });
++    const screens = !headsetPicture
++        ? listed
++        : listed.map(s => (s.id === HEADSET_ID ? { ...s, url: late ?? "", loading: late === undefined } : s));
+     const [selected, setSelected] = useState<string | undefined>(skipPicker ? screens[0].id : void 0);
+     const [settings, setSettings] = useState<StreamSettings>({
+         contentHint: "motion",
+diff --git a/src/renderer/components/screenSharePicker.css b/src/renderer/components/screenSharePicker.css
+index 0c191de..fbf0af7 100644
+--- a/src/renderer/components/screenSharePicker.css
++++ b/src/renderer/components/screenSharePicker.css
+@@ -165,3 +165,11 @@
+         flex: 1;
+     }
+ }
++
++/* Frame Cord: where the headset view's picture will be, or is missing */
++.vcd-screen-picker-no-picture {
++    display: grid;
++    place-items: center;
++    width: 100%;
++    aspect-ratio: 16 / 9;
++}
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index c149dca..da94f1a 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -23,6 +23,9 @@ const logger = new Logger("FrameCordHeadsetView");
+ 
+ const DESKTOP_ID = HEADSET_SOURCE_PREFIX + "desktop";
+ const CAMERA_LABEL = /steamvr/i;
++/** How long Go Live waits, after the pick, for the preview to let go of the camera. */
++const PREVIEW_STOP_MS = 5000;
++export const NO_CAMERA_NOTICE = "The headset camera did not start.";
+ /** How long 1080p may take to give its first picture, the encoder's own retry included. */
+ const HD_FIRST_FRAME_MS = 10_000;
+ export const HD_FAILED_NOTICE = "1080p did not work. Streaming at 720p.";
+@@ -47,7 +50,6 @@ async function listHeadsetCamera() {
+ }
+ 
+ async function findHeadsetCamera() {
+-    if (!isLinux) return null;
+     const found = await listHeadsetCamera();
+     if (found) return found;
+     // The camera feed may be switched off (camera on demand) and its device unlisted meanwhile:
+@@ -81,20 +83,26 @@ export function streamConstraints(deviceId: string, quality: StreamQuality): Med
+ 
+ const stopAll = (s: MediaStream | null) => s?.getTracks().forEach(t => t.stop());
+ 
+-async function snapshot(stream: MediaStream) {
++/** abort settles when the picture is not wanted any more */
++async function snapshot(stream: MediaStream, abort?: Promise<unknown>) {
+     const video = document.createElement("video");
+     video.muted = true;
+     video.srcObject = stream;
+     try {
+-        await video.play();
+-        if (!video.videoWidth) {
+-            // SteamVR may be idle and send no frames; don't keep the picker waiting
+-            await Promise.race([
+-                new Promise(r => video.addEventListener("loadeddata", r, { once: true })),
++        // SteamVR may be idle and send no frames; play() itself then never settles
++        const loaded = async () => {
++            await video.play();
++            if (!video.videoWidth) await new Promise(r => video.addEventListener("loadeddata", r, { once: true }));
++        };
++        await Promise.race(
++            [
++                loaded(),
++                abort,
+                 new Promise((_, reject) => setTimeout(() => reject(new Error("no frames from headset camera")), 3000))
+-            ]);
+-        }
++            ].filter(Boolean)
++        );
+         const { videoWidth: w, videoHeight: h } = video;
++        if (!w) return "";
+         const canvas = document.createElement("canvas");
+         canvas.width = 480;
+         canvas.height = Math.round((480 * h) / w) || 270;
+@@ -128,49 +136,120 @@ async function startHd(camera: MediaDeviceInfo, firstFrameTimeoutMs: number) {
+     }
+ }
+ 
+-/**
+- * Shows the picker with the headset view. Returns a stream for the headset view, or null
+- * when there is no headset camera or the user picked the normal desktop capture.
+- * Throws when the user closes the picker. getQuality is read after the pick; it is told
+- * whether 1080p may be used.
+- */
+-export async function getHeadsetDisplayMedia(
+-    getQuality: (allow1080?: boolean) => StreamQuality,
+-    hdFirstFrameMs = HD_FIRST_FRAME_MS
+-): Promise<MediaStream | null> {
++const openPreview = (camera: MediaDeviceInfo) =>
++    navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: camera.deviceId }, ...PREVIEW } });
++
++const choices = (thumb: string) => [
++    { id: HEADSET_ID, name: "Headset view", url: thumb },
++    { id: DESKTOP_ID, name: "Flat desktop windows...", url: "" }
++];
++
++type Picked = { pick: Awaited<ReturnType<typeof openScreenSharePicker>>; camera: MediaDeviceInfo | null };
++
++/** Off the Frame: the camera and its picture first, then the picker. Null: no headset camera. */
++async function pickWithPreview(): Promise<Picked | null> {
+     const camera = await findHeadsetCamera();
+     if (!camera) return null;
+-    // the picker offers 1080p only with a hardware encoder
+-    hd.hardware = isFrame() && (await hardwareEncodingAvailable());
+ 
+     let preview: MediaStream | null = null;
+     try {
+-        preview = await navigator.mediaDevices.getUserMedia({
+-            video: { deviceId: { exact: camera.deviceId }, ...PREVIEW }
+-        });
++        preview = await openPreview(camera);
+     } catch (e) {
+         logger.error("Could not open the headset camera, using normal screen share", e);
+         return null;
+     }
+ 
+-    let pick;
+     try {
+         const thumb = await snapshot(preview);
+         // Free the camera while the picker is open so it can reopen at the stream size
+         stopAll(preview);
+         preview = null;
+-        pick = await openScreenSharePicker(
+-            [
+-                { id: HEADSET_ID, name: "Headset view", url: thumb },
+-                { id: DESKTOP_ID, name: "Flat desktop windows...", url: "" }
+-            ],
+-            false
+-        );
++        return { pick: await openScreenSharePicker(choices(thumb), false), camera };
+     } finally {
+         stopAll(preview);
+     }
++}
++
++/**
++ * On the Frame the picker opens at once: starting the camera feed takes seconds. Its picture and
++ * whether 1080p is offered come in when they are there; picking and starting work before that.
++ */
++async function pickOnFrame(): Promise<Picked> {
++    const opened = Date.now();
++    const took = (what: string, extra?: object) =>
++        console.log(`[FrameCord] go-live ${what} ${JSON.stringify({ ms: Date.now() - opened, ...extra })}`);
++    // The feed stays on while the dialog is open, so that Go Live does not wait for it again
++    const feed = VesktopNative.frameCamera;
++    const started = feed?.ensure().catch(() => {});
++    let unwanted = () => {};
++    let done = false;
++    const abort = new Promise<void>(
++        resolve =>
++            (unwanted = () => {
++                done = true;
++                resolve();
++            })
++    );
++
++    const device = Promise.resolve(started).then(listHeadsetCamera);
++    // asked once the feed is up: a stopped feed's device may be unlisted, and that reads as "no camera"
++    const encoder = device.then(hardwareEncodingAvailable).then(ok => void (hd.hardware = ok));
++    const thumbnail = device.then(async camera => {
++        if (!camera || done) return "";
++        let preview: MediaStream | null = null;
++        try {
++            preview = await openPreview(camera);
++            return done ? "" : await snapshot(preview, abort);
++        } catch (e) {
++            logger.error("Could not take a headset preview", e);
++            return "";
++        } finally {
++            stopAll(preview);
++        }
++    });
++    thumbnail.then(url => done || took("preview", { picture: !!url }));
++
++    try {
++        const later = Promise.all([thumbnail, encoder]).then(([url]) => url);
++        const picking = openScreenSharePicker(choices(""), false, later);
++        took("dialog");
++        const pick = await picking;
++        unwanted();
++        took("picked");
++        if (pick.id === DESKTOP_ID) return { pick, camera: null };
++
++        const camera = await device;
++        await encoder;
++        // Chromium shares one capture: the preview has to be gone before the stream's size is asked
++        await Promise.race([thumbnail, new Promise(r => setTimeout(r, PREVIEW_STOP_MS))]);
++        took("camera", { found: !!camera });
++        return { pick, camera };
++    } finally {
++        unwanted();
++        // a stream that starts now takes its own hold first; the feed stays on a while after the last one
++        feed?.release().catch(() => {});
++    }
++}
++
++/**
++ * Shows the picker with the headset view. Returns a stream for the headset view, or null
++ * when there is no headset camera or the user picked the normal desktop capture.
++ * Throws when the user closes the picker. getQuality is read after the pick; it is told
++ * whether 1080p may be used.
++ */
++export async function getHeadsetDisplayMedia(
++    getQuality: (allow1080?: boolean) => StreamQuality,
++    hdFirstFrameMs = HD_FIRST_FRAME_MS
++): Promise<MediaStream | null> {
++    if (!isLinux) return null;
++    // the picker offers 1080p only with a hardware encoder
++    hd.hardware &&= isFrame();
++    const picked = isFrame() ? await pickOnFrame() : await pickWithPreview();
++    if (!picked) return null;
++    const { pick, camera } = picked;
+ 
+-    if (pick.id === DESKTOP_ID) {
++    if (pick.id === DESKTOP_ID || !camera) {
++        if (pick.id !== DESKTOP_ID) frameToast(NO_CAMERA_NOTICE);
+         // The picker already started game audio capture; the desktop picker sets it up again
+         await VesktopNative.virtmic.stop().catch(() => {});
+         return null;
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index c74ac69..77b95ff 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -5,9 +5,11 @@
+  */
+ 
+ // Hardware-encoded Go Live. The main process runs ffmpeg on the Frame's video encoder and
+-// sends H.264 access units here. Discord gets a placeholder track (a blank frame per access
+-// unit, tiny so Chromium's software encode and the self-preview stay cheap), and the encoded-transform worker swaps each encoded
+-// placeholder frame for the matching hardware-encoded one.
++// sends H.264 access units here. Discord gets a placeholder track (a frame per access unit, tiny so
++// Chromium's software encode stays cheap), and the encoded-transform worker swaps each encoded
++// placeholder frame for the matching hardware-encoded one. The placeholder is what the streamer sees
++// as their own preview: once the swap works it carries a small copy of the picture, sent along by the
++// main process. Before that it is blank. The worker never sends a placeholder to viewers.
+ // If the swap can't happen (no encryption worker, codec isn't H.264, encoder stops), the
+ // placeholder is fed from the headset camera instead, i.e. the normal software path.
+ 
+@@ -21,14 +23,17 @@ declare const MediaStreamTrackProcessor: new (init: { track: MediaStreamTrack })
+     readable: ReadableStream<VideoFrame>;
+ };
+ 
+-/** Size of the placeholder frames Chromium sees; the real size only goes to the hardware encoder. */
+-export const PLACEHOLDER_SIZE = { width: 128, height: 72 };
++/**
++ * Size of the placeholder frames Chromium sees and the streamer gets as their own preview; the real size only goes to
++ * the hardware encoder. An odd 16:9 size on purpose: the worker knows placeholders by it (workers/vaapiH264.js).
++ */
++export const PLACEHOLDER_SIZE = { width: 288, height: 162 };
+ 
+ /** Said once when a headset stream has to run without the hardware encoder. */
+ export const SOFTWARE_NOTICE = "Streaming without the hardware encoder. Games may stutter.";
+ 
+ const sentSizes = new WeakMap<MediaStreamTrack, { width: number; height: number }>();
+-/** Size of the hardware-encoded picture behind a placeholder track (the track itself is 128x72). */
++/** Size of the hardware-encoded picture behind a placeholder track (the track itself is PLACEHOLDER_SIZE). */
+ export const hardwareSize = (track: MediaStreamTrack) => sentSizes.get(track);
+ 
+ const fallbackListeners = new Set<(track: MediaStreamTrack) => void>();
+@@ -43,6 +48,11 @@ const ENCODER_GAP_MS = 1500;
+ /** The camera fallback is never larger than this: 1080p in software would stall the game. */
+ const MAX_SOFTWARE_HEIGHT = 720;
+ 
++/** An own preview older than this is not shown any more: better black than a picture that is not true. */
++const PREVIEW_STALE_MS = 2000;
++/** How often the log says what the hardware stream is sending. */
++const REPORT_MS = 10_000;
++
+ /** How far the placeholder track may fall behind before frames are skipped. */
+ export const MAX_QUEUED_PLACEHOLDERS = 8;
+ 
+@@ -185,18 +195,32 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     let lastEncoded = 0;
+     let lastEncodedAt = 0;
+     const swapCounts = new WeakMap<Worker, number>();
++    let preview: Uint8Array | null = null;
++    let previewAt = 0;
++    // for the log: what went out since the last line
++    const sent = { units: 0, keys: 0, bytes: 0 };
++    let swapped = 0;
++    let reportedAt = 0;
+     /** set while firstFrameTimeoutMs is waited for */
+     let firstFrame: ((got: boolean) => void) | null = null;
+     sentSizes.set(generator, { width, height });
+ 
+-    const writeBlank = () => {
++    const writePlaceholder = () => {
+         // the sink is behind: skip this frame instead of queueing up
+         // Skip only when the track is badly backed up: every skipped placeholder loses its access
+         // unit, and viewers then freeze until the next keyframe. desiredSize is often 0 or -1
+         // in normal operation (the queue holds one frame), so 0 must not mean "skip".
+         if (writer.desiredSize !== null && writer.desiredSize <= -MAX_QUEUED_PLACEHOLDERS) return;
+         timestamp += Math.round(1e6 / fps);
+-        const frame = new VideoFrame(blank, { format: "I420", codedWidth: pw, codedHeight: ph, timestamp });
++        // only while the worker is known to swap: until then a placeholder could reach viewers
++        const own = mode === "hardware" && preview && Date.now() - previewAt < PREVIEW_STALE_MS ? preview : null;
++        const frame = new VideoFrame(own ?? blank, {
++            format: "I420",
++            codedWidth: pw,
++            codedHeight: ph,
++            timestamp,
++            colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false }
++        });
+         writer.write(frame).catch(() => frame.close());
+     };
+ 
+@@ -276,7 +300,9 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+             lastSwapAt = Date.now();
+             log("streaming with the hardware encoder", { width, height, fps, ssrc });
+         } else if (d.frameCordSwaps !== undefined && worker) {
+-            if (d.frameCordSwaps > (swapCounts.get(worker) ?? 0)) lastSwapAt = Date.now();
++            const more = d.frameCordSwaps - (swapCounts.get(worker) ?? 0);
++            if (more > 0) lastSwapAt = Date.now();
++            swapped += Math.max(0, more);
+             swapCounts.set(worker, d.frameCordSwaps);
+         } else if (d.frameCordCodec) {
+             fallBack("Discord isn't sending H.264", d.frameCordCodec);
+@@ -291,17 +317,34 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+             firstFrame?.(true);
+             if (Date.now() - lastAuAt > ENCODER_GAP_MS) lastSwapAt = Math.max(lastSwapAt, Date.now());
+             lastAuAt = Date.now();
++            sent.units++;
++            sent.keys += key ? 1 : 0;
++            sent.bytes += data.byteLength;
+             // the unit goes to the worker first, so it is queued when the placeholder arrives
+             if (ssrc != null) broadcast({ frameCordAu: data, key, id });
+-            writeBlank();
++            writePlaceholder();
+         },
+         (code, stderr) => {
+             if (mode === "stopped") return;
+             if (firstFrame) return firstFrame(false);
+             fallBack(`encoder stopped (exit ${code})`, stderr.slice(-400));
++        },
++        frame => {
++            if (frame.byteLength !== blank.byteLength) return;
++            if (!preview) log("own preview is there");
++            preview = frame;
++            previewAt = Date.now();
+         }
+     );
+ 
++    /** Mean brightness of the own preview, which is the encoder's input: 16 is black. */
++    const brightness = () => {
++        if (!preview || Date.now() - previewAt >= PREVIEW_STALE_MS) return null;
++        let sum = 0;
++        for (let i = 0; i < pw * ph; i++) sum += preview[i];
++        return Math.round(sum / (pw * ph));
++    };
++
+     // waits from before the start: the first unit may arrive before start() answers
+     let settle: (got: boolean) => void = () => {};
+     const pictured = new Promise<boolean>(resolve => (settle = resolve));
+@@ -370,6 +413,11 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         if (mode === "hardware" && t - lastSwapAt > stallMs && t - lastEncodedAt <= stallMs && t - lastAuAt < 1000) {
+             return fallBack("encoder frames are not being swapped in", { stalledMs: t - lastSwapAt });
+         }
++        if (mode === "hardware" && t - reportedAt >= REPORT_MS) {
++            reportedAt = t;
++            log("sending", { ...sent, swapped, brightness: brightness() });
++            sent.units = sent.keys = sent.bytes = swapped = 0;
++        }
+         monitor = setTimeout(check, ssrc == null || mode === "starting" ? 250 : pollMs);
+     }
+     monitor = setTimeout(check, 250);
+diff --git a/src/renderer/frame/oneAtATime.ts b/src/renderer/frame/oneAtATime.ts
+new file mode 100644
+index 0000000..c8dfbe0
+--- /dev/null
++++ b/src/renderer/frame/oneAtATime.ts
+@@ -0,0 +1,28 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Each press on "Share your screen" asks for a picture anew, and the answer can take a while. Without
++// this, pressing again opened one more Go Live dialog per press.
++
++/**
++ * Lets one call of fn run at a time. Another one meanwhile is refused at once, the way a cancelled
++ * screen share is, so that nobody waits for it and nothing queues up.
++ */
++export function oneAtATime<A extends any[], R>(fn: (this: any, ...args: A) => Promise<R>) {
++    let busy = false;
++    return async function (this: any, ...args: A): Promise<R> {
++        if (busy) {
++            console.log("[FrameCord] go-live: already being asked for, this press is ignored");
++            throw new DOMException("Go Live is already open", "NotAllowedError");
++        }
++        busy = true;
++        try {
++            return await fn.apply(this, args);
++        } finally {
++            busy = false;
++        }
++    };
++}
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index df9312c..cd8c3f8 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -10,6 +10,7 @@ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+ import { hardwareSize, onSoftwareFallback } from "renderer/frame/hwStream";
++import { oneAtATime } from "renderer/frame/oneAtATime";
+ import { clampQuality, defaultQuality, hd, isFrame, resetQualityOnce } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
+ import { State } from "renderer/settings";
+@@ -227,7 +228,7 @@ if (isFrame()) {
+ }
+ 
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+-navigator.mediaDevices.getDisplayMedia = async function (opts) {
++const getDisplayMedia: MediaDevices["getDisplayMedia"] = async function (this: MediaDevices, opts) {
+     // our picker runs while this is pending, so the quality is final once it resolves
+     // Frame Cord: offer the SteamVR headset view first, fall back to normal capture
+     hd.live = false;
+@@ -272,3 +273,5 @@ navigator.mediaDevices.getDisplayMedia = async function (opts) {
+ 
+     return stream;
+ };
++// Frame Cord: on the Frame one Go Live request at a time (see oneAtATime)
++navigator.mediaDevices.getDisplayMedia = isFrame() ? oneAtATime(getDisplayMedia) : getDisplayMedia;
+diff --git a/src/renderer/workers/vaapiH264.js b/src/renderer/workers/vaapiH264.js
+index 3d61871..e7b42d5 100644
+--- a/src/renderer/workers/vaapiH264.js
++++ b/src/renderer/workers/vaapiH264.js
+@@ -88,15 +88,21 @@ function frameCordMessage(event) {
+ }
+ self.addEventListener("message", frameCordMessage);
+ 
++// The placeholder carries the streamer's own small picture and is never for viewers: not before the
++// page has said which sender it is, and not after that sender's SSRC has changed. It is known by its
++// size (hwStream.ts, PLACEHOLDER_SIZE), which no webcam or screen share has.
++const frameCordPlaceholder = meta => meta.width === 288 && meta.height === 162;
++
+ /** Returns false when the frame should be dropped instead of sent. */
+ function frameCordSwapFrame(frame) {
+-    if (!frameCordSwap.active) return true;
+     const meta = frame.getMetadata();
++    const own = !frameCordPlaceholder(meta);
++    if (!frameCordSwap.active) return own;
+     // only the Go Live sender; a webcam in the same call keeps its own picture
+-    if (meta.synchronizationSource !== frameCordSwap.ssrc) return true;
++    if (meta.synchronizationSource !== frameCordSwap.ssrc) return own;
+     if (meta.mimeType !== "video/H264") {
+         self.postMessage({ frameCordCodec: meta.mimeType, id: frameCordSwap.id });
+-        return true;
++        return own;
+     }
+     let unit = frameCordSwap.queue.shift();
+     if (frameCordSwap.waitingForKey) {
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index f655042..74c0e04 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -58,6 +58,7 @@ export const enum IpcEvents {
+     FRAME_HWENC_STOP = "FC_HWENC_STOP",
+     FRAME_HWENC_AU = "FC_HWENC_AU",
+     FRAME_HWENC_ENDED = "FC_HWENC_ENDED",
++    FRAME_HWENC_PREVIEW = "FC_HWENC_PREVIEW",
+ 
+     FRAME_CAMERA_ENSURE = "FC_CAMERA_ENSURE",
+     FRAME_CAMERA_RELEASE = "FC_CAMERA_RELEASE",
+diff --git a/src/shared/frameStreams.ts b/src/shared/frameStreams.ts
+index e464f74..fad5ca6 100644
+--- a/src/shared/frameStreams.ts
++++ b/src/shared/frameStreams.ts
+@@ -4,27 +4,28 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-// Routes the hardware encoder's IPC events (access units, ended) to the stream they belong
++// Routes the hardware encoder's IPC events (access units, own preview, ended) to the stream they belong
+ // to. Listeners are kept per stream id, so a newer stream never loses its listeners to an
+ // older one's cleanup. Pure (no Electron) so the tests can load it.
+ 
+ type OnUnit = (data: Uint8Array, key: boolean) => void;
+ type OnEnded = (code: number | null, log: string) => void;
++type OnPreview = (frame: Uint8Array) => void;
+ 
+ export class StreamRouter {
+-    private streams = new Map<string, { onUnit: OnUnit; onEnded: OnEnded }>();
++    private streams = new Map<string, { onUnit: OnUnit; onEnded: OnEnded; onPreview?: OnPreview }>();
+ 
+     /** `attach` hooks the router up to the IPC channels, once, on the first listener. */
+     constructor(private attach: (router: StreamRouter) => void) {}
+ 
+     private attached = false;
+ 
+-    add(id: string, onUnit: OnUnit, onEnded: OnEnded) {
++    add(id: string, onUnit: OnUnit, onEnded: OnEnded, onPreview?: OnPreview) {
+         if (!this.attached) {
+             this.attached = true;
+             this.attach(this);
+         }
+-        const entry = { onUnit, onEnded };
++        const entry = { onUnit, onEnded, onPreview };
+         this.streams.set(id, entry);
+         return () => {
+             // only if it is still ours: a newer add() with the same id keeps its listeners
+@@ -42,6 +43,10 @@ export class StreamRouter {
+         this.target(id)?.onUnit(data, key);
+     }
+ 
++    preview(frame: Uint8Array, id?: string) {
++        this.target(id)?.onPreview?.(frame);
++    }
++
+     ended(code: number | null, log: string, id?: string) {
+         this.target(id)?.onEnded(code, log);
+     }

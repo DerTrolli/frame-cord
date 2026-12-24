@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:29:01 +0000
+Subject: [PATCH] Frame Cord: one Frame Cord in the SteamVR menu when Steam
+ started it
+
+Started from Steam, the flat window is in Steam's menu already, and the helper's tab showing the same page looked like
+a second program. The app now starts the helper with --no-tab then. The settings page has "Show window" (also unlocks)
+and "Put window back" in place of the tab's button. FRAME_CORD_OVERLAY_TAB=1 or 0 decides for a test. The log says
+which way it went and which Steam variables there were (names only), and when closing the window ended the program.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameOverlay.ts                      |  9 ++++++-
+ src/main/frameOverlayCore.ts                  | 27 +++++++++++++++++--
+ src/main/frameWindow.ts                       | 21 +++++++++++++--
+ src/main/mainWindow.ts                        |  6 ++++-
+ src/preload/VesktopNative.ts                  |  3 +++
+ .../components/settings/FrameWindow.tsx       | 16 ++++++++++-
+ src/shared/IpcEvents.ts                       |  1 +
+ 7 files changed, 76 insertions(+), 7 deletions(-)
+
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index 7fd102d..a629811 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -56,7 +56,9 @@ import {
+     RESTART_ACK_LINE,
+     shmSize,
+     slotOffset,
+-    WIN_FRESH_LINE
++    WIN_FRESH_LINE,
++    WindowAction,
++    windowLine
+ } from "./frameOverlayCore";
+ import { CompositorWatch } from "./frameOverlayGuard";
+ import { runLauncher } from "./frameRestart";
+@@ -337,6 +339,11 @@ export class FrameOverlay {
+         if (this.offscreen) this.setPainting(true);
+     }
+ 
++    /** Show (also unlocks) or put back the floating window, for the settings page. */
++    windowButton(what: WindowAction) {
++        this.send(windowLine(what));
++    }
++
+     // ---- page <-> overlay (keyboard, call bar) -----------------------------------------------
+ 
+     private fromPage(e: Electron.IpcMainEvent) {
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index d0febba..c23546c 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -31,12 +31,35 @@ export function overlayEnabled(
+     return env.FRAME_CORD_OVERLAY ? env.FRAME_CORD_OVERLAY === "1" : setting && !blocked;
+ }
+ 
++/**
++ * The launcher says so when it was started with Steam's library paths (seen on the Frame). Steam's own variables are the
++ * second sign; which of them the Frame sets is not verified, so the log names those there were (no values, some are personal).
++ */
++export const startedFromSteam = (env: NodeJS.ProcessEnv) =>
++    env.FRAME_CORD_STEAM === "1" ||
++    [env.SteamGameId, env.SteamAppId, env.SteamOverlayGameId].some(v => !!v && v !== "0");
++
++/**
++ * Whether the helper also makes a tab in SteamVR's menu. Started from Steam, the flat window is in Steam's menu
++ * already, and a tab showing the same page looks like a second Frame Cord. Without a flat window (offscreen), or
++ * started another way, the tab stays. FRAME_CORD_OVERLAY_TAB (1 or 0) decides when it is set.
++ */
++export function overlayTab(env: NodeJS.ProcessEnv, offscreen: boolean) {
++    if (env.FRAME_CORD_OVERLAY_TAB) return env.FRAME_CORD_OVERLAY_TAB === "1";
++    return offscreen || !startedFromSteam(env);
++}
++
++/** What the settings page can do with the floating window, like Pop out and Put back in the tab. */
++export type WindowAction = "show" | "put_back";
++export const isWindowAction = (v: unknown): v is WindowAction => v === "show" || v === "put_back";
++export const windowLine = (what: WindowAction) => `{"t":"window","do":"${what}"}\n`;
++
+ export type Wrist = "left" | "right" | "off";
+ const isWrist = (v: unknown): v is Wrist => v === "left" || v === "right" || v === "off";
+ 
+ /** The helper's options for the window and the wrist buttons. The environment wins over the setting. */
+-export function helperWindowArgs(env: NodeJS.ProcessEnv, wristSetting?: unknown) {
+-    const args: string[] = [];
++export function helperWindowArgs(env: NodeJS.ProcessEnv, wristSetting?: unknown, tab = true) {
++    const args: string[] = tab ? [] : ["--no-tab"];
+     const wrist = [env.FRAME_CORD_OVERLAY_WRIST, wristSetting].find(isWrist);
+     if (wrist === "off") args.push("--no-wrist");
+     else if (wrist) args.push("--wrist", wrist);
+diff --git a/src/main/frameWindow.ts b/src/main/frameWindow.ts
+index 8d3fbf7..af13d2f 100644
+--- a/src/main/frameWindow.ts
++++ b/src/main/frameWindow.ts
+@@ -21,12 +21,15 @@ import { FrameOverlay } from "./frameOverlay";
+ import {
+     helperWindowArgs,
+     isLayout,
++    isWindowAction,
+     keyboardChoice,
+     keyboardLayout,
+     overlayEnabled,
+     overlayHelperPath,
+     overlayLauncherPath,
+-    overlayPaths
++    overlayPaths,
++    overlayTab,
++    startedFromSteam
+ } from "./frameOverlayCore";
+ import { armGuard, clearGuard, disarmGuard, readGuard, tripGuard } from "./frameOverlayGuard";
+ import { runLauncher } from "./frameRestart";
+@@ -59,6 +62,10 @@ function isExecutable(path: string) {
+     }
+ }
+ 
++/** The helper also makes a tab in SteamVR's menu (overlayTab). */
++const TAB = overlayTab(process.env, OVERLAY_OFFSCREEN);
++let current: FrameOverlay | null = null; // for the settings page
++
+ const layout = () => keyboardLayout(State.store.frameKeyboardLayout, app.getLocale());
+ const log = (m: string) => console.log("[FrameCord] overlay:", m);
+ 
+@@ -67,6 +74,7 @@ export function registerFrameWindow() {
+     handle(IpcEvents.FRAME_WINDOW_GET, () => ({
+         available: IS_GAMESCOPE && helperExists,
+         running: OVERLAY,
++        tab: TAB,
+         env: process.env.FRAME_CORD_OVERLAY ? (process.env.FRAME_CORD_OVERLAY === "1" ? "on" : "off") : null,
+         trouble,
+         layout: layout()
+@@ -74,6 +82,9 @@ export function registerFrameWindow() {
+     handle(IpcEvents.FRAME_WINDOW_SET_LAYOUT, (_e, v: unknown) => {
+         if (isLayout(v)) State.store.frameKeyboardLayout = v;
+     });
++    handle(IpcEvents.FRAME_WINDOW_ACTION, (_e, v: unknown) => {
++        if (isWindowAction(v)) current?.windowButton(v);
++    });
+     handle(IpcEvents.FRAME_WINDOW_RESET, () => {
+         clearGuard(GUARD_FILE);
+         trouble = null;
+@@ -94,6 +105,11 @@ export function startFrameWindow(wc: WebContents) {
+     if (!OVERLAY || started) return;
+     started = true;
+     try {
++        const steam = Object.keys(process.env).filter(k => k.startsWith("Steam"));
++        log(
++            `menu tab: ${TAB ? "on" : "off"}, ${startedFromSteam(process.env) ? "" : "not "}started from Steam ` +
++                `(Steam variables: ${steam.sort().join(" ") || "none"})`
++        );
+         const paths = overlayPaths(process.env, process.getuid?.() ?? 0);
+         const scroll = Number(process.env.FRAME_CORD_OVERLAY_SCROLL);
+         const overlay = new FrameOverlay(wc, {
+@@ -101,7 +117,7 @@ export function startFrameWindow(wc: WebContents) {
+             socketPath: paths.socket,
+             shmPath: paths.shm,
+             scrollPx: Number.isFinite(scroll) && scroll > 0 ? scroll : undefined,
+-            helperArgs: helperWindowArgs(process.env, Settings.store.frameWrist),
++            helperArgs: helperWindowArgs(process.env, Settings.store.frameWrist, TAB),
+             log,
+             keyboardChoice: () => keyboardChoice(Settings.store.frameKeyboard),
+             layout,
+@@ -116,6 +132,7 @@ export function startFrameWindow(wc: WebContents) {
+                 tripGuard(GUARD_FILE, t);
+             }
+         });
++        current = overlay;
+         // before anything of SteamVR is touched: a run that does not end with disarmGuard() counts as bad
+         armGuard(GUARD_FILE);
+         overlay.start().catch(e => {
+diff --git a/src/main/mainWindow.ts b/src/main/mainWindow.ts
+index 9d67154..49d869c 100644
+--- a/src/main/mainWindow.ts
++++ b/src/main/mainWindow.ts
+@@ -434,7 +434,11 @@ function createMainWindow() {
+     win.on("close", e => {
+         // Frame Cord: in gamescope there is no tray to get it back from, so closing quits
+         const useTray = !isDeckGameMode && !IS_GAMESCOPE && Settings.store.minimizeToTray && Settings.store.tray;
+-        if (isQuitting || (process.platform !== "darwin" && !useTray)) return;
++        if (isQuitting || (process.platform !== "darwin" && !useTray)) {
++            // Frame Cord: say what ended the program. The tab and the floating window go with this window
++            if (IS_GAMESCOPE && !isQuitting) console.log("[FrameCord] the window was closed: quitting");
++            return;
++        }
+ 
+         e.preventDefault();
+ 
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index a660494..38132ba 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -124,11 +124,14 @@ export const VesktopNative = {
+             invoke<{
+                 available: boolean;
+                 running: boolean;
++                tab: boolean;
+                 env: "on" | "off" | null;
+                 trouble: "unclean" | "helper" | "compositor" | null;
+                 layout: "en" | "de";
+             }>(IpcEvents.FRAME_WINDOW_GET),
+         setLayout: (layout: "en" | "de") => invoke<void>(IpcEvents.FRAME_WINDOW_SET_LAYOUT, layout),
++        /** Show (also unlocks) or put back the floating window. */
++        action: (what: "show" | "put_back") => invoke<void>(IpcEvents.FRAME_WINDOW_ACTION, what),
+         reset: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESET),
+         restart: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESTART)
+     },
+diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
+index e04d674..58f626b 100644
+--- a/src/renderer/components/settings/FrameWindow.tsx
++++ b/src/renderer/components/settings/FrameWindow.tsx
+@@ -62,7 +62,21 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
+                 Left D-pad down twice hides or shows it. When it is pinned, the same locks and unlocks it. With tracked
+                 hands, touch left thumb and ring finger twice.
+             </Text>
+-            <Text size="sm">Window gone? Open the SteamVR menu, then the Frame Cord tab, and press Pop out.</Text>
++            {status?.running && !status.trouble && (
++                <>
++                    <Text size="sm">
++                        Window hidden or locked? Press Show window. Out of sight? Press Put window back, then Show window:
++                        it opens in front of you.
++                        {status.tab && " Pop out in the Frame Cord tab of the SteamVR menu shows it too."}
++                    </Text>
++                    <Button variant="secondary" onClick={() => VesktopNative.frameWindow.action("show")}>
++                        Show window
++                    </Button>
++                    <Button variant="secondary" onClick={() => VesktopNative.frameWindow.action("put_back")}>
++                        Put window back
++                    </Button>
++                </>
++            )}
+ 
+             <Text size="sm" weight="semibold">
+                 Keyboard in the window
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 74c0e04..5e5b12f 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -80,6 +80,7 @@ export const enum IpcEvents {
+     FRAME_WINDOW_SET_LAYOUT = "FC_WINDOW_SET_LAYOUT",
+     FRAME_WINDOW_RESET = "FC_WINDOW_RESET",
+     FRAME_WINDOW_RESTART = "FC_WINDOW_RESTART",
++    FRAME_WINDOW_ACTION = "FC_WINDOW_ACTION",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",

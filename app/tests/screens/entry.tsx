@@ -1,4 +1,5 @@
 // The real settings page, screen share picker and stream patches of the tree under test.
+import * as cover from "frame/goLiveCover";
 import * as hw from "frame/hwStream";
 import * as sources from "frame/sources";
 import { tellWindowOff } from "frame/windowNotice";
@@ -8,7 +9,7 @@ import SettingsUI from "renderer/components/settings/Settings";
 import { Settings, State } from "renderer/settings";
 
 import * as React from "./react";
-import { modals, UserStore } from "./vencord";
+import { FluxDispatcher, modals, UserStore } from "./vencord";
 
 (window as any).Vencord.Webpack = { Common: { UserStore, showToast() {} } };
 
@@ -25,6 +26,8 @@ function App() {
 }
 
 (window as any).t = {
+    cover,
+    FluxDispatcher,
     hw,
     sources,
     Settings,

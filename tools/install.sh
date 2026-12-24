@@ -476,7 +476,7 @@ write_launcher() {
   mkdir -p "$(dirname "$BIN")"
   cat >"$BIN.new" <<'LAUNCHER'
 #!/usr/bin/env bash
-# frame-cord-launcher-version: 7
+# frame-cord-launcher-version: 8
 # Frame Cord launcher (written by install.sh). Starts the installed version and
 # looks for a newer one in the background; it never waits for the network.
 
@@ -505,7 +505,8 @@ add_versions() {
 }
 add_versions
 note() { printf '%s launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
-[ -z "$STEAM_LIBS" ] || note "started by Steam: left its library paths out"
+# The app cannot see any more that Steam started it, and then its window is in Steam's menu already.
+[ -z "$STEAM_LIBS" ] || { note "started by Steam: left its library paths out"; export FRAME_CORD_STEAM=1; }
 
 # Camera on demand: the app may stop SteamVR's camera feed (steamvr-v4l2cam) while nobody
 # uses it and leaves this marker. The app starts it again when it quits normally; this is the

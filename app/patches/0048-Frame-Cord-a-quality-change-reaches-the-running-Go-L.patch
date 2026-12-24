@@ -1,0 +1,1124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 14:35:27 +0000
+Subject: [PATCH] Frame Cord: a quality change reaches the running Go Live, and
+ the log says what goes out
+
+The hardware encoder kept its size and rate whatever was picked during a stream. It now restarts
+behind the same track, goes back when the new setting gives no picture, and the camera fallback
+follows too. The dialog hands on what it showed, so a late encoder answer cannot make it 1080p.
+Discord's menu is told what is really sent, and a 1080p that is not possible is said.
+Log: last press before Go Live, first picture, camera start signs, WebRTC's sender numbers, and the
+placeholder is marked in stream-stats and no longer gets limits meant for the picture.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameCamera.ts                       |   3 +-
+ src/main/frameCameraCore.ts                   |  42 +++-
+ src/main/frameEncoder.ts                      |  65 ++++--
+ src/main/frameEncoderCore.ts                  |   4 +
+ src/preload/VesktopNative.ts                  |  17 +-
+ src/renderer/components/ScreenSharePicker.tsx |  14 +-
+ .../components/settings/FrameWindow.tsx       |   2 +-
+ src/renderer/frame/headsetView.ts             |  48 +++-
+ src/renderer/frame/hwStream.ts                | 216 ++++++++++++++++--
+ src/renderer/frame/streamStats.ts             |  10 +-
+ src/renderer/patches/screenShareFixes.ts      |  90 ++++++--
+ src/shared/frameStreams.ts                    |   6 +-
+ 12 files changed, 423 insertions(+), 94 deletions(-)
+
+diff --git a/src/main/frameCamera.ts b/src/main/frameCamera.ts
+index 6c153b1..99dc881 100644
+--- a/src/main/frameCamera.ts
++++ b/src/main/frameCamera.ts
+@@ -15,7 +15,7 @@ import { app, WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { IS_GAMESCOPE } from "./frame";
+-import { CameraOnDemand, findDeviceUsers } from "./frameCameraCore";
++import { CameraOnDemand, findDeviceHolders, findDeviceUsers } from "./frameCameraCore";
+ import { findHeadsetCameraDevice } from "./frameEncoderCore";
+ import { onSenderGone } from "./frameSenders";
+ import { handle } from "./utils/ipcWrappers";
+@@ -45,6 +45,7 @@ const camera = new CameraOnDemand(
+             }
+         },
+         consumers: dev => findDeviceUsers(dev),
++        producing: dev => findDeviceHolders(dev).producers.length > 0,
+         markerExists: () => {
+             try {
+                 accessSync(MARKER);
+diff --git a/src/main/frameCameraCore.ts b/src/main/frameCameraCore.ts
+index 378cffe..ffa4ebf 100644
+--- a/src/main/frameCameraCore.ts
++++ b/src/main/frameCameraCore.ts
+@@ -34,6 +34,8 @@ export interface CameraDeps {
+     isReadable(dev: string): boolean;
+     /** Pids of processes (other than the camera producer) that have the device open. */
+     consumers(dev: string): number[];
++    /** Whether the camera producer has the device open (for the log only). */
++    producing(dev: string): boolean;
+     markerExists(): boolean;
+     writeMarker(): void;
+     removeMarker(): void;
+@@ -176,15 +178,29 @@ export class CameraOnDemand {
+         this.d.removeMarker();
+         this.log("started");
+         const t0 = this.d.now();
++        // When each sign of a working feed first showed, for the log. The settle time is a fixed guess;
++        // this says what could be waited for instead.
++        const seen: { active?: number; device?: number; producer?: number } = {};
++        const signs = () =>
++            [
++                ["unit active", seen.active],
++                ["device there", seen.device],
++                ["producer has it open", seen.producer]
++            ]
++                .map(([what, ms]) => (ms === undefined ? `${what}: not seen` : `${what} after ${ms} ms`))
++                .join(", ");
+         for (;;) {
++            if (seen.active === undefined && (await this.active())) seen.active = this.d.now() - t0;
+             const dev = this.d.findDevice();
+             const elapsed = this.d.now() - t0;
++            if (dev) seen.device ??= elapsed;
++            if (dev && seen.producer === undefined && this.d.producing(dev)) seen.producer = elapsed;
+             if (dev && this.d.isReadable(dev) && elapsed >= this.settleMs) {
+-                this.log(`ready ${dev} after ${elapsed} ms`);
++                this.log(`ready ${dev} after ${elapsed} ms (${signs()})`);
+                 return true;
+             }
+             if (elapsed >= this.waitMs) {
+-                this.log(`not ready after ${elapsed} ms (${dev ?? "no device"}), continuing anyway`);
++                this.log(`not ready after ${elapsed} ms (${dev ?? "no device"}; ${signs()}), continuing anyway`);
+                 return false;
+             }
+             await this.d.sleep(this.pollMs);
+@@ -231,16 +247,17 @@ export class CameraOnDemand {
+ }
+ 
+ /**
+- * Pids with `dev` open, found through /proc/<pid>/fd. Processes whose command line contains
+- * "v4l2cam" are the camera producer itself and don't count.
++ * Pids with `dev` open, found through /proc/<pid>/fd, apart from ourselves. Processes whose command
++ * line contains "v4l2cam" are the camera producer itself and are listed on their own.
+  */
+-export function findDeviceUsers(dev: string, procRoot = "/proc", self = process.pid): number[] {
+-    const out: number[] = [];
++export function findDeviceHolders(dev: string, procRoot = "/proc", self = process.pid) {
++    const users: number[] = [];
++    const producers: number[] = [];
+     let pids: string[];
+     try {
+         pids = readdirSync(procRoot).filter(n => /^\d+$/.test(n));
+     } catch {
+-        return out;
++        return { users, producers };
+     }
+     for (const pid of pids) {
+         if (Number(pid) === self) continue;
+@@ -262,12 +279,17 @@ export function findDeviceUsers(dev: string, procRoot = "/proc", self = process.
+             }
+         }
+         if (!uses) continue;
++        let list = users;
+         try {
+-            if (PRODUCER.test(readFileSync(join(procRoot, pid, "cmdline"), "utf8"))) continue;
++            if (PRODUCER.test(readFileSync(join(procRoot, pid, "cmdline"), "utf8"))) list = producers;
+         } catch {
+             // can't tell: count it as a user, the safe side
+         }
+-        out.push(Number(pid));
++        list.push(Number(pid));
+     }
+-    return out;
++    return { users, producers };
+ }
++
++/** Who else reads or writes the camera; the producer does not count. */
++export const findDeviceUsers = (dev: string, procRoot?: string, self?: number) =>
++    findDeviceHolders(dev, procRoot, self).users;
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 694dda8..86d6bf4 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -129,6 +129,8 @@ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+ }
+ 
+ let current: { proc: ChildProcess; target: WebContents } | null = null;
++/** How the latest encoder was started, the scaler and preview it ended up with included. */
++let lastOptions: HwEncodeOptions | null = null;
+ let holdsCamera = false;
+ /** The stream (id and page) the latest start request belongs to, also while it is still starting. */
+ let currentId: string | undefined;
+@@ -141,13 +143,13 @@ function releaseHeldCamera() {
+ }
+ 
+ /** Ends the encoder process (and its process group) without touching the camera hold. */
+-function stopProcess() {
++function stopProcess(signal: NodeJS.Signals = "SIGTERM") {
+     asking?.kill("SIGKILL");
+     asking = null;
+     if (!current) return;
+     const { proc } = current;
+     current = null;
+-    killGroup(proc, "SIGTERM");
++    killGroup(proc, signal);
+     setTimeout(() => {
+         // the group, not just the child: ffmpeg may have helpers
+         if (proc.exitCode === null && proc.signalCode === null) killGroup(proc, "SIGKILL");
+@@ -171,6 +173,7 @@ function killNow() {
+ export function start(target: WebContents, o: HwEncodeOptions) {
+     stopProcess();
+     o = { scaler: (process.env.FRAME_CORD_HWENC_SCALER as "cpu" | "vulkan") || "vulkan", ...o };
++    lastOptions = o;
+     const device = findHeadsetCameraDevice() ?? "/dev/video99";
+     const args = buildFfmpegArgs(device, o);
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
+@@ -197,7 +200,9 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         }
+         lastUnitAt = Date.now();
+         firstUnitAt ||= lastUnitAt;
+-        if (current === me && !target.isDestroyed()) target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId);
++        if (current === me && !target.isDestroyed()) {
++            target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId, o.take ?? 0);
++        }
+     });
+     proc.stdout!.on("data", (chunk: Buffer) => splitter.push(chunk));
+     const preview = proc.stdio[3] as NodeJS.ReadableStream | null;
+@@ -233,7 +238,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         clearInterval(stallCheck);
+         current = null;
+         killGroup(proc, "SIGKILL");
+-        start(target, { ...o, restarted: true, spent: used, preview });
++        start(target, { ...o, restarted: true, spent: used, proven: o.proven || units > 0, preview });
+     };
+     /**
+      * The camera is back after a silence: a fresh ffmpeg, which does not count as the restart. The
+@@ -279,7 +284,8 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+             if (!verdict || now < verdict.at) return;
+             if (silentAt !== null) return cameraBack();
+             console.log(`[FrameCord] hw-encode no picture for ${now - (lastUnitAt || startedAt)} ms`);
+-            if (spent) {
++            // a changed setting that never gave a picture: the page goes back to the one that did
++            if (spent || (o.take && !o.proven && !units)) {
+                 clearInterval(stallCheck);
+                 return killGroup(proc, "SIGKILL");
+             }
+@@ -337,26 +343,45 @@ export function registerFrameEncoder() {
+     handle(IpcEvents.FRAME_HWENC_START, async (e, o: HwEncodeOptions) => {
+         if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
+         const { sender } = e;
+-        stop();
+-        currentId = typeof o.streamId === "string" ? o.streamId : undefined;
+-        owner = sender;
+-        onSenderGone(sender, "encoder", () => senderGone(sender));
+-        // the headset camera may be switched off while nobody uses it
++        const take = o.take && o.take > 0 ? o.take : 0;
++        if (take) {
++            // a change for the running stream only: a late one must not take over a newer stream
++            if (sender !== owner || o.streamId !== currentId) return false;
++        } else {
++            stop();
++            currentId = typeof o.streamId === "string" ? o.streamId : undefined;
++            owner = sender;
++            onSenderGone(sender, "encoder", () => senderGone(sender));
++        }
+         const token = ++startToken;
+-        await ensureCamera();
+-        if (token !== startToken) {
+-            releaseCamera();
+-            return false;
++        if (take && current) {
++            // the camera stays held. The old encoder has to be gone before the new one opens the same
++            // hardware; nothing of its output is wanted any more, so it is not asked nicely.
++            const gone = new Promise(r => current!.proc.once("close", r));
++            stopProcess("SIGKILL");
++            await gone;
++            if (token !== startToken) return false;
+         }
+-        holdsCamera = true;
+-        start(sender, {
+-            width: o.width,
+-            height: o.height,
+-            fps: o.fps,
++        // the headset camera may be switched off while nobody uses it
++        if (!holdsCamera) {
++            await ensureCamera();
++            if (token !== startToken) {
++                releaseCamera();
++                return false;
++            }
++            holdsCamera = true;
++        }
++        const size = { width: o.width, height: o.height, fps: o.fps };
++        const run = {
++            ...size,
+             bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps),
+             streamId: currentId,
+             preview: process.env.FRAME_CORD_HWENC_PREVIEW !== "0"
+-        });
++        };
++        // a change keeps the scaler and preview that worked, and gets no retries until it has given a
++        // picture: the page goes back
++        const fresh = { ...size, bitrate: run.bitrate, take, restarted: true, proven: false, spent: false };
++        start(sender, take ? { ...run, ...lastOptions, ...fresh } : run);
+         // asked at every sample: a retry with CPU scaling is a new process
+         startUsageLog(() => current?.proc.pid);
+         return true;
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 085f428..8845c23 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -26,6 +26,10 @@ export interface HwEncodeOptions {
+     scaler?: "vulkan" | "cpu";
+     /** the renderer's id for this stream; events carry it and a stop for another id is ignored */
+     streamId?: string;
++    /** above 0: a change of size or rate during the stream; the units carry it */
++    take?: number;
++    /** a change whose size and rate have already given a picture: retried like any other stream */
++    proven?: boolean;
+     /** this process replaces an earlier one of the same stream (frameEncoder.ts) */
+     restarted?: boolean;
+     /** the one restart for a stalled encoder has been used */
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 38132ba..7e67df5 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -32,8 +32,8 @@ ipcRenderer.on(IpcEvents.DEVTOOLS_OPENED, () => onDevtoolsOpen());
+ ipcRenderer.on(IpcEvents.DEVTOOLS_CLOSED, () => onDevtoolsClose());
+ 
+ const frameStreams = new StreamRouter(router => {
+-    ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean, id?: string) =>
+-        router.unit(data, key, id)
++    ipcRenderer.on(IpcEvents.FRAME_HWENC_AU, (_, data: Uint8Array, key: boolean, id?: string, take?: number) =>
++        router.unit(data, key, id, take)
+     );
+     ipcRenderer.on(IpcEvents.FRAME_HWENC_PREVIEW, (_, frame: Uint8Array, id?: string) => router.preview(frame, id));
+     ipcRenderer.on(IpcEvents.FRAME_HWENC_ENDED, (_, code: number | null, log: string, id?: string) =>
+@@ -158,14 +158,21 @@ export const VesktopNative = {
+     /** Frame Cord: hardware-encoded Go Live (Steam Frame). */
+     frameEncoder: {
+         probe: () => invoke<{ ok: boolean; reason?: string }>(IpcEvents.FRAME_HWENC_PROBE),
+-        start: (o: { width: number; height: number; fps: number; bitrate?: number; streamId?: string }) =>
+-            invoke<boolean>(IpcEvents.FRAME_HWENC_START, o),
++        /** With take > 0 the running stream of that id changes over to a new encoder run. */
++        start: (o: {
++            width: number;
++            height: number;
++            fps: number;
++            bitrate?: number;
++            streamId?: string;
++            take?: number;
++        }) => invoke<boolean>(IpcEvents.FRAME_HWENC_START, o),
+         /** With a stream id, only stops that stream (a stale stop doesn't end a newer stream). */
+         stop: (streamId?: string) => invoke<void>(IpcEvents.FRAME_HWENC_STOP, streamId),
+         /** Listeners are kept per stream id; returns a function that removes just these. */
+         onFrames: (
+             streamId: string,
+-            onUnit: (data: Uint8Array, key: boolean) => void,
++            onUnit: (data: Uint8Array, key: boolean, take?: number) => void,
+             onEnded: (code: number | null, log: string) => void,
+             onPreview?: (frame: Uint8Array) => void
+         ) => frameStreams.add(streamId, onUnit, onEnded, onPreview)
+diff --git a/src/renderer/components/ScreenSharePicker.tsx b/src/renderer/components/ScreenSharePicker.tsx
+index 72ffb7d..a35c2a4 100644
+--- a/src/renderer/components/ScreenSharePicker.tsx
++++ b/src/renderer/components/ScreenSharePicker.tsx
+@@ -70,6 +70,8 @@ interface StreamSettings {
+ 
+ export interface StreamPick extends StreamSettings {
+     id: string;
++    /** Frame Cord: whether the dialog offered 1080p; what it showed is what must be sent */
++    hd?: boolean;
+ }
+ 
+ interface Source {
+@@ -336,9 +338,11 @@ function StreamSettingsUi({
+     source,
+     settings,
+     setSettings,
+-    skipPicker
++    skipPicker,
++    hdOffered
+ }: {
+     source: Source;
++    hdOffered: boolean;
+     settings: StreamSettings;
+     setSettings: Dispatch<SetStateAction<StreamSettings>>;
+     skipPicker: boolean;
+@@ -348,7 +352,6 @@ function StreamSettingsUi({
+     // Frame Cord: on the Steam Frame only what it can stream without the game lagging, 1080p only for
+     // the headset view with a hardware encoder and an account that may; Vesktop's options elsewhere.
+     // A stored 1080p that cannot be used now is shown as 720p and stays stored.
+-    const hdOffered = source.id === HEADSET_ID && offers1080();
+     const resolutions = streamResolutions(isFrame(), hdOffered);
+     const shown =
+         isFrame() && qualitySettings.resolution === "1080" && !hdOffered
+@@ -767,13 +770,17 @@ function ModalComponent({
+         }
+     }
+ 
++    // decided here, so that Go Live hands on what was last drawn: the encoder may answer any moment
++    const hdOffered = selected === HEADSET_ID && offers1080();
++
+     function handleGoLive() {
+         currentSettings = settings;
+         // before the dialog closes, so that there is no moment to press Discord's button again
+         if (isFrame()) coverGoLive("Getting ready");
+         submit({
+             id: selected!,
+-            ...settings
++            ...settings,
++            hd: hdOffered
+         });
+         close();
+     }
+@@ -805,6 +812,7 @@ function ModalComponent({
+                     settings={settings}
+                     setSettings={setSettings}
+                     skipPicker={skipPicker}
++                    hdOffered={hdOffered}
+                 />
+             )}
+         </Modal>
+diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
+index 58f626b..e938f66 100644
+--- a/src/renderer/components/settings/FrameWindow.tsx
++++ b/src/renderer/components/settings/FrameWindow.tsx
+@@ -38,7 +38,7 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
+         <SimpleErrorBoundary>
+             <VesktopSettingsSwitch
+                 title="SteamVR window"
+-                description="Discord in its own window in the room, also while a game runs. Not yet tried on a headset."
++                description="Discord in its own window in the room, also while a game runs. Beta: still being tested."
+                 value={on}
+                 onChange={v => (v ? switchOn() : (settings.frameWindow = false))}
+             />
+diff --git a/src/renderer/frame/headsetView.ts b/src/renderer/frame/headsetView.ts
+index 2e48e21..ca35322 100644
+--- a/src/renderer/frame/headsetView.ts
++++ b/src/renderer/frame/headsetView.ts
+@@ -118,14 +118,15 @@ async function snapshot(stream: MediaStream, abort?: Promise<unknown>) {
+ }
+ 
+ /** 1080p30 on the hardware encoder, or null when it gives no picture: then 720p, and not again in this run. */
+-async function startHd(camera: MediaDeviceInfo, firstFrameTimeoutMs: number) {
++async function startHd(camera: MediaDeviceInfo, firstFrameTimeoutMs: number, since: number) {
+     try {
+         const stream = await startHardwareStream({
+             width: 1920,
+             height: 1080,
+             fps: 30,
+             cameraDeviceId: camera.deviceId,
+-            firstFrameTimeoutMs
++            firstFrameTimeoutMs,
++            since
+         });
+         hd.live = true;
+         return stream;
+@@ -145,7 +146,21 @@ const choices = (thumb: string) => [
+     { id: DESKTOP_ID, name: "Flat desktop windows...", url: "" }
+ ];
+ 
+-type Picked = { pick: Awaited<ReturnType<typeof openScreenSharePicker>>; camera: MediaDeviceInfo | null };
++type Picked = {
++    pick: Awaited<ReturnType<typeof openScreenSharePicker>>;
++    camera: MediaDeviceInfo | null;
++    pickedAt: number;
++};
++
++let pressedAt = 0;
++/** For the log: when the last real click or key press was. Only the time, never what was pressed. */
++export function installPressClock(target: EventTarget = window) {
++    const note = (e: Event) => {
++        if (e.isTrusted) pressedAt = Date.now();
++    };
++    for (const type of ["pointerdown", "keydown"])
++        target.addEventListener(type, note, { capture: true, passive: true });
++}
+ 
+ /** Off the Frame: the camera and its picture first, then the picker. Null: no headset camera. */
+ async function pickWithPreview(): Promise<Picked | null> {
+@@ -165,7 +180,8 @@ async function pickWithPreview(): Promise<Picked | null> {
+         // Free the camera while the picker is open so it can reopen at the stream size
+         stopAll(preview);
+         preview = null;
+-        return { pick: await openScreenSharePicker(choices(thumb), false), camera };
++        const pick = await openScreenSharePicker(choices(thumb), false);
++        return { pick, camera, pickedAt: Date.now() };
+     } finally {
+         stopAll(preview);
+     }
+@@ -179,6 +195,7 @@ async function pickOnFrame(): Promise<Picked> {
+     const opened = Date.now();
+     const took = (what: string, extra?: object) =>
+         console.log(`[FrameCord] go-live ${what} ${JSON.stringify({ ms: Date.now() - opened, ...extra })}`);
++    took("requested", pressedAt ? { msAfterPress: opened - pressedAt } : {});
+     // The feed stays on while the dialog is open, so that Go Live does not wait for it again
+     const feed = VesktopNative.frameCamera;
+     const started = feed?.ensure().catch(() => {});
+@@ -214,10 +231,14 @@ async function pickOnFrame(): Promise<Picked> {
+         const later = Promise.all([thumbnail, encoder]).then(([url]) => url);
+         const picking = openScreenSharePicker(choices(""), false, later);
+         took("dialog");
+-        const pick = await picking;
++        const pick = await picking.catch(e => {
++            took("cancelled");
++            throw e;
++        });
+         unwanted();
++        const pickedAt = Date.now();
+         took("picked");
+-        if (pick.id === DESKTOP_ID) return { pick, camera: null };
++        if (pick.id === DESKTOP_ID) return { pick, camera: null, pickedAt };
+ 
+         coverGoLive("Starting the headset camera");
+         const camera = await device;
+@@ -225,7 +246,7 @@ async function pickOnFrame(): Promise<Picked> {
+         // Chromium shares one capture: the preview has to be gone before the stream's size is asked
+         await Promise.race([thumbnail, new Promise(r => setTimeout(r, PREVIEW_STOP_MS))]);
+         took("camera", { found: !!camera });
+-        return { pick, camera };
++        return { pick, camera, pickedAt };
+     } finally {
+         unwanted();
+         // a stream that starts now takes its own hold first; the feed stays on a while after the last one
+@@ -248,7 +269,7 @@ export async function getHeadsetDisplayMedia(
+     hd.hardware &&= isFrame();
+     const picked = isFrame() ? await pickOnFrame() : await pickWithPreview();
+     if (!picked) return null;
+-    const { pick, camera } = picked;
++    const { pick, camera, pickedAt } = picked;
+ 
+     if (pick.id === DESKTOP_ID || !camera) {
+         if (pick.id !== DESKTOP_ID) frameToast(NO_CAMERA_NOTICE);
+@@ -258,9 +279,10 @@ export async function getHeadsetDisplayMedia(
+     }
+ 
+     if (isFrame()) coverGoLive("Starting the video encoder");
+-    let quality = getQuality(offers1080());
++    // not more than the dialog showed: 1080p may have become possible only after its last drawing
++    let quality = getQuality(offers1080() && pick.hd !== false);
+     if (quality.resolution > 720 && isFrame()) {
+-        const stream = await startHd(camera, hdFirstFrameMs);
++        const stream = await startHd(camera, hdFirstFrameMs, pickedAt);
+         if (stream) {
+             console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, encoder: "hardware" })}`);
+             return stream;
+@@ -278,7 +300,8 @@ export async function getHeadsetDisplayMedia(
+                 width,
+                 height,
+                 fps: quality.frameRate,
+-                cameraDeviceId: camera.deviceId
++                cameraDeviceId: camera.deviceId,
++                since: pickedAt
+             });
+             console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, encoder: "hardware" })}`);
+             return hw;
+@@ -303,6 +326,7 @@ export async function getHeadsetDisplayMedia(
+     if (isFrame()) frameToast(SOFTWARE_NOTICE);
+     const track = stream.getVideoTracks()[0];
+     track.contentHint = pick.contentHint || "motion";
+-    console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, settings: track.getSettings?.() })}`);
++    const { width, height, frameRate } = track.getSettings?.() ?? {};
++    console.log(`[FrameCord] go-live headset ${JSON.stringify({ quality, camera: { width, height, frameRate } })}`);
+     return stream;
+ }
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 94ff7a1..dd60aff 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -12,9 +12,10 @@
+ // main process. Before that it is blank. The worker never sends a placeholder to viewers.
+ // If the swap can't happen (no encryption worker, codec isn't H.264, encoder stops), the
+ // placeholder is fed from the headset camera instead, i.e. the normal software path.
++// A change of size or frame rate during the stream restarts the encoder behind the same track.
+ 
+ import { uncoverGoLive } from "./goLiveCover";
+-import { getConnections } from "./streamStats";
++import { getConnections, hardwareSenders } from "./streamStats";
+ import { frameToast } from "./toast";
+ 
+ declare const MediaStreamTrackGenerator: new (init: { kind: "video" }) => MediaStreamTrack & {
+@@ -33,10 +34,38 @@ export const PLACEHOLDER_SIZE = { width: 288, height: 162 };
+ /** Said once when a headset stream has to run without the hardware encoder. */
+ export const SOFTWARE_NOTICE = "Streaming without the hardware encoder. Games may stutter.";
+ 
++export interface StreamSize {
++    width: number;
++    height: number;
++    fps: number;
++}
++
++const sizeText = (s: StreamSize) => `${s.width}x${s.height} at ${s.fps} fps`;
++const sameSize = (a: StreamSize, b: StreamSize) => a.width === b.width && a.height === b.height && a.fps === b.fps;
++
+ const sentSizes = new WeakMap<MediaStreamTrack, { width: number; height: number }>();
+ /** Size of the hardware-encoded picture behind a placeholder track (the track itself is PLACEHOLDER_SIZE). */
+ export const hardwareSize = (track: MediaStreamTrack) => sentSizes.get(track);
+ 
++const askedSizes = new WeakMap<MediaStreamTrack, () => StreamSize>();
++/** What was asked for last: while the encoder restarts, not yet what hardwareSize says. */
++export const hardwareAsked = (track: MediaStreamTrack) => askedSizes.get(track)?.();
++
++const changers = new WeakMap<MediaStreamTrack, (size: StreamSize) => boolean>();
++/**
++ * Asks a running stream of ours for another size or frame rate. True: the encoder has to restart for
++ * it, and the onQualityChanged listeners hear what runs afterwards. False: nothing to wait for.
++ */
++export const changeHardwareStream = (track: MediaStreamTrack, size: StreamSize) => !!changers.get(track)?.(size);
++
++type ChangeListener = (track: MediaStreamTrack, running: StreamSize, failed: StreamSize | null) => void;
++const changeListeners = new Set<ChangeListener>();
++/** Called after the encoder was restarted for a change; failed is the setting that gave no picture. */
++export function onQualityChanged(listener: ChangeListener) {
++    changeListeners.add(listener);
++    return () => void changeListeners.delete(listener);
++}
++
+ const fallbackListeners = new Set<(track: MediaStreamTrack) => void>();
+ /** Called when a running stream has changed over to the camera (software encoding). */
+ export function onSoftwareFallback(listener: (track: MediaStreamTrack) => void) {
+@@ -46,6 +75,8 @@ export function onSoftwareFallback(listener: (track: MediaStreamTrack) => void)
+ 
+ /** After a gap this long in the encoder's output (a restart), swapping gets its full time again. */
+ const ENCODER_GAP_MS = 1500;
++/** Several changes in a row are one restart: only the last one counts. */
++const CHANGE_DELAY_MS = 500;
+ /** The camera fallback is never larger than this: 1080p in software would stall the game. */
+ const MAX_SOFTWARE_HEIGHT = 720;
+ 
+@@ -104,6 +135,13 @@ function broadcast(msg: any) {
+ export interface OutboundInfo {
+     ssrc: number;
+     framesEncoded: number;
++    /** what WebRTC says it sent, and what the receiving end reported back about it */
++    bytesSent?: number;
++    pliCount?: number;
++    firCount?: number;
++    nackCount?: number;
++    packetsLost?: number;
++    roundTripTime?: number;
+ }
+ 
+ /** Find the SSRC Chromium uses for our track (and how many frames it encoded), via getStats on every open connection. */
+@@ -121,10 +159,19 @@ export async function findOutbound(
+             if (!sourceId) continue;
+             let found: OutboundInfo | null = null;
+             report.forEach((s: any) => {
+-                if (s.type === "outbound-rtp" && s.mediaSourceId === sourceId && s.ssrc != null)
+-                    found = { ssrc: s.ssrc, framesEncoded: s.framesEncoded ?? 0 };
++                if (s.type === "outbound-rtp" && s.mediaSourceId === sourceId && s.ssrc != null) {
++                    const { ssrc, framesEncoded = 0, bytesSent, pliCount, firCount, nackCount } = s;
++                    found = { ssrc, framesEncoded, bytesSent, pliCount, firCount, nackCount };
++                }
++            });
++            if (!found) continue;
++            const info = found as OutboundInfo;
++            report.forEach((s: any) => {
++                if (s.type !== "remote-inbound-rtp" || s.ssrc !== info.ssrc) return;
++                info.packetsLost = s.packetsLost;
++                info.roundTripTime = s.roundTripTime;
+             });
+-            if (found) return found;
++            return info;
+         } catch {
+             // closed meanwhile
+         }
+@@ -152,6 +199,10 @@ export interface HwStreamOptions {
+     find?: typeof findOutbound;
+     /** Only return once the encoder has delivered a picture; throw when none came after this long. */
+     firstFrameTimeoutMs?: number;
++    /** For the log: when the source was picked. */
++    since?: number;
++    /** For tests: how long a change waits for a newer one. */
++    changeDelayMs?: number;
+ }
+ 
+ export async function hardwareEncodingAvailable() {
+@@ -188,6 +239,14 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     let fallbackCamera: MediaStream | null = null;
+     let ssrc: number | null = null;
+     let timestamp = 0;
++    /** what the encoder delivers, and what the page asked for last */
++    let running: StreamSize = { width, height, fps };
++    let wanted = running;
++    let stepFps = fps;
++    /** which encoder run of this stream the units must come from */
++    let take = 0;
++    let changing = false;
++    let deadline = 0;
+     let unsubscribe: () => void = () => {};
+     let monitor: ReturnType<typeof setTimeout> | null = null;
+     // progress bookkeeping for the stall check
+@@ -202,9 +261,11 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     const sent = { units: 0, keys: 0, bytes: 0 };
+     let swapped = 0;
+     let reportedAt = 0;
+-    /** set while firstFrameTimeoutMs is waited for */
++    let rtpBytes = 0;
++    /** set while a first picture is waited for: at the start of a 1080p stream and after a change */
+     let firstFrame: ((got: boolean) => void) | null = null;
+     sentSizes.set(generator, { width, height });
++    const msSincePick = () => (o.since === undefined ? {} : { msSincePick: Date.now() - o.since });
+ 
+     const writePlaceholder = () => {
+         // the sink is behind: skip this frame instead of queueing up
+@@ -212,7 +273,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         // unit, and viewers then freeze until the next keyframe. desiredSize is often 0 or -1
+         // in normal operation (the queue holds one frame), so 0 must not mean "skip".
+         if (writer.desiredSize !== null && writer.desiredSize <= -MAX_QUEUED_PLACEHOLDERS) return;
+-        timestamp += Math.round(1e6 / fps);
++        timestamp += Math.round(1e6 / stepFps);
+         // only while the worker is known to swap: until then a placeholder could reach viewers
+         const own = mode === "hardware" && preview && Date.now() - previewAt < PREVIEW_STALE_MS ? preview : null;
+         const frame = new VideoFrame(own ?? blank, {
+@@ -226,6 +287,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     };
+ 
+     const stopHardware = () => {
++        if (ssrc != null) hardwareSenders.delete(ssrc);
+         VesktopNative.frameEncoder.stop(id).catch(() => {});
+         broadcast({ frameCordHw: false, id });
+         if (activeStream?.id === id) activeStream = null;
+@@ -234,7 +296,10 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     /** Everything this stream registered, so a failed or finished stream leaves nothing behind. */
+     const release = () => {
+         mode = "stopped";
++        firstFrame?.(false);
+         sentSizes.delete(generator);
++        changers.delete(generator);
++        if (ssrc != null) hardwareSenders.delete(ssrc);
+         unsubscribe();
+         workerListeners.delete(onWorker);
+         if (monitor) clearTimeout(monitor);
+@@ -246,37 +311,35 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         if (mode === "fallback" || mode === "stopped") return;
+         log(`falling back to software encoding: ${reason}`, extra);
+         mode = "fallback";
++        firstFrame?.(false);
+         stopHardware();
+         sentSizes.delete(generator);
+         frameToast(SOFTWARE_NOTICE);
+-        const cameraHeight = Math.min(height, MAX_SOFTWARE_HEIGHT);
++        const asked = wanted;
+         try {
+             fallbackCamera = await navigator.mediaDevices.getUserMedia({
+-                video: {
+-                    deviceId: { exact: o.cameraDeviceId },
+-                    height: { ideal: cameraHeight, max: cameraHeight },
+-                    frameRate: { ideal: fps, max: fps },
+-                    resizeMode: "crop-and-scale"
+-                } as MediaTrackConstraints
++                video: { deviceId: { exact: o.cameraDeviceId }, ...cameraQuality() } as MediaTrackConstraints
+             });
+             if (mode !== "fallback") return stopTracks(fallbackCamera);
++            if (wanted !== asked) changeCamera();
+             const reader = new MediaStreamTrackProcessor({
+                 track: fallbackCamera.getVideoTracks()[0]
+             }).readable.getReader();
+-            let first = true;
++            let told = 0;
+             for (;;) {
+                 const { value, done } = await reader.read();
+                 if (done || mode !== "fallback") {
+                     value?.close();
+                     break;
+                 }
++                const { displayHeight } = value;
+                 await writer.write(value).catch(() => value.close());
+-                // the track has its new size now
+-                if (first) {
++                // the track has a new size now: at the start, and when the page asked for another
++                if (displayHeight !== told) {
+                     fallbackListeners.forEach(l => l(generator));
+                     uncoverGoLive("live, encoded in software");
+                 }
+-                first = false;
++                told = displayHeight;
+             }
+         } catch (e) {
+             log("fallback camera failed, ending the stream", String(e));
+@@ -285,6 +348,86 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         }
+     }
+ 
++    /** The page's choice as camera constraints, never more than the software encoder can take. */
++    function cameraQuality() {
++        const h = Math.min(wanted.height, MAX_SOFTWARE_HEIGHT);
++        return {
++            height: { ideal: h, max: h },
++            frameRate: { ideal: wanted.fps, max: wanted.fps },
++            resizeMode: "crop-and-scale"
++        };
++    }
++
++    function changeCamera() {
++        fallbackCamera
++            ?.getVideoTracks()[0]
++            .applyConstraints(cameraQuality() as MediaTrackConstraints)
++            .catch(e => log("the camera could not change its size or frame rate", String(e)));
++    }
++
++    const encoding = () => mode === "starting" || mode === "hardware";
++
++    /** A new encoder run at this size behind the same track. True once its first picture is there. */
++    async function restart(size: StreamSize) {
++        stepFps = size.fps;
++        const got = new Promise<boolean>(resolve => {
++            firstFrame = ok => {
++                firstFrame = null;
++                resolve(ok);
++            };
++        });
++        const request = { width: size.width, height: size.height, fps: size.fps, streamId: id, take: ++take };
++        try {
++            if (!(await VesktopNative.frameEncoder.start(request))) firstFrame?.(false);
++        } catch (e) {
++            log("hardware encoder restart failed", String(e));
++            firstFrame?.(false);
++        }
++        // no time limit of our own: the main process gives up on a silent encoder, but not on a paused camera
++        return got;
++    }
++
++    /** One restart at a time, until the encoder runs with what was asked for last. */
++    async function change() {
++        changing = true;
++        await new Promise(r => setTimeout(r, o.changeDelayMs ?? CHANGE_DELAY_MS));
++        let up = true;
++        let failed: StreamSize | null = null;
++        while (encoding() && !(up && sameSize(wanted, running))) {
++            const next = wanted;
++            const since = lastAuAt || Date.now();
++            up = await restart(next);
++            if (!encoding()) break;
++            if (up) {
++                running = next;
++                sentSizes.set(generator, { width: next.width, height: next.height });
++                deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
++                log(`changed to ${sizeText(next)}, ${Date.now() - since} ms without a picture`);
++            } else if (sameSize(next, running)) {
++                // the camera can do what was chosen, also what the encoder could not
++                wanted = failed ?? wanted;
++                fallBack(`no picture at ${sizeText(next)} any more`);
++            } else {
++                failed = next;
++                log(`no picture at ${sizeText(next)}, going back to ${sizeText(running)}`);
++                if (wanted === next) wanted = running;
++            }
++        }
++        changing = false;
++        if (encoding()) changeListeners.forEach(l => l(generator, running, failed));
++    }
++
++    askedSizes.set(generator, () => wanted);
++    changers.set(generator, size => {
++        wanted = size;
++        if (mode === "fallback") changeCamera();
++        if (!encoding()) return false;
++        if (changing) return true;
++        if (sameSize(wanted, running)) return false;
++        change();
++        return true;
++    });
++
+     /** Ends the track on our side and tells its consumers, like a device that went away. */
+     function endStream() {
+         uncoverGoLive("the stream ended");
+@@ -303,7 +446,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         if (d.frameCordConfirmed && mode === "starting") {
+             mode = "hardware";
+             lastSwapAt = Date.now();
+-            log("streaming with the hardware encoder", { width, height, fps, ssrc });
++            log("streaming with the hardware encoder", { ...running, ssrc, ...msSincePick() });
+             uncoverGoLive("live");
+         } else if (d.frameCordSwaps !== undefined && worker) {
+             const more = d.frameCordSwaps - (swapCounts.get(worker) ?? 0);
+@@ -318,8 +461,10 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+ 
+     unsubscribe = VesktopNative.frameEncoder.onFrames(
+         id,
+-        (data, key) => {
+-            if (mode === "fallback" || mode === "stopped") return;
++        (data, key, unitTake = 0) => {
++            // a unit of the run before a change may still be on its way
++            if (mode === "fallback" || mode === "stopped" || unitTake !== take) return;
++            if (!lastAuAt) log("first picture from the encoder", msSincePick());
+             firstFrame?.(true);
+             if (Date.now() - lastAuAt > ENCODER_GAP_MS) lastSwapAt = Math.max(lastSwapAt, Date.now());
+             lastAuAt = Date.now();
+@@ -387,7 +532,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+ 
+     // Learn the SSRC of our track once Discord has added it to a connection, then keep
+     // checking: the SSRC changes when the connection is renegotiated or the worker re-created.
+-    const deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
++    deadline = Date.now() + (o.confirmTimeoutMs ?? 8000);
+     async function check() {
+         monitor = null;
+         let info: OutboundInfo | null = null;
+@@ -401,6 +546,8 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         if (info) {
+             if (info.ssrc !== ssrc) {
+                 if (ssrc != null) log("track SSRC changed", { from: ssrc, to: info.ssrc });
++                if (ssrc != null) hardwareSenders.delete(ssrc);
++                rtpBytes = 0;
+                 ssrc = info.ssrc;
+                 activeStream = { id, ssrc };
+                 broadcast({ frameCordHw: true, ssrc, id });
+@@ -411,7 +558,16 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+                 lastEncodedAt = t;
+             }
+         }
+-        if (mode === "starting" && t > deadline) {
++        // marked from the start: until the swap works, nothing of it goes out
++        if (ssrc != null) {
++            hardwareSenders.set(
++                ssrc,
++                mode === "hardware"
++                    ? `the hardware encoder's ${sizeText(running)}`
++                    : "nothing yet, the stream is starting"
++            );
++        }
++        if (mode === "starting" && !changing && t > deadline) {
+             return fallBack(ssrc == null ? "stream not found in any connection" : "worker never swapped a frame");
+         }
+         // Chromium keeps encoding placeholders and units keep coming, yet none is swapped:
+@@ -421,7 +577,21 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         }
+         if (mode === "hardware" && t - reportedAt >= REPORT_MS) {
+             reportedAt = t;
+-            log("sending", { ...sent, swapped, brightness: brightness() });
++            // units and bytes are the encoder's since the last line, rtpBytes what WebRTC sent in that time
++            const rtp = info?.bytesSent === undefined ? undefined : info.bytesSent - rtpBytes;
++            rtpBytes = info?.bytesSent ?? rtpBytes;
++            const rtt = info?.roundTripTime;
++            log("sending", {
++                ...sent,
++                swapped,
++                brightness: brightness(),
++                rtpBytes: rtp,
++                pli: info?.pliCount,
++                fir: info?.firCount,
++                nack: info?.nackCount,
++                lost: info?.packetsLost,
++                rttMs: rtt === undefined ? undefined : Math.round(rtt * 1000)
++            });
+             sent.units = sent.keys = sent.bytes = swapped = 0;
+         }
+         monitor = setTimeout(check, ssrc == null || mode === "starting" ? 250 : pollMs);
+diff --git a/src/renderer/frame/streamStats.ts b/src/renderer/frame/streamStats.ts
+index 62d2e5a..0833a1f 100644
+--- a/src/renderer/frame/streamStats.ts
++++ b/src/renderer/frame/streamStats.ts
+@@ -13,6 +13,9 @@ const INTERVAL_MS = 10_000;
+ const connections = new Set<RTCPeerConnection>();
+ const previous = new Map<string, { framesEncoded: number; totalEncodeTime: number }>();
+ 
++/** Senders (by SSRC) whose encoded frames are swapped for the hardware encoder's (hwStream.ts). */
++export const hardwareSenders = new Map<number, string>();
++
+ export interface VideoSendStats {
+     encoder: string;
+     hardware: boolean | null;
+@@ -22,6 +25,9 @@ export interface VideoSendStats {
+     fps: number;
+     msPerFrame: number | null;
+     limitedBy: string;
++    /** set on the placeholder of a hardware stream: the numbers above are not what viewers get */
++    placeholder?: true;
++    viewersGet?: string;
+ }
+ 
+ /** Summarise the outbound video entries of one getStats() report. */
+@@ -34,6 +40,7 @@ export function summarize(report: RTCStatsReport, prev = previous): VideoSendSta
+         const frames = s.framesEncoded - (last?.framesEncoded ?? 0);
+         const time = (s.totalEncodeTime ?? 0) - (last?.totalEncodeTime ?? 0);
+         prev.set(s.id, { framesEncoded: s.framesEncoded, totalEncodeTime: s.totalEncodeTime ?? 0 });
++        const hw = hardwareSenders.get(s.ssrc);
+         out.push({
+             encoder: s.encoderImplementation ?? "unknown",
+             hardware: typeof s.powerEfficientEncoder === "boolean" ? s.powerEfficientEncoder : null,
+@@ -42,7 +49,8 @@ export function summarize(report: RTCStatsReport, prev = previous): VideoSendSta
+             height: s.frameHeight ?? 0,
+             fps: Math.round(s.framesPerSecond ?? 0),
+             msPerFrame: frames > 0 ? Math.round((time / frames) * 1000 * 10) / 10 : null,
+-            limitedBy: s.qualityLimitationReason ?? "unknown"
++            limitedBy: s.qualityLimitationReason ?? "unknown",
++            ...(hw && { placeholder: true, viewersGet: hw })
+         });
+     });
+     return out;
+diff --git a/src/renderer/patches/screenShareFixes.ts b/src/renderer/patches/screenShareFixes.ts
+index 92e3aba..8ac3920 100644
+--- a/src/renderer/patches/screenShareFixes.ts
++++ b/src/renderer/patches/screenShareFixes.ts
+@@ -9,11 +9,18 @@ import { FluxDispatcher } from "@vencord/types/webpack/common";
+ import { currentSettings } from "renderer/components/ScreenSharePicker";
+ import { installCameraOnDemand } from "renderer/frame/cameraOnDemand";
+ import { covered } from "renderer/frame/goLiveCover";
+-import { getHeadsetDisplayMedia } from "renderer/frame/headsetView";
+-import { hardwareSize, onSoftwareFallback } from "renderer/frame/hwStream";
++import { getHeadsetDisplayMedia, installPressClock } from "renderer/frame/headsetView";
++import {
++    changeHardwareStream,
++    hardwareAsked,
++    hardwareSize,
++    onQualityChanged,
++    onSoftwareFallback
++} from "renderer/frame/hwStream";
+ import { oneAtATime } from "renderer/frame/oneAtATime";
+-import { clampQuality, defaultQuality, hd, isFrame, resetQualityOnce } from "renderer/frame/sources";
++import { clampQuality, defaultQuality, hd, isFrame, offers1080, resetQualityOnce } from "renderer/frame/sources";
+ import { installStreamStats } from "renderer/frame/streamStats";
++import { frameToast } from "renderer/frame/toast";
+ import { State } from "renderer/settings";
+ import { isLinux } from "renderer/utils";
+ 
+@@ -79,7 +86,26 @@ function applyStreamQuality(conn: any, track: MediaStreamTrack) {
+             : { type: "source", width: 0, height: 0 };
+     }
+ 
+-    logger.info("Applied stream quality", { width, height, frameRate, bitrateMax, track: settings });
++    // as text: the log file has only "[object Object]" for an object
++    const applied = { width: sent?.width ?? width, height: sent?.height ?? height, frameRate, bitrateMax };
++    console.log(`[FrameCord] stream-quality ${JSON.stringify({ ...applied, hardware: !!sent })}`);
++}
++
++/**
++ * Frame Cord: not for the hardware encoder's placeholder. It has its own size, and Chromium keeps a track to its
++ * frame rate by dropping frames: each one dropped is a picture of the encoder that viewers miss.
++ */
++async function limitTrack(track: MediaStreamTrack, resolution: number, frameRate: number) {
++    if (!hardwareSize(track)) await track.applyConstraints(getTrackConstraints(resolution, frameRate));
++}
++
++/** The stored quality to a running stream: the track, then Discord's limits. */
++async function applyToStream(conn: any, track: MediaStreamTrack) {
++    const { resolution, frameRate } = getStreamQuality();
++    await limitTrack(track, resolution, frameRate);
++    applyStreamQuality(conn, track);
++    conn.updateVideoQuality();
++    conn.handleVideo(conn.input.getVideoStreamId());
+ }
+ 
+ addPatch({
+@@ -170,26 +196,43 @@ addPatch({
+         try {
+             if (!quality) return;
+ 
+-            // Discord's own stream menu offers more; keep to the Frame's options (a running
+-            // stream's encoder keeps its size, so 1080p only where it already is)
+-            quality = clampQuality(quality.resolution, quality.frameRate, isFrame(), hd.live);
++            const conns: any[] = [];
++            engine.eachConnection((c: any) => c.streamUserId === c.userId && conns.push(c), "stream");
++            const trackOf = (conn: any): MediaStreamTrack | undefined =>
++                conn.input.getVideoStream()?.getVideoTracks()[0];
++            const hardware = conns.map(trackOf).find(t => t && hardwareSize(t));
++            const asked = { resolution: Number(quality.resolution), frameRate: Number(quality.frameRate) };
++
++            // Discord's own stream menu offers more; keep to the Frame's options. 1080p needs the
++            // hardware encoder, and as in the Go Live dialog 60 fps leaves it for 720p.
++            const toSixty = !!hardware && hardwareAsked(hardware)?.height === 1080 && asked.frameRate > 45;
++            const allow1080 = hardware ? offers1080() && !toSixty : hd.live;
++            quality = clampQuality(asked.resolution, asked.frameRate, isFrame(), allow1080);
+             State.store.screenshareQuality = {
+                 resolution: String(quality.resolution),
+                 frameRate: String(quality.frameRate)
+             };
+ 
+-            const conns: any[] = [];
+-            engine.eachConnection((c: any) => c.streamUserId === c.userId && conns.push(c), "stream");
++            // The menu shows what was asked for, and hands on both values again with the next pick: it
++            // has to know what is really sent. This comes back here once, with values that stay as they are.
++            if (quality.resolution !== asked.resolution || quality.frameRate !== asked.frameRate) {
++                FluxDispatcher.dispatch({ type: "STREAM_UPDATE_SETTINGS", preset: PRESET_CUSTOM, ...quality });
++                if (asked.resolution >= 1080 && quality.resolution < 1080 && !toSixty) {
++                    frameToast(`1080p is not available. Staying at ${quality.resolution}p.`);
++                }
++            }
+ 
++            const { resolution: height, frameRate: fps } = quality;
++            const size = { width: Math.round((height * 16) / 9 / 2) * 2, height, fps };
+             for (const conn of conns) {
+-                const track: MediaStreamTrack | undefined = conn.input.getVideoStream()?.getVideoTracks()[0];
++                const track = trackOf(conn);
+                 if (!track) continue;
+ 
+                 try {
+-                    await track.applyConstraints(getTrackConstraints(quality.resolution, quality.frameRate));
+-                    applyStreamQuality(conn, track);
+-                    conn.updateVideoQuality();
+-                    conn.handleVideo(conn.input.getVideoStreamId());
++                    appliedTo.set(track, conn);
++                    // the encoder restarts first; the limits follow when it has (onQualityChanged)
++                    if (height && changeHardwareStream(track, size)) continue;
++                    await applyToStream(conn, track);
+                 } catch (e) {
+                     logger.error("Failed to update stream quality", e);
+                 }
+@@ -214,6 +257,7 @@ async function getVirtmic() {
+ if (isFrame()) {
+     installStreamStats();
+     installCameraOnDemand();
++    installPressClock();
+     // a hardware stream changed over to the camera: that is 720p at most, tell Discord
+     onSoftwareFallback(track => {
+         hd.live = false;
+@@ -228,6 +272,22 @@ if (isFrame()) {
+     });
+ }
+ 
++// a headset stream's encoder was restarted for another quality (or could not be, and went back)
++onQualityChanged((track, running, failed) => {
++    hd.live = running.height > 720;
++    if (failed) {
++        if (failed.height > 720) hd.failed = true;
++        const { height: resolution, fps: frameRate } = running;
++        frameToast(`${failed.height}p at ${failed.fps} fps did not work. Back to ${resolution}p at ${frameRate} fps.`);
++        // the stored choice and Discord's menu say what really runs
++        State.store.screenshareQuality = { resolution: String(resolution), frameRate: String(frameRate) };
++        FluxDispatcher.dispatch({ type: "STREAM_UPDATE_SETTINGS", preset: PRESET_CUSTOM, resolution, frameRate });
++    }
++    const conn = appliedTo.get(track);
++    if (!conn) return;
++    applyToStream(conn, track).catch(e => logger.error("Failed to apply the quality after the restart", e));
++});
++
+ const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia;
+ const getDisplayMedia: MediaDevices["getDisplayMedia"] = async function (this: MediaDevices, opts) {
+     // our picker runs while this is pending, so the quality is final once it resolves
+@@ -240,7 +300,7 @@ const getDisplayMedia: MediaDevices["getDisplayMedia"] = async function (this: M
+     if (currentSettings?.contentHint) track.contentHint = currentSettings.contentHint;
+ 
+     try {
+-        await track.applyConstraints(getTrackConstraints(resolution, frameRate));
++        await limitTrack(track, resolution, frameRate);
+     } catch (e) {
+         logger.error("Failed to apply constraints", e);
+     }
+diff --git a/src/shared/frameStreams.ts b/src/shared/frameStreams.ts
+index fad5ca6..f30e95a 100644
+--- a/src/shared/frameStreams.ts
++++ b/src/shared/frameStreams.ts
+@@ -8,7 +8,7 @@
+ // to. Listeners are kept per stream id, so a newer stream never loses its listeners to an
+ // older one's cleanup. Pure (no Electron) so the tests can load it.
+ 
+-type OnUnit = (data: Uint8Array, key: boolean) => void;
++type OnUnit = (data: Uint8Array, key: boolean, take?: number) => void;
+ type OnEnded = (code: number | null, log: string) => void;
+ type OnPreview = (frame: Uint8Array) => void;
+ 
+@@ -39,8 +39,8 @@ export class StreamRouter {
+         return this.streams.size === 1 ? [...this.streams.values()][0] : undefined;
+     }
+ 
+-    unit(data: Uint8Array, key: boolean, id?: string) {
+-        this.target(id)?.onUnit(data, key);
++    unit(data: Uint8Array, key: boolean, id?: string, take?: number) {
++        this.target(id)?.onUnit(data, key, take);
+     }
+ 
+     preview(frame: Uint8Array, id?: string) {

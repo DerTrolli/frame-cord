@@ -167,6 +167,83 @@ test("stopping the returned track stops the camera", async () => {
     eq(liveCams(), 0, "live camera tracks");
 });
 
+// ---- on the Frame the picker opens at once ----
+/** A Frame whose camera feed takes until ready() is called. */
+async function onFrame(run) {
+    const saved = window.VesktopNative, toasts = [];
+    const feed = { ensured: 0, released: 0 };
+    let ready;
+    const up = new Promise(r => (ready = r));
+    window.Vencord = { Webpack: { Common: { showToast: t => toasts.push(t.text) } } };
+    window.VesktopNative = {
+        ...saved,
+        frame: { isGamescope: true },
+        frameCamera: { ensure: () => (feed.ensured++, up), release: async () => void feed.released++ }
+    };
+    try {
+        await run({ feed, ready, toasts });
+    } finally { window.VesktopNative = saved; delete window.Vencord; }
+}
+const until = async (what, f) => {
+    for (let i = 0; i < 100 && !f(); i++) await sleep(50);
+    assert(f(), what);
+};
+
+test("on the Frame: the picker is there before the camera feed, and its picture follows", () => onFrame(async F => {
+    let close;
+    __pickerImpl = () => new Promise((_, reject) => (close = reject));
+    const asked = hv.getHeadsetDisplayMedia(q(720, 30)).catch(e => e.message);
+    await until("picker open", () => __pickerCalls.length === 1);
+    eq([F.feed.ensured, __gumCalls.length], [1, 0], "the feed is asked for, nothing is waited for");
+    eq(__pickerCalls[0].sources[0].url, "", "no picture yet");
+    F.ready();
+    assert((await __pickerCalls[0].headsetPicture).startsWith("data:image/jpeg"), "the picture comes later");
+    eq([liveCams(), F.feed.released], [0, 0], "the camera is free again, the feed is held while the picker is open");
+    close(new Error("closed"));
+    eq(await asked, "closed", "cancel");
+    eq(F.feed.released, 1, "let go on cancel");
+}));
+test("on the Frame: picking and starting before the picture is there works", () => onFrame(async F => {
+    __pickerImpl = pick(HEAD);
+    const asked = hv.getHeadsetDisplayMedia(q(480, 30));
+    await until("picker open", () => __pickerCalls.length === 1);
+    F.ready();
+    const ms = await asked;
+    eq(ms.getVideoTracks()[0].getSettings().height, 480, "stream at the picked size");
+    eq(liveCams(), 1, "only the stream holds the camera: the preview is gone or never opened");
+    eq(F.feed.released, 1, "the picker's hold is let go");
+}));
+test("on the Frame: closing before the camera is up never opens it", () => onFrame(async F => {
+    __pickerImpl = () => Promise.reject(new Error("closed"));
+    let err;
+    try { await hv.getHeadsetDisplayMedia(q(720, 30)); } catch (e) { err = e.message; }
+    eq([err, F.feed.released], ["closed", 1], "cancelled and let go");
+    F.ready();
+    await sleep(500);
+    eq(__gumCalls.length, 0, "no preview is opened afterwards");
+}));
+test("on the Frame: a camera that does not show up is said, and normal screen share follows", () => onFrame(async F => {
+    window.__cameraLabel = "Integrated Webcam";
+    __pickerImpl = pick(HEAD);
+    F.ready();
+    eq(await hv.getHeadsetDisplayMedia(q(720, 30)), null, "result");
+    eq(await __pickerCalls[0].headsetPicture, "", "no preview");
+    eq(F.toasts, ["The headset camera did not start."], "said");
+    eq([__virmicStops, F.feed.released], [1, 1], "audio capture and feed let go");
+}));
+test("on the Frame: a camera that gives no frames does not leave the picker or the stream waiting", () => onFrame(async F => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = () => new Promise(() => {}); // what play() does without frames
+    try {
+        __pickerImpl = () => new Promise(() => {});
+        hv.getHeadsetDisplayMedia(q(720, 30));
+        await until("picker open", () => __pickerCalls.length === 1);
+        F.ready();
+        const picture = await Promise.race([__pickerCalls[0].headsetPicture, sleep(6000).then(() => "hung")]);
+        eq([picture, liveCams()], ["", 0], "given up, camera free");
+    } finally { HTMLMediaElement.prototype.play = play; }
+}));
+
 // ---- streamStats: real loopback WebRTC in Chromium ----
 async function loopback() {
     const a = new RTCPeerConnection(), b = new RTCPeerConnection();
@@ -442,3 +519,46 @@ test("lite style: a page with no document element yet does not throw; the style 
 test("lite style: nothing is injected off the Frame at import (no listeners, no style)", () => {
     eq(document.getElementById("frame-cord-lite"), null, "no style");
 });
+
+// ---- what the dialog showed is what is sent; the press that asked for it ---------------------------
+test("1080p: not sent when the dialog did not offer it, though it could be by the time of the pick", () => onFrame(async F => {
+    F.ready();
+    const asked = [];
+    for (const shown of [false, true]) {
+        __pickerImpl = async () => {
+            // the encoder has answered and the account may
+            src.hd.hardware = true;
+            return { id: HEAD, hd: shown };
+        };
+        window.Vencord = { Webpack: { Common: { UserStore: { getCurrentUser: () => ({ premiumType: 2 }) } } } };
+        VesktopNative.frameEncoder = { probe: async () => ({ ok: true }) };
+        const s = await hv.getHeadsetDisplayMedia(allow1080 => (asked.push(allow1080), { resolution: 240, frameRate: 30 }));
+        s.getTracks().forEach(t => t.stop());
+        delete VesktopNative.frameEncoder;
+    }
+    eq(asked, [false, true], "1080p allowed only where it was shown");
+    delete window.Vencord;
+    src.hd.hardware = false;
+}));
+test("go-live: the log says how long before the request the last real press was, and nothing about it", () => onFrame(async F => {
+    const handlers = {};
+    hv.installPressClock({ addEventListener: (type, f, o) => (handlers[type] = [f, o]) });
+    eq(Object.keys(handlers), ["pointerdown", "keydown"], "listens to");
+    for (const [, o] of Object.values(handlers)) eq(o, { capture: true, passive: true }, "only watches");
+    const logs = [], log = console.log;
+    console.log = (...a) => logs.push(a.join(" "));
+    try {
+        const ask = async () => {
+            __pickerImpl = () => Promise.reject(new Error("closed"));
+            await hv.getHeadsetDisplayMedia(q(240, 30)).catch(() => {});
+            return JSON.parse(logs.filter(l => l.includes("go-live requested")).at(-1).replace(/^[^{]*/, ""));
+        };
+        handlers.keydown[0]({ isTrusted: false, key: "secret" });
+        eq(Object.keys(await ask()), ["ms"], "an event the page made itself does not count");
+        handlers.pointerdown[0]({ isTrusted: true });
+        await sleep(50);
+        const after = await ask();
+        assert(after.msAfterPress >= 50 && after.msAfterPress < 5000, "time: " + JSON.stringify(after));
+        assert(!logs.join().includes("secret"), "no key");
+    } finally { console.log = log; }
+}));
