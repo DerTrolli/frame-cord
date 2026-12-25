@@ -303,5 +303,5 @@ Dropped: software scaling (three times the CPU, measured), HEVC (crashes in ffmp
 ## Notes for whoever continues
 
 - Patch numbers: [work plan](ROADMAP.md#how-the-drafts-got-to-main).
-- When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler (from the code).
+- When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler, and a GPU that passes the colour check but gives no picture in the stream is tried again on every stream (from the code).
 - The cloud environment could not reach the npm registry, so `app/build.sh --check` only runs in CI (`app.yml`, on every push to a branch).

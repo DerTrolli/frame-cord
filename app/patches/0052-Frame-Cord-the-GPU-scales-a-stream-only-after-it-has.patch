@@ -12,12 +12,12 @@ headset that takes 22 instead of 7 % of one core (measured Dec 20). The log says
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
 ---
- src/main/frameEncoder.ts     | 52 ++++++++++++++++++++-
+ src/main/frameEncoder.ts     | 55 +++++++++++++++++++++-
  src/main/frameEncoderCore.ts | 90 ++++++++++++++++++++++++++++++------
- 2 files changed, 127 insertions(+), 15 deletions(-)
+ 2 files changed, 130 insertions(+), 15 deletions(-)
 
 diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
-index fce0bcb..4664f87 100644
+index fce0bcb..15ce028 100644
 --- a/src/main/frameEncoder.ts
 +++ b/src/main/frameEncoder.ts
 @@ -21,6 +21,9 @@ import {
@@ -30,7 +30,7 @@ index fce0bcb..4664f87 100644
      ffmpegCommand,
      findHeadsetCameraDevice,
      HwEncodeOptions,
-@@ -118,6 +121,44 @@ function askCamera(device: string, answer: (delivers: boolean) => void) {
+@@ -118,6 +121,46 @@ function askCamera(device: string, answer: (delivers: boolean) => void) {
      }));
  }
  
@@ -39,6 +39,7 @@ index fce0bcb..4664f87 100644
 +const CHECK_SIZE = { width: 1280, height: 720 };
 +/** The colour check: running, or what it found on this device. */
 +let gpuCheck: Promise<boolean> | null = null;
++let checking: ChildProcess | null = null;
 +
 +/**
 + * Whether the GPU may scale the stream: only after it has given one known picture its right colours.
@@ -56,7 +57,8 @@ index fce0bcb..4664f87 100644
 +            env: systemEnv(),
 +            maxBuffer: 1 << 24
 +        } as const;
-+        const proc = execFile(cmd, args, { ...options, encoding: "buffer" }, (err, picture, stderr) => {
++        const proc = (checking = execFile(cmd, args, { ...options, encoding: "buffer" }, (err, picture, stderr) => {
++            checking = null;
 +            const failed =
 +                err && (err.killed ? "no answer in time" : stderr.toString().trim().slice(-500) || err.message);
 +            const fault = failed || colourCheckFault(picture, CHECK_SIZE);
@@ -65,7 +67,7 @@ index fce0bcb..4664f87 100644
 +            const verdict = fault ? `not right on the GPU, the CPU scales: ${fault}` : "right on the GPU";
 +            console.log(`[FrameCord] hw-encode colour check: ${verdict} (${Date.now() - startedAt} ms)`);
 +            resolve(!fault);
-+        });
++        }));
 +        // it may end before it has read the picture; its exit says why
 +        proc.stdin?.on("error", () => {});
 +        proc.stdin?.end(colourCheckPicture());
@@ -75,7 +77,15 @@ index fce0bcb..4664f87 100644
  /** ffmpeg runs in its own process group, so the whole group can be signalled. */
  function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
      try {
-@@ -313,7 +354,11 @@ function senderGone(sender: WebContents) {
+@@ -165,6 +208,7 @@ export function stop() {
+ 
+ /** On app quit: no grace period, nothing may outlive us. */
+ function killNow() {
++    checking?.kill("SIGKILL"); // its time limit would end with the app
+     if (current) killGroup(current.proc, "SIGKILL");
+     stop();
+ }
+@@ -313,7 +357,11 @@ function senderGone(sender: WebContents) {
  export function registerFrameEncoder() {
      app.on("before-quit", killNow);
      app.on("will-quit", killNow);
@@ -88,7 +98,7 @@ index fce0bcb..4664f87 100644
      handle(IpcEvents.FRAME_HWENC_START, async (e, o: HwEncodeOptions) => {
          if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
          const { sender } = e;
-@@ -345,9 +390,12 @@ export function registerFrameEncoder() {
+@@ -345,9 +393,12 @@ export function registerFrameEncoder() {
              }
              holdsCamera = true;
          }

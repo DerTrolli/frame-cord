@@ -703,6 +703,7 @@ function checkScenario(answer, extra = {}) {
     fs.writeFileSync(path.join(dir, "wrong"), stripes(1280, 720, RED_ONLY));
     fs.writeFileSync(f, `#!/bin/bash
 case "$*" in *-encoders*) echo " V..... h264_v4l2m2m"; exit 0;; esac
+case "$*" in *"-i pipe:0"*) echo $$ > "${dir}/check.pid";; esac
 echo "$*" >> "${dir}/spawns.log"
 case "$*" in *"-i pipe:0"*) case $(cat "${dir}/answer") in
     hang) exec sleep 60;;
@@ -723,8 +724,10 @@ exec sleep 60
         async live(o = {}) {
             const n = lines().length;
             const ok = await c.handlers.get(IPC.START)({ sender }, { width: 640, height: 360, fps: 30, streamId: "s", ...o });
-            await sleep(150);
-            const now = lines().slice(n), runs = now.filter(l => !l.includes("-i pipe:0"));
+            const runsOf = ls => ls.filter(l => !l.includes("-i pipe:0"));
+            if (ok) await until(() => runsOf(lines().slice(n)).length, 8000, "the stream's ffmpeg");
+            await sleep(150);  // nothing more may come
+            const now = lines().slice(n), runs = runsOf(now);
             return [ok, now.length - runs.length, runs.map(l => (l.includes("scale_vulkan") ? "gpu" : l.includes("scale=") ? "cpu" : l)).join()];
         },
         stopStream: () => c.handlers.get(IPC.STOP)({ sender }, "s"), lines,
@@ -786,6 +789,17 @@ test("colour check: a stream stopped or replaced while the GPU is being asked st
         s.c.enc.stop();
         eq(await s.live({ streamId: "t" }), [true, 0, "gpu"], "the answer still counts for the next one");
     } finally { s.c.enc.stop(); }
+});
+test("colour check: the app quits while the GPU is being asked: it is ended at once, also without setpriv", async () => {
+    for (const extra of [{}, { FRAME_CORD_SETPRIV: "/nonexistent/setpriv" }]) {
+        const s = checkScenario("hang", { FRAME_CORD_HWENC_CHECK_MS: "60000", ...extra });
+        await s.probe();
+        await until(() => s.lines().length, 8000, "the check");
+        const pid = Number(fs.readFileSync(path.join(s.dir, "check.pid"), "utf8"));
+        assert(alive(pid), "it runs");
+        s.c.appEvents["before-quit"].forEach(quit => quit());
+        if (!(await gone(pid, 2000))) { process.kill(pid, "SIGKILL"); throw new Error("still running 2 s after the app quit"); }
+    }
 });
 test("colour check: not for a stream that the CPU scales anyway, nor with filters of one's own", async () => {
     for (const [extra, want] of [[{ FRAME_CORD_HWENC_SCALER: "cpu" }, "cpu"], [{ FRAME_CORD_HWENC_VF: "scale=640:360" }, "cpu"]]) {

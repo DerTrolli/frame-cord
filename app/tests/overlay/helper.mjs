@@ -465,6 +465,8 @@ test("call bar: buttons and states are drawn (muted/deafened marked, hover, dim 
         s.event("shown");  // a hidden bar is not redrawn (power): it catches up when the dashboard shows
         await s.msg(m => m.t === "visible" && m.v === 1, "visible");
         const ups = () => texCount(s.mocklog(), BAR);
+        // one image from the start, one that catches up: that one comes a moment after "visible"
+        await waitFor(() => ups() >= 2, 5000, "the image that catches up");
         const n0 = ups();
         s.send({ t: "bar", muted: 0, deaf: 0, call: 0 });
         await sleep(300);

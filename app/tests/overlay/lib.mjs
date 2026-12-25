@@ -58,11 +58,12 @@ export async function waitFor(fn, ms, what) {
     }
 }
 
-/** A --bar-dump picture. */
+/** A --bar-dump picture, or null while the helper is still writing it. */
 export function readPpm(p) {
     const b = fs.readFileSync(p);
     const m = /^P6\n(\d+) (\d+)\n255\n/.exec(b.toString("latin1", 0, 30));
-    const off = m[0].length;
+    const off = m?.[0].length;
+    if (!m || b.length < off + m[1] * m[2] * 3) return null;
     return { w: +m[1], h: +m[2], at: (x, y) => [...b.subarray(off + (y * +m[1] + x) * 3, off + (y * +m[1] + x) * 3 + 3)] };
 }
 

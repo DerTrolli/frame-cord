@@ -407,7 +407,7 @@ test("pinned: a double press locks it, the picture takes clicks, but there is no
     try {
         await s.clickBar(PIN);
         await s.look("open, pinned");
-        await waitFor(() => s.ppm("windowbar").at(PIN, 10).join() === "255,153,51", 1000, "Pin is marked");
+        await waitFor(() => s.ppm("windowbar")?.at(PIN, 10).join() === "255,153,51", 1000, "Pin is marked");
         const p = s.pose(WIN).p;
         s.point("right", 0, 0); await sleep(200);
         await s.show();
@@ -585,7 +585,7 @@ test("wrist buttons: only in a call and while that wrist is held up; the other h
         await press(0.025);
         await s.msg(x => x.t === "bar_click" && x.id === "deafen", "full mute");
         s.send({ t: "bar", muted: 1, deaf: 0, call: 1 });
-        await waitFor(() => s.ppm("wrist").at(64, 10).join() === "255,153,51", 1000, "muted is marked");
+        await waitFor(() => s.ppm("wrist")?.at(64, 10).join() === "255,153,51", 1000, "muted is marked");
         eq(s.laser(), [], "the window's laser was not used");
         s.event("wrist left -0.05 1.0 -0.4");
         await s.lit(false, "framecord.wrist");
