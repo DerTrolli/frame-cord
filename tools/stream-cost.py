@@ -102,11 +102,11 @@ def fmt(v, unit=""):
 
 def encode_args(w, h, fps, source, vf_in, out, frames=None, pad=True, colours=False):
     """The app's own pipeline (frameEncoderCore.ts). pad: fill up to the encoder's steps of 128 x 32 and crop
-    back in the stream header (patch 0036); without it as in frame.24 and before. colours: name the matrix for the
-    RGB camera picture, also in the stream header (patch 0037); without it scale_vulkan uses none, and everything
-    that is not grey gets a wrong colour."""
+    back in the stream header (patch 0036); without it as in frame.24 and before. colours: for the camera's RGB.
+    Hands it to the GPU as rgb0 (patch 0049; ffmpeg's own choice has three planes, and scale_vulkan reads one of
+    them), or fails, and names the matrix, also in the stream header (patch 0037); without it scale_vulkan uses none."""
     pw, ph = -(-w // 128) * 128, -(-h // 32) * 32
-    vf = f"{vf_in}hwupload,{'setparams=colorspace=bt709,' if colours else ''}scale_vulkan=w={w}:h={h}:format=nv12,hwdownload,format=nv12"
+    vf = f"{vf_in}{'scale,format=rgb0,' if colours else ''}hwupload,{'setparams=colorspace=bt709,' if colours else ''}scale_vulkan=w={w}:h={h}:format=nv12,hwdownload,format=nv12"
     if pad:
         vf += f",pad={pw}:{ph}"
     bsf = "dump_extra=freq=keyframe,h264_metadata=aud=insert" + (f":crop_right={pw - w}:crop_bottom={ph - h}" if pad else "")
@@ -114,6 +114,7 @@ def encode_args(w, h, fps, source, vf_in, out, frames=None, pad=True, colours=Fa
         bsf += ":video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
     rate = str(round(min(max(w * h * fps * 0.08, 2.5e6), 8e6)))
     return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk",
+            *(["-noauto_conversion_filters"] if colours else []),
             *source, "-an", "-vf", vf, "-c:v", "h264_v4l2m2m", "-b:v", rate, "-maxrate", rate, "-bufsize", rate, "-g", str(fps), "-bf", "0",
             *(["-frames:v", str(frames)] if frames else []), "-bsf:v", bsf, "-f", "h264", out]
 
@@ -163,7 +164,7 @@ def colour_check(tmp, colours):
     got, w, h = {}, 1280, 720
     for name, rgb in (("red", "FF0000"), ("green", "00FF00"), ("blue", "0000FF")):
         out = f"{tmp}/colour.h264"
-        err = run_encoder(encode_args(w, h, 30, ["-f", "lavfi", "-i", f"color=c=0x{rgb}:size={w}x{h}:rate=30,format=bgr0"], "", out, 10, True, colours), out)
+        err = run_encoder(encode_args(w, h, 30, ["-f", "lavfi", "-i", f"color=c=0x{rgb}:size={w}x{h}:rate=30,format=rgb24"], "", out, 10, True, colours), out)
         if err:
             return say(f"COLOURS: FAILED, {err}")
         raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", out, "-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
@@ -172,7 +173,7 @@ def colour_check(tmp, colours):
             return say(f"COLOURS: FAILED, {len(raw)} bytes decoded")
         got[name] = (raw[w * (h // 2) + w // 2], raw[w * h + w // 2 * (h // 4) + w // 4], raw[w * h * 5 // 4 + w // 2 * (h // 4) + w // 4])
     ok = all(abs(a - b) <= 4 for n in good for a, b in zip(got[n], good[n]))
-    say(f"COLOURS {'with the BT.709 fix' if colours else 'as in frame.24'}: {'OK' if ok else 'WRONG'}, "
+    say(f"COLOURS {'as the app does it' if colours else 'as in frame.24'}: {'OK' if ok else 'WRONG'}, "
         + ", ".join(f"{n} {got[n]} (should be {good[n]})" for n in good))
 
 

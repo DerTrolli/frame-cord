@@ -34,6 +34,17 @@ const sp2 = new core.AnnexBSplitter(u => aus2.push({ k: u.key, b: Buffer.from(u.
 sp2.push(small); sp2.flush();
 fs.writeFileSync(path.join(work, "aus2.json"), JSON.stringify(aus2));
 
+// and red, green, blue and skin side by side in the camera's own format (24-bit RGB), for what viewers see of them. On the
+// GPU path too when FRAME_CORD_TEST_FFMPEG names an ffmpeg that can use Vulkan here (see unit.mjs)
+const gpu = process.env.FRAME_CORD_TEST_FFMPEG;
+const bars = ["ff0000", "00ff00", "0000ff", "c89678"].map((c, i) => `color=c=0x${c}:size=480x1080:rate=72,format=rgb24[c${i}]`).join(";") + ";[c0][c1][c2][c3]hstack=inputs=4,format=rgb24";
+const colours = new Uint8Array(await runFfmpeg(core.buildFfmpegArgs("/dev/null", { ...o, scaler: gpu ? "vulkan" : "cpu" },
+    { ...env, FRAME_CORD_HWENC_INPUT: `-f lavfi -i ${bars} -t 2` }), gpu || "ffmpeg"));
+const aus3 = [];
+const sp3 = new core.AnnexBSplitter(u => aus3.push({ k: u.key, b: Buffer.from(u.data).toString("base64") }));
+sp3.push(colours); sp3.flush();
+fs.writeFileSync(path.join(work, "aus3.json"), JSON.stringify(aus3));
+
 // 2. renderer bundle (real hwStream.ts / streamStats.ts), worker, stub, page
 await esbuild.build({
     entryPoints: [path.join(here, "e2e/entry.ts")], bundle: true, format: "iife", platform: "browser", target: "chrome120",

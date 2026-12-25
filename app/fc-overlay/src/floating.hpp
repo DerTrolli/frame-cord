@@ -231,7 +231,7 @@ public:
         if (away_) return 100;  // nobody wears the headset
         for (const Hand &h : hands_)
             if (h.aim.on || h.aim.since >= 0 || h.wrist_aim.on || h.wrist_aim.since >= 0) return 11;
-        if (grab_.on || resize_.on || adjust_hand_ >= 0 || quit_.asking) return 11;
+        if (grab_.on || resize_.on || quit_.asking) return 11;
         return shown_ && seen_.on ? 33 : wrist_.shown ? 33 : 50;
     }
     // The page's image was updated: hand it to SteamVR for the window too.
@@ -276,8 +276,6 @@ private:
     static constexpr float WRIST_W = 0.10f;
     // What the ray comes from, as the log calls it
     static constexpr const char *ACTION = "pose action", *MODEL = "render model", *OFFSET = "last known offset";
-    static constexpr float EDGE = 0.03f;    // the outer band of the picture that moves the window until a grab button has worked
-    static constexpr double EDGE_HOLD = 0.3;
     static constexpr double DECIDE = 1.5;   // seconds an app may take to answer hello
     static constexpr double LOST = 1.0;     // a held button counts this long while its hand is away from the window
     static constexpr float STICK = 10;      // SteamVR's scroll steps to stick deflection; not measured
@@ -323,16 +321,13 @@ private:
         } no_laser, unseen, no_ray, no_wrist_laser;
         vr::VRActionHandle_t grab_action = vr::k_ulInvalidActionHandle, tip_action_h = vr::k_ulInvalidActionHandle;
     };
-    // A mouse button on the picture, a corner or the edge
+    // A mouse button on the picture or a corner
     struct Press {
         bool on = false;
         int hand = -1;             // -1: SteamVR did not say
         double near_t = 0;         // when that hand was last seen at the window
         bool trigger_seen = false; // the web socket has reported this press too, so it will also report the release
         double up_t = -1;
-        bool edge = false;         // waiting to see whether this moves the window or clicks
-        double t0 = 0;
-        float x = 0, y = 0;
     };
 
     const Options o_;
@@ -364,15 +359,10 @@ private:
     int resize_hand_ = -1;
     double resize_t0_ = 0, laser_on_[Laser::PANELS] = {-1, -1};  // when each laser came on, below 0: off
     bool lock_changed_ = false, laser_keyboard_ = false;       // for the log: why the window's laser went
-    // Moving the wrist buttons with the other hand's laser
-    int adjust_hand_ = -1, adjust_kind_ = 0, wrist_quarter_ = -1;
-    float adjust_dist_ = 0;
-    double adjust_t0_ = 0, adjust_seen_ = 0;
-    fw::V3 adjust_off_, adjust_place_;  // from the laser's point to the middle, and where they are now
-    fw::Pose wrist_rel_;                // as SteamVR was told last
+    int wrist_quarter_ = -1;
+    fw::Pose wrist_rel_;  // as SteamVR was told last
     std::string wrist_said_;
     fw::Sparse wrist_moved_said_;
-    bool grab_by_trigger_ = false, grab_works_ = false, edge_said_ = false;
     Press press_;
     fw::Room room_;
     fw::Latch seen_{0, 1.0}, raised_{0.2, 0.15};
@@ -580,38 +570,35 @@ private:
         const bool down = h.button[btn::GRAB].down();
         if (down && !h.grab_was) {
             say_source("the grab button", h.button[btn::GRAB], said_grab_);
-            // The wrist buttons are in front of whatever is behind them: a press on them moves them and nothing else.
-            if (s != o_.wrist_side && wrist_.shown && h.wrist_aim.on && h.wrist_hit.on && !grab_.on && !resize_.on && adjust_hand_ < 0) start_adjust(s, t);
-            else {
+            // The wrist buttons are fixed to the hand, and in front of whatever is behind them: a press on them does nothing.
+            if (s == o_.wrist_side || !wrist_.shown || !h.wrist_aim.on || !h.wrist_hit.on) {
                 // Only a press with the laser already on the window: something held in the game does not take it along.
-                if (h.aim.on && h.hit.on && !h.on_keyboard && !grab_.on && adjust_hand_ < 0 && !covered()) grab_works_ = true, start_grab(s, false, t);
+                if (h.aim.on && h.hit.on && !h.on_keyboard && !grab_.on && !covered()) start_grab(s, t);
                 // Said only for a hand that points at the window: games use the button all the time
                 if (!grab_.on && shown_ && h.has_ray && combined(h.ray, 0).on && h.grab_refused.say(t))
                     log_("window: the %s grab button does not move it: %s%s", btn::SIDE[s],
                          !open_.controls()           ? "it is locked"
-                         : adjust_hand_ >= 0         ? "the wrist buttons are being moved"
                          : h.on_keyboard             ? "the hand is on the keyboard"
                          : !h.aim.on || !h.hit.on    ? "the laser was not on it yet, point first and then press"
                                                      : "the open Steam menu is in front",
                          h.grab_refused.more().c_str());
             }
-        } else if (!down && adjust_hand_ == s) end_adjust(fw::Why::LET_GO);
-        else if (!down && grab_.on && grab_.hand == s && !grab_by_trigger_) end_grab(fw::Why::LET_GO);
+        } else if (!down && grab_.on && grab_.hand == s) end_grab(fw::Why::LET_GO);
         h.grab_was = down;
     }
     // The open Steam menu is in front of the window: then the laser may be on the menu although it points here
     bool covered() const { return ov_->IsDashboardVisible() && !ov_->IsHoverTargetOverlay(window_) && !ov_->IsHoverTargetOverlay(bar_.handle) && !ov_->IsHoverTargetOverlay(corner_); }
-    void start_grab(int s, bool by_trigger, double t) {
+    // Only the grab button moves the window. The trigger clicks and drags in Discord's page, everywhere in the picture.
+    void start_grab(int s, double t) {
         if (!open_.controls() || !shown_) return;
         if (!hands_[s].has_ray) return;
         end_resize(fw::Why::TAKEN_OVER);
-        if (!by_trigger) let_go();
-        grab_by_trigger_ = by_trigger;
+        let_go();
         grab_.start(s, hands_[s].ray, win_, hands_[s].hit, win_.p, t);
         moves_++;
         carried_ = true;
         log_("window: held by the %s hand (%s)", btn::SIDE[s],
-             by_trigger ? "trigger on its edge" : hands_[s].button[btn::GRAB].from == btn::Button::WEB ? "grab button, from the web socket" : "grab button, from a SteamVR action");
+             hands_[s].button[btn::GRAB].from == btn::Button::WEB ? "grab button, from the web socket" : "grab button, from a SteamVR action");
     }
     void remember_place() {  // for the next time it opens
         const fw::V3 d = win_.p - head_.p;
@@ -641,7 +628,7 @@ private:
     }
     void end_all(fw::Why why) {
         laser_off(Laser::WINDOW, why), laser_off(Laser::WRIST, why);  // first: the controllers go back to the game
-        end_grab(why), end_resize(why), end_adjust(why);
+        end_grab(why), end_resize(why);
     }
     void wrist_gone(fw::Why why) {
         if (wrist_.shown) log_("wrist buttons: hidden: %s", fw::why_text(why));
@@ -660,7 +647,7 @@ private:
         // the changes of aim are said now and then only: here is the one that counted
         log_("laser off after %.1f s: %s%s%s%s", on, fw::why_text(why), jumped, *h.ray_from ? ", aimed with the " : "", h.ray_from);
     }
-    // Lets go of the picture: Discord gets its release, a pending edge press is dropped.
+    // Lets go of the picture: Discord gets its release.
     void let_go() {
         page_->release(Page::WINDOW);
         press_ = Press();
@@ -687,20 +674,13 @@ private:
             case vr::VREvent_MouseMove:
                 mouse_at(e, (x / W_ - 0.5f) * w, (0.5f - y / H_) * height());
                 if (grab_.on || resize_.on || !open_.clicks() || !shown_) break;
-                if (press_.on && press_.edge) {
-                    if (std::hypot(x - press_.x, y - press_.y) < 12) break;
-                    press_.edge = false;  // it is a drag in the page
-                    page_->button(Page::WINDOW, true, press_.x, press_.y, vr::VRMouseButton_Left);
-                }
                 page_->move(x, y);
                 break;
             case vr::VREvent_MouseButtonDown: {
                 mouse_at(e, (x / W_ - 0.5f) * w, (0.5f - y / H_) * height());
                 if (grab_.on || resize_.on || !open_.clicks() || !shown_) break;
-                const bool left = e.data.mouse.button == vr::VRMouseButton_Left;
-                if (!press_.on) press_ = Press(), press_.on = true, press_.hand = hand_of(e), press_.near_t = press_.t0 = now_(), press_.x = x, press_.y = y;
-                if (left && edge_moves() && on_edge(x, y) && page_->held(Page::WINDOW) == 0) press_.edge = true;
-                else page_->button(Page::WINDOW, true, x, y, e.data.mouse.button);
+                if (!press_.on) press_ = Press(), press_.on = true, press_.hand = hand_of(e), press_.near_t = now_();
+                page_->button(Page::WINDOW, true, x, y, e.data.mouse.button);
                 break;
             }
             case vr::VREvent_MouseButtonUp:
@@ -715,23 +695,10 @@ private:
             default: kbd_.event(e, WinKeyboard::WINDOW); break;
         }
     }
-    // The trigger was let go. True: it was moving or resizing the window, or this was a short click on the edge.
+    // The trigger was let go. True: it was resizing the window.
     bool trigger_up() {
-        if (resize_.on) return end_resize(fw::Why::TRIGGER_UP), press_ = Press(), true;
-        if (grab_.on && grab_by_trigger_) return end_grab(fw::Why::TRIGGER_UP), press_ = Press(), true;
-        if (press_.on && press_.edge) {
-            page_->button(Page::WINDOW, true, press_.x, press_.y, vr::VRMouseButton_Left);
-            page_->button(Page::WINDOW, false, press_.x, press_.y, vr::VRMouseButton_Left);
-            return press_ = Press(), true;
-        }
-        return false;
-    }
-    // Until a grab button has moved the window once, holding the trigger on its edge does it too: a source that answers
-    // may still not know this button.
-    bool edge_moves() const { return open_.controls() && !grab_works_; }
-    bool on_edge(float x, float y) const {
-        const float m = EDGE / settings_.width * W_;
-        return x < m || y < m || x > W_ - m || y > H_ - m;
+        if (!resize_.on) return false;
+        return end_resize(fw::Why::TRIGGER_UP), press_ = Press(), true;
     }
     bool carry_stick(const vr::VREvent_t &e) {
         if (!grab_.on) return false;
@@ -776,14 +743,14 @@ private:
         resize_hand_ = s, resizes_++;
         resize_t0_ = now_();
         log_("window: resizing with the %s hand (trigger on a corner)", btn::SIDE[s]);
-        press_.on = true, press_.hand = s, press_.near_t = press_.t0 = now_();
+        press_.on = true, press_.hand = s, press_.near_t = now_();
     }
     void wrist_event(const vr::VREvent_t &e) {
         // The hand that wears the buttons cannot press them
         if (e.eventType != vr::VREvent_MouseLeave && hands_[o_.wrist_side].dev == e.trackedDeviceIndex && e.trackedDeviceIndex != vr::k_unTrackedDeviceIndexInvalid) return;
         if (e.eventType == vr::VREvent_MouseMove || e.eventType == vr::VREvent_MouseButtonDown) wrist_mouse_ = now_();
         const int b = wrist_.event(e);
-        if (b == strips::NONE || !wrist_.shown || adjust_hand_ >= 0) return;
+        if (b == strips::NONE || !wrist_.shown) return;
         log_("wrist buttons: %s clicked", strips::id_name(b));
         send_(b == strips::MUTE ? "{\"t\":\"bar_click\",\"id\":\"mute\"}" : "{\"t\":\"bar_click\",\"id\":\"deafen\"}");
     }
@@ -944,17 +911,11 @@ private:
         if (!gone) return;
         if (o_.debug) log_("window: a release got lost");
         end_resize(fw::Why::RELEASE_LOST);
-        if (grab_.on && grab_by_trigger_) end_grab(fw::Why::RELEASE_LOST);
         let_go();
     }
 
     void carry(double t) {
         const float dt = (float)std::min(t - last_step_, 0.05);
-        if (press_.on && press_.edge && t - press_.t0 >= EDGE_HOLD && press_.hand >= 0) {
-            if (!edge_said_) log_("window: moved by its edge, no grab button has worked yet");
-            edge_said_ = true, press_.edge = false;
-            start_grab(press_.hand, true, t);
-        }
         if (!grab_.on && carried_) end_grab(fw::Why::HAND_LOST);  // ended without a release
         if (grab_.on) {
             const Hand &h = hands_[grab_.hand];
@@ -1024,26 +985,20 @@ private:
 
     // ---- the wrist buttons
 
-    // The place put by hand for what is on that arm now
-    static int kind(const Hand &h) { return btn::rigid(h.type) ? 0 : 1; }
-    const fw::Settings::Put &put() const { return settings_.wrist[kind(hands_[o_.wrist_side])][o_.wrist_side]; }
-    // Where the buttons are, from the controller that wears them: where the wearer put them, else on the back of the hand
+    // Where the buttons are, from the controller that wears them: on the back of the hand, and nothing moves them there
     fw::V3 wrist_at() const {
         const Hand &arm = hands_[o_.wrist_side];
-        if (adjust_hand_ >= 0) return adjust_place_;
-        if (put().set) return put().at;
         return fw::wrist_place(o_.wrist_side, arm.model_grip ? arm.grip.p : arm.type == "frame_controller" ? fw::FRAME_GRIP : fw::V3{});
     }
     void wrist(double t) {
         if (!wrist_.ok) return;
         const Hand &arm = hands_[o_.wrist_side];
         Hand &other = hands_[1 - o_.wrist_side];
-        if (adjust_hand_ >= 0) adjust(t);
         const fw::V3 place = wrist_at();
         fw::Pose chip = arm.pose * fw::wrist_pose(o_.wrist_side, place, 0);  // its middle and face, whichever side is up
         const bool may = open_.wrist() && !away_ && !closing_;
         const bool tracked = arm.valid && head_valid_;
-        const bool up = may && tracked && (adjust_hand_ >= 0 || fw::wrist_seen(head_, chip, wrist_.shown));
+        const bool up = may && tracked && fw::wrist_seen(head_, chip, wrist_.shown);
         if (!may) raised_.on = false, raised_.since = -1;
         const bool show = may && raised_.update(up, t) && arm.dev != vr::k_unTrackedDeviceIndexInvalid;
         if (show) {
@@ -1062,7 +1017,6 @@ private:
             const fw::Why why = !open_.in_call ? fw::Why::NO_CALL : away_ ? fw::Why::STANDBY : closing_ ? fw::Why::CLOSING
                                 : !arm.valid || arm.dev == vr::k_unTrackedDeviceIndexInvalid ? fw::Why::CONTROLLER_LOST
                                 : !head_valid_ ? fw::Why::HEAD_LOST : fw::wrist_why(head_, chip, true);
-            end_adjust(fw::Why::BUTTONS_HIDDEN);
             laser_off(Laser::WRIST, fw::Why::BUTTONS_HIDDEN), other.wrist_aim.reset();
             log_("wrist buttons: hidden: %s%s", fw::why_text(why), measured(why, chip).c_str());
         }
@@ -1077,7 +1031,7 @@ private:
             if (other.has_ray && arm.valid) other.wrist_hit = fw::hit_panel(other.ray, chip, WRIST_W, wrist_.height_m(), other.wrist_aim.margin());
             if (other.wrist_aim.on && !other.wrist_hit.on && guessed(other) && t - wrist_mouse_ < SEEN)
                 other.wrist_hit.on = true, other.wrist_hit.dist = fw::len(chip.p - other.ray.p);
-            on = other.wrist_aim.update(other.wrist_hit, adjust_hand_ >= 0 || t < other.grace, t);
+            on = other.wrist_aim.update(other.wrist_hit, t < other.grace, t);
         } else other.wrist_aim.reset();
         if (on && laser_on_[Laser::WRIST] < 0) {
             laser_.set(Laser::WRIST, true), laser_on_[Laser::WRIST] = t;
@@ -1086,50 +1040,15 @@ private:
         if (other.no_wrist_laser.now(wrist_.shown && other.wrist_hit.on && !on, t))
             log_("no laser: the %s hand points at the wrist buttons, but it has not rested there", btn::SIDE[1 - o_.wrist_side]);
     }
-    // Grab, while the other hand's laser is on the buttons, takes them along at the point where the laser is on them
-    void start_adjust(int s, double t) {
-        const Hand &h = hands_[s], &arm = hands_[o_.wrist_side];
-        if (!h.has_ray || !arm.valid || !h.wrist_hit.on) return;
-        adjust_place_ = wrist_at();
-        const fw::V3 middle = (arm.pose * fw::wrist_pose(o_.wrist_side, adjust_place_, 0)).p;
-        adjust_dist_ = h.wrist_hit.dist;
-        adjust_off_ = fw::local(arm.pose, middle - (h.ray.p - h.ray.z * adjust_dist_));
-        adjust_hand_ = s, adjust_t0_ = adjust_seen_ = t, adjust_kind_ = kind(arm);
-        log_("wrist buttons: held by the %s hand (%s)", btn::SIDE[s],
-             h.button[btn::GRAB].from == btn::Button::WEB ? "grab button, from the web socket" : "grab button, from a SteamVR action");
-    }
-    void adjust(double t) {
-        const Hand &h = hands_[adjust_hand_], &arm = hands_[o_.wrist_side];
-        if (kind(arm) != adjust_kind_) return end_adjust(fw::Why::CONTROLLER_LOST);  // it was a place on the other one
-        if (h.has_ray && arm.valid) {
-            adjust_seen_ = t;
-            const fw::V3 middle = h.ray.p - h.ray.z * adjust_dist_ + fw::rotate(arm.pose, adjust_off_);
-            adjust_place_ = fw::local(arm.pose, middle - arm.pose.p);
-        } else if (t - adjust_seen_ > LOST) end_adjust(fw::Why::HAND_LOST);
-    }
-    // Only letting go keeps the new place, and only near enough to the controller
-    void end_adjust(fw::Why why) {
-        if (adjust_hand_ < 0) return;
-        adjust_hand_ = -1;
-        const float far = fw::len(adjust_place_);
-        const bool keep = why == fw::Why::LET_GO && far <= fw::WRIST_REACH;
-        if (keep) settings_.wrist[adjust_kind_][o_.wrist_side] = {adjust_place_, true}, save();
-        char end[96] = "the new place is kept";
-        if (why == fw::Why::LET_GO && !keep) snprintf(end, sizeof end, "refused, %.0f cm from the controller and %.0f are allowed", far * 100, fw::WRIST_REACH * 100);
-        else if (!keep) snprintf(end, sizeof end, "they go back to where they were");
-        log_("wrist buttons: let go after %.1f s: %s, %s", now_() - adjust_t0_, fw::why_text(why), end);
-    }
     // Where on the arm they are, when they first show in a call and when that changes
     void say_wrist(double t) {
-        if (adjust_hand_ >= 0) return;
         const int side = o_.wrist_side;
         char b[240];
         snprintf(b, sizeof b, "on the %s hand, %.1f,%.1f,%.1f cm from the controller (right, up, back), face turned %+d degrees about up, top turned %d degrees, %s",
                  btn::SIDE[side], wrist_rel_.p.x * 100, wrist_rel_.p.y * 100, wrist_rel_.p.z * 100, side ? 90 : -90, wrist_quarter_ * 90,
-                 put().set                 ? "placed by hand"
-                 : hands_[side].model_grip ? "from the model's handgrip"
+                 hands_[side].model_grip                   ? "from the model's handgrip"
                  : hands_[side].type == "frame_controller" ? "from the grip's usual place"
-                                           : "from the device pose");
+                                                           : "from the device pose");
         if (wrist_said_ == b) return;
         const bool first = wrist_said_.empty();
         if (!first && !wrist_moved_said_.say(t)) return;

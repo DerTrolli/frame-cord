@@ -62,7 +62,7 @@ Path today: SteamVR draws the headset view on the GPU, its camera feed copies it
 | ffmpeg: read, scale on the GPU, encode at 720p30 | **Measured** 7 % of a core alone (Dec 20), 11 % in a song (Dec 14) | Slightly, not measured at other sizes |
 | Same with scaling on the CPU | **Measured** 22 to 23 % (Dec 20) | Yes |
 | Hardware encoder itself | **Measured** 3.1 mJ and 0.7 ms CPU per 1152x1024 frame at full speed (Dec 20, hand-recording work, frame-hand-tests PR 39). Not measured at stream speed | Yes, grows with the pixels |
-| Renderer | **Measured** 53 % on frame.6 (Dec 14), out of date | Not by design: the stand-in track was 128x72 until 0.26.0 and is 288x162 from 0.27.0, with the streamer's own small picture. Its cost on the Frame is **not measured**. On a PC the software encoder took 0.15 ms per picture at 128x72 and 0.37 ms at 320x180, and ffmpeg's second output was lost in the noise |
+| Renderer | **Measured** 53 % on frame.6 (Dec 14), out of date | Not by design: the stand-in track was 128x72 until 0.26.0 and is 288x162 from 0.27.0, since 0.27.1 with a still card on it. Its cost on the Frame is **not measured**. On a PC the software encoder took 0.15 ms per picture at 128x72 and 0.37 ms at 320x180 |
 | Audio process, GPU process | **Measured** 9 % and 3 % (Dec 14, frame.6) | No |
 | Wi-Fi | Not measured. Follows the bitrate | Only above the 2.5 Mbit/s minimum |
 
@@ -102,6 +102,30 @@ ffmpeg also marks that picture as full range. Whether the Frame's encoder writes
 - Run with FFmpeg 8.1.4 on software Vulkan. The headset has 8.0.1, whose source does the same. The last column is calculated. **Nobody has reported it from the headset**, and the Discord camera path is not affected.
 - **Fix:** `setparams=colorspace=bt709` between `hwupload` and `scale_vulkan`. With it, all four pictures come out exactly right. The stream header should also name the matrix (`h264_metadata`), so that viewers need not guess. Built as patch 0037, in frame.25. The CPU scaler fallback has a smaller fault: it converts with the older BT.601 matrix (red gives 81, 90, 240) and does not say so. `out_color_matrix=bt709` cures it (also run here).
 - `tools/stream-cost.py encoder` checks both on the headset.
+- **This was not enough:** all of these runs fed 32-bit pictures, the camera sends 24-bit ones. See the next section.
+
+### Red pictures up to 0.27.0
+
+**Seen by the owner on Dec 24 with 0.27.0**, at 1080p, 720p and 480p: only black, white and red, no other colour. The own preview of that version was made from the same scaled picture, so **viewers must have got the same**, probably since the hardware encoder exists.
+
+Why, from the source of FFmpeg 8.0.1, the headset's version, and by running it (and 8.1.4) on software Vulkan here:
+
+1. The camera hands out RGB in a format that the GPU driver does not take. 24-bit RGB (3 bytes per pixel) is one that no GPU takes; 32-bit with blue first is one that a driver may refuse. ffmpeg then quietly converts before `hwupload`.
+2. ffmpeg picks `gbrp` for that, which keeps green, blue and red in three separate planes.
+3. `scale_vulkan` reads only the first plane (`vf_scale_vulkan.c`, `scale_bilinear(0, ...)`). It takes green for red, and green and blue for zero.
+
+| Picture | 0.27.0 | with patch 0049 |
+| --- | --- | --- |
+| white 255,255,255 | 255,1,0 | 255,255,255 |
+| skin 200,150,120 | 150,0,0 | 200,150,120 |
+| red, blue | black | red, blue |
+
+- **Fix, patch 0049:** `scale,format=rgb0` before `hwupload`: the same picture in one plane with 4 bytes per pixel, red first. As far as we know Vulkan demands this format of every driver (from memory, the specification could not be opened here). `-noauto_conversion_filters` forbids ffmpeg to convert by itself. If a driver refuses `rgb0` all the same, ffmpeg stops at once and the app goes over to the CPU scaler, whose colours were always right.
+- **Tried here** with 24-bit and 32-bit pictures, red first and blue first, with drivers that take everything, that refuse blue first, and that take only planes (the last two played by a filter): always the right colours, or a clean stop.
+- Offering `bgr0` as well, our first idea, stays red with a 32-bit blue-first camera on a driver that refuses it.
+- **Why no test found it:** the runs above, `stream-cost.py` and our automated tests all fed 32-bit pictures. They now feed 24-bit ones, and one test looks at the colours on the viewer's side (`e2e`).
+- Which format the camera has, and what the headset's driver takes, was **not read on the headset**; the red picture says that they do not match. From 0.27.1 the log names the camera's format: `hw-encode camera ... delivers ...`.
+- **To confirm on the headset**, by somebody who watches the stream.
 
 ### 1080p
 
@@ -197,7 +221,7 @@ First come the padded pictures and the colours, then the costs forwards and back
 | `PICTURE 854x480` and `1280x720 at 30 fps, padded` | `OK`: right size, 60 of 60 frames, over 20 dB (the garbled ones were at 10 to 13) | Patch 0036 may be merged. If not, do not merge it |
 | `PICTURE 1920x1080 at 30 fps, padded` | `OK` | 1080p is possible, see to-do 6 |
 | `PICTURE 1280x720 at 60 fps, padded` | `OK`, near 4.4 Mbit/s | 60 fps can stay. If the bitrate is far off, fix it first |
-| `COLOURS as in frame.24` / `with the BT.709 fix` | `WRONG` / `OK` | Patch 0037 does what it should |
+| `COLOURS as in frame.24` / `as the app does it` | `WRONG` / `OK` | Patches 0037 and 0049 do what they should |
 | `COST 480p30` against `COST 720p30` | Within the noise of the two passes | Confirms short answer 2. If 480p is clearly cheaper, keep it for battery |
 | `PICTURE 854x480 at 30 fps, as in frame.24` | `GARBLED` is what we expect | 480p was broken up to frame.24, patch 0036 fixes it |
 

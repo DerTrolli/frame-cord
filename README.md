@@ -59,7 +59,7 @@ The details and the test steps are in [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WIND
 | Feature | State |
 | --- | --- |
 | Voice chat, mic, speakers, camera | Tested on a Frame |
-| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Since then the colours and the 480p picture were corrected, which nobody has seen on a Frame yet. 480p, 60 fps and 1080p are not tested |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Up to 0.27.0 the picture was only black, white and red; 0.27.1 corrects that, which nobody has seen on a Frame yet. 1080p ran smoothly once, 60 fps is not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates in the background | Tested on a Frame |
 | Update notice and button in the app (from 0.26.0) | Covered by automated tests, not tried on a Frame |
@@ -67,7 +67,7 @@ The details and the test steps are in [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WIND
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
 | Frame Cord's own launch screen and settings page | Covered by automated tests, not seen on a Frame yet |
 | Sharing only the game's sound | Not reliable yet: the game may be missing from the audio picker |
-| SteamVR window and tab in the SteamVR menu (beta) | Off by default. Tested against a stand-in for SteamVR and tried once on a headset, with faults that 0.27.0 is meant to fix |
+| SteamVR window with wrist buttons (beta) | Off by default. Used on a headset, with faults that 0.27.1 is meant to fix |
 
 ## Troubleshooting
 

@@ -229,14 +229,14 @@ test("helper options: wrist and hidden start, the environment wins over the sett
     eq(c.helperWindowArgs({ FRAME_CORD_OVERLAY_WINDOW: "1", FRAME_CORD_OVERLAY_BAR_GAP: "-1" }), [], "1 and a bad gap: nothing");
 });
 
-test("menu tab: none when Steam started us and shows the flat window, one otherwise; the environment wins", () => {
-    for (const k of ["SteamGameId", "SteamAppId", "SteamOverlayGameId"]) eq(c.overlayTab({ [k]: "12345" }, false), false, k);
-    eq(c.overlayTab({ FRAME_CORD_STEAM: "1" }, false), false, "the launcher says so");
-    eq(c.overlayTab({}, false), true, "a terminal, SSH or autostart");
-    eq(c.overlayTab({ SteamAppId: "0", SteamGameId: "" }, false), true, "0 is no app");
-    eq(c.overlayTab({ SteamGameId: "12345" }, true), true, "offscreen there is no flat window");
-    eq(c.overlayTab({ SteamGameId: "12345", FRAME_CORD_OVERLAY_TAB: "1" }, false), true, "asked for");
-    eq(c.overlayTab({ FRAME_CORD_OVERLAY_TAB: "0" }, false), false, "asked away");
+test("menu tab: never next to the flat window, however the app was started: that would be a second Frame Cord", () => {
+    eq(c.overlayTab({}, false), false, "a restart after an update, a terminal, SSH or autostart");
+    eq(c.overlayTab({ FRAME_CORD_STEAM: "1", SteamGameId: "12345" }, false), false, "from Steam");
+    eq(c.overlayTab({}, true), true, "offscreen there is no flat window");
+    eq(c.overlayTab({ FRAME_CORD_OVERLAY_TAB: "1" }, false), true, "asked for");
+    eq(c.overlayTab({ FRAME_CORD_OVERLAY_TAB: "0" }, true), false, "asked away");
+    for (const k of ["SteamGameId", "SteamAppId", "SteamOverlayGameId"]) eq(c.startedFromSteam({ [k]: "12345" }), true, k);
+    eq([c.startedFromSteam({ FRAME_CORD_STEAM: "1" }), c.startedFromSteam({ SteamAppId: "0", SteamGameId: "" })], [true, false], "for the log");
     eq(c.helperWindowArgs({}, "right", false), ["--no-tab", "--wrist", "right"], "helper option");
     eq(c.helperWindowArgs({}, "right", true), ["--wrist", "right"], "with the tab: nothing new");
 });

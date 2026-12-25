@@ -266,20 +266,12 @@ test("web socket connected but deaf for this button: after one press the action 
         await s.show();
         await s.look("hidden");
         await s.show(); await waitFor(() => s.shown(WIN), 2000, "shown");
-        // deaf for grab as well, and no action for it: the edge still moves the window
-        s.event("actions 0"); s.point("right", 0.49, 0); await s.lit(); await sleep(150);
-        s.event("trigger right 1"); await sleep(500);
-        s.aim("right", s.at(WIN, 0.9, 0)); await sleep(700);
-        s.event("trigger right 0"); await sleep(150);
-        assert(s.pose(WIN).p[0] > 0.2, "moved by its edge");
-        // once a grab button has worked, the edge is Discord's
-        s.event("actions 1"); s.point("right", 0, 0); await sleep(300);
-        s.event("btn right grab 1"); await sleep(350); s.event("btn right grab 0"); await sleep(100);
-        s.point("right", 0.49, 0); await sleep(300);
-        const n = s.msgs.length;
-        s.event("trigger right 1"); await sleep(120);
-        assert(s.msgs.slice(n).some(m => m.k === "down"), "a press at the edge goes to the page at once");
-        s.event("trigger right 0");
+        // deaf for grab as well: the action moves it
+        s.point("right", 0, 0); await s.lit(); await sleep(150);
+        s.event("btn right grab 1"); await sleep(350);
+        s.aim("right", s.at(WIN, 0.4, 0)); await sleep(500);
+        s.event("btn right grab 0"); await sleep(150);
+        assert(s.pose(WIN).p[0] > 0.2, "moved by the action: " + s.pose(WIN).p);
     } finally { await s.close(); }
 });
 
@@ -353,31 +345,21 @@ test("grab and stick: forward pushes the window away, and the page does not scro
     } finally { await s.close(); }
 });
 
-test("no button source at all: holding the trigger on the edge of the picture moves the window, a short press there is a click", async () => {
+test("the trigger never moves the window, also at its edge and before any grab: it clicks and drags in the page", async () => {
     const s = await world({ before: ["actions 0"] });
     try {
-        s.point("right", 0.49, 0); await s.lit(); await sleep(150);
-        await s.click();
-        await s.msg(m => m.k === "up", "click on the edge");
-        near(s.msgs.find(m => m.k === "down").x, 1267, 8, "where it was pressed");
-        const n = s.msgs.length, x0 = s.pose(WIN).p[0];
-        s.event("trigger right 1"); await sleep(600);
-        s.aim("right", s.at(WIN, 0.9, 0)); await sleep(700);
-        s.event("trigger right 0"); await sleep(200);
-        assert(s.pose(WIN).p[0] - x0 > 0.25, "moved: " + s.pose(WIN).p);
-        assert(!s.msgs.slice(n).some(m => m.k === "down" || m.k === "up"), "no click for the page");
         const p = s.pose(WIN).p;
-        await sleep(200);
-        s.point("right", 0, 0.2); await sleep(300);
-        eq(s.pose(WIN).p, p, "it stays after the release");
-        // dragging from the edge into the page is a drag in the page
-        s.point("right", 0.49, 0); await sleep(300);
-        s.event("trigger right 1"); await sleep(80);
-        s.point("right", 0.3, 0); await sleep(500);
+        s.point("right", 0.49, 0); await s.lit(); await sleep(150);
+        s.event("trigger right 1"); await sleep(120);
+        near(s.msgs.find(m => m.k === "down").x, 1267, 8, "the press goes to the page at once, where it was");
+        await sleep(600);
+        s.aim("right", s.at(WIN, 0.3, 0.1)); await sleep(500);
         s.event("trigger right 0");
-        await waitFor(() => s.msgs.slice(n).filter(m => m.k === "down" || m.k === "up").length === 2, 2000, "drag");
-        eq(s.pose(WIN).p, p, "a drag does not move it");
-        assert(/window: moved by its edge, no grab button has worked yet/.test(s.out), "logged");
+        await s.msg(m => m.k === "up", "its release");
+        await sleep(200);
+        eq(s.pose(WIN).p, p, "held for a second at the edge and pulled: the window stays");
+        eq(s.msgs.filter(m => m.k === "down" || m.k === "up").length, 2, "one press, one release");
+        assert(!/held by/.test(s.out), "nothing was held: " + s.out);
         // and there is a way to hide and show it: the button in the menu tab (640 px wide, Pop out is the last)
         s.rest("right"); s.event("shown");
         await waitFor(() => s.shown(4098), 2000, "call bar");
@@ -1134,61 +1116,31 @@ test("wrist buttons: the log says where they are, on what controller model, and 
     }
 });
 
-test("wrist buttons: grab with the other hand's laser moves them and not the window; the place is kept, also after a restart; too far is refused", async () => {
+test("wrist buttons: nothing moves them on the hand: grab does nothing to them or to the window behind them; a place saved by 0.27.0 is ignored and goes", async () => {
     for (const web of [false, true]) {
         const conf = path.join(work, `wrist-${web}.conf`);
-        const args = ["--state", conf];
-        const grip = (s, v) => web ? s.web.send(`right /input/grip/click ${v}`) : s.event(`btn right grab ${v}`);
-        const hold = async (s, at = AT) => {
+        fs.writeFileSync(conf, "width = 1.000\ndistance = 1.200\nheight = -0.100\nbutton = dpad_down\nwrist_left = 0.2000,0.1000,-0.1000\nwrist_left_hand = 0.1,0.1,0.1\n");
+        const s = await world({ call: true, web, args: ["--state", conf] });
+        try {
+            const grip = v => web ? s.web.send(`right /input/grip/click ${v}`) : s.event(`btn right grab ${v}`);
             s.hands.right = [0, 1.5, -0.1];  // from here the window is behind the buttons
             s.event(`wrist left ${AT.join(" ")}`);
             await waitFor(() => s.shown(CHIP), 2000, "shown\n" + s.out);
-            s.aim("right", at); await s.lit(true, "framecord.wrist"); await s.lit(); await sleep(100);
-        };
-        let kept;
-        const s = await world({ call: true, web, args });
-        try {
-            await hold(s);
+            s.aim("right", AT); await s.lit(true, "framecord.wrist"); await s.lit(); await sleep(100);
             const was = worn(s), win = s.pose(WIN).p;
-            grip(s, 1); await sleep(200);
+            vec(was.p, [-0.06, -0.03, 0.09], "the usual place, not the saved one");
+            grip(1); await sleep(200);
             s.aim("right", [AT[0], AT[1] + 0.08, AT[2]]); await sleep(300);
-            assert(s.on("framecord.wrist") && s.shown(CHIP), "held\n" + s.out);
-            grip(s, 0); await sleep(200);
-            kept = worn(s).p;
-            near(Math.hypot(...kept.map((v, i) => v - was.p[i])), 0.08, 0.01, "8 cm from where they were");
-            eq(s.pose(WIN).p, win, "the window stays");
-            assert(!/window: held by/.test(s.out), "not both\n" + s.out);
-            assert(new RegExp(`wrist buttons: held by the right hand \\(grab button, from ${web ? "the web socket" : "a SteamVR action"}\\)`).test(s.out), s.out);
-            assert(/wrist buttons: let go after \d+\.\d s: the grab button was let go, the new place is kept/.test(s.out), s.out);
-            assert(/cm from the controller.*placed by hand/.test(s.out), s.out);
-            const file = /^wrist_left = (.*)$/m.exec(fs.readFileSync(conf, "utf8"))[1].split(",").map(Number);
-            vec(file, kept, "saved");
-            // and they stay on the arm: nothing moves them when the laser does, after the release
-            s.rest("right"); await sleep(200);
-            vec(worn(s).p, kept, "let go");
+            vec(worn(s).p, was.p, "not taken along");
+            grip(0); await sleep(200);
+            vec(worn(s).p, was.p, "nor put elsewhere");
+            eq(s.pose(WIN).p, win, "the window behind them stays");
+            assert(!/held by/.test(s.out), "nothing was held\n" + s.out);
+            // they still work afterwards
+            const p = s.pose(CHIP);
+            s.aim("right", p.p.map((v, i) => v - p.x[i] * 0.025)); await s.lit(true, "framecord.wrist"); await sleep(100); await s.click();
+            await s.msg(x => x.t === "bar_click" && x.id === "mute", "mute\n" + s.out);
         } finally { await s.close(); }
-        const r = await world({ call: true, web, args });
-        try {
-            // they are now where they were put, 8 cm above the usual place
-            const at = [AT[0], AT[1] + 0.08, AT[2]];
-            await hold(r, at);
-            vec(worn(r).p, kept, "after a restart");
-            grip(r, 1); await sleep(200);
-            r.aim("right", [at[0], at[1] + 0.45, at[2]]); await sleep(300);
-            grip(r, 0); await sleep(200);
-            assert(/the grab button was let go, refused, \d+ cm from the controller and 30 are allowed/.test(r.out), "refused\n" + r.out);
-            vec(worn(r).p, kept, "as before");
-            vec(/^wrist_left = (.*)$/m.exec(fs.readFileSync(conf, "utf8"))[1].split(",").map(Number), kept, "file as before");
-            r.aim("right", [at[0], at[1] + 0.45, at[2]]);
-            await waitFor(() => /laser off: wrist buttons, after \d+\.\d s: the hand left the wrist buttons/.test(r.out), 2000, "said\n" + r.out);
-        } finally { await r.close(); }
-        // a tracked hand is tracked at another point: the controller's place is not for it
-        const h = await world({ call: true, web, args, closed: true, before: ["handgrip 0", "type left fht_hand"] });
-        try {
-            h.event(`wrist left ${AT.join(" ")}`);
-            await waitFor(() => /cm from the controller.*from the device pose/.test(h.out), 2500, "its own place\n" + h.out);
-            vec(worn(h).p, [-0.06, 0, 0.03], "tracked hand");
-        } finally { await h.close(); }
     }
 });
 

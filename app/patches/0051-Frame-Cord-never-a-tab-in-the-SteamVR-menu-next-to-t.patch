@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 00:05:17 +0000
+Subject: [PATCH] Frame Cord: never a tab in the SteamVR menu next to the flat
+ window
+
+The tab was left out only when the app could tell that Steam had started it. A restart from its own
+update button, a terminal or autostart could not, and there were two Frame Cords in the menu. Now only
+the offscreen mode, which has no flat window, brings the tab. FRAME_CORD_OVERLAY_TAB=1 or 0 still
+decides for a test.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameOverlayCore.ts                | 13 ++++++-------
+ src/renderer/frame/overlayScreenKeyboard.ts |  2 +-
+ 2 files changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index c23546c..511c4cd 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -32,21 +32,20 @@ export function overlayEnabled(
+ }
+ 
+ /**
+- * The launcher says so when it was started with Steam's library paths (seen on the Frame). Steam's own variables are the
+- * second sign; which of them the Frame sets is not verified, so the log names those there were (no values, some are personal).
++ * For the log. The launcher says so when it was started with Steam's library paths (seen on the Frame). Steam's own
++ * variables are the second sign; which of them the Frame sets is not verified.
+  */
+ export const startedFromSteam = (env: NodeJS.ProcessEnv) =>
+     env.FRAME_CORD_STEAM === "1" ||
+     [env.SteamGameId, env.SteamAppId, env.SteamOverlayGameId].some(v => !!v && v !== "0");
+ 
+ /**
+- * Whether the helper also makes a tab in SteamVR's menu. Started from Steam, the flat window is in Steam's menu
+- * already, and a tab showing the same page looks like a second Frame Cord. Without a flat window (offscreen), or
+- * started another way, the tab stays. FRAME_CORD_OVERLAY_TAB (1 or 0) decides when it is set.
++ * Whether the helper also makes a tab in SteamVR's menu. The flat window is in that menu already, and a tab with the
++ * same page is a second Frame Cord. So only without a flat window (offscreen), no matter how the app was started: a
++ * restart after an update does not look like a start from Steam. FRAME_CORD_OVERLAY_TAB (1 or 0) wins, for tests.
+  */
+ export function overlayTab(env: NodeJS.ProcessEnv, offscreen: boolean) {
+-    if (env.FRAME_CORD_OVERLAY_TAB) return env.FRAME_CORD_OVERLAY_TAB === "1";
+-    return offscreen || !startedFromSteam(env);
++    return env.FRAME_CORD_OVERLAY_TAB ? env.FRAME_CORD_OVERLAY_TAB === "1" : offscreen;
+ }
+ 
+ /** What the settings page can do with the floating window, like Pop out and Put back in the tab. */
+diff --git a/src/renderer/frame/overlayScreenKeyboard.ts b/src/renderer/frame/overlayScreenKeyboard.ts
+index ce56c4e..5b3f5b3 100644
+--- a/src/renderer/frame/overlayScreenKeyboard.ts
++++ b/src/renderer/frame/overlayScreenKeyboard.ts
+@@ -66,7 +66,7 @@ export function keyboardRows(lang: Lang, page: "letters" | "symbols", shift: boo
+ // Colours of the Trolli Tools style sheet: dark, calm, one accent
+ const CSS = `
+     :host { all: initial; position: fixed; left: 0; right: 0; bottom: 0; height: 50vh; z-index: 2147483647; }
+-    /* no key near the window's edge: until a grab button has worked, holding there moves the window */
++    /* no key near the window's edge, where the laser slips off */
+     .kb { box-sizing: border-box; height: 100%; display: flex; flex-direction: column; gap: 0.5vw;
+         padding: 0.6vw 3.2vw 3.2vw;
+         background: rgb(22, 24, 30); border-top: 2px solid rgb(70, 75, 88); user-select: none; touch-action: none;

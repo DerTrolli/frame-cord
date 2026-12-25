@@ -27,7 +27,7 @@ navigator.mediaDevices.getUserMedia = c => {
 
 ss.installStreamStats(window);
 
-let AUS, AUS2, VAAPI;
+let AUS, AUS2, AUS3, VAAPI;
 const cases = [];
 const test = (n, f) => cases.push([n, f]);
 
@@ -48,16 +48,16 @@ function fakeEncoder() {
             return true;
         },
         stop: async id => { fe.stops++; fe.stopIds.push(id); clearInterval(fe.timer); },
-        onFrames: (id, u, e, p) => {
-            fe.id = id; fe.onUnit = u; fe.onEnded = e; fe.onPreview = p;
-            return () => { fe.unsubscribed++; fe.onUnit = null; fe.onEnded = null; fe.onPreview = null; };
+        onFrames: (id, u, e) => {
+            fe.id = id; fe.onUnit = u; fe.onEnded = e;
+            return () => { fe.unsubscribed++; fe.onUnit = null; fe.onEnded = null; };
         }
     };
     fe.onTake = () => "ok";
     /** pictures for a run; a change to 480p gives the smaller set, so the receiver can tell */
     fe.play = (o, take) => {
         clearInterval(fe.timer);
-        const units = take && o.height === 480 ? AUS2 : AUS;
+        const units = take && o.height === 480 ? AUS2 : (fe.units ?? AUS);
         fe.i = 0;
         fe.timer = setInterval(() => {
             const au = units[fe.i++ % units.length];
@@ -86,10 +86,11 @@ function look(video) {
 }
 const nonBlack = l => l.w > 0 && l.mean > 40 && l.spread > 30;
 
-async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {} } = {}) {
+async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {}, units } = {}) {
     gumCalls.length = 0; logs.length = 0;
     const S = { msgs: [], cleanup: [] };
     S.fe = fakeEncoder();
+    S.fe.units = units;
     window.VesktopNative = { frameEncoder: S.fe.api };
     const devs = await navigator.mediaDevices.enumerateDevices();
     S.camId = devs.find(d => d.kind === "videoinput").deviceId;
@@ -377,65 +378,71 @@ test("backpressure: frames are written while the queue is short (desiredSize 0/-
     } finally { window.MediaStreamTrackGenerator = Real; stream?.getVideoTracks()[0].stop(); }
 });
 
-/** The main process's small picture, here one bright half and one dark half, five times a second. */
-function sendPreview(fe) {
-    const { width: w, height: h } = hw.PLACEHOLDER_SIZE;
-    const frame = new Uint8Array(w * h * 1.5).fill(128);
-    for (let i = 0; i < w * h; i++) frame[i] = i % w < w / 2 ? 200 : 40;
-    return setInterval(() => fe.onPreview?.(frame.slice()), 200);
-}
-
-/** The picture the streamer sees: the next frame of the track Discord was given. */
+/** The picture the streamer sees, the next frame of the track Discord was given: size, darkest and lightest luma. */
 async function ownPicture(track) {
     const clone = track.clone();
     const reader = new MediaStreamTrackProcessor({ track: clone }).readable.getReader();
     const { value } = await reader.read();
-    const luma = new Uint8Array(value.allocationSize());
-    await value.copyTo(luma);
-    const at = x => luma[value.codedWidth * (value.codedHeight >> 1) + x];
-    const r = [value.codedWidth, value.codedHeight, at(10), at(value.codedWidth - 10)];
+    const { codedWidth: w, codedHeight: h } = value;
+    const data = new Uint8Array(value.allocationSize());
+    await value.copyTo(data);
+    const luma = data.subarray(0, w * h);
+    const r = { size: [w, h], min: Math.min(...luma), max: Math.max(...luma), hash: data.reduce((a, b) => (a * 31 + b) | 0, 0) };
     value.close();
     await reader.cancel();
     clone.stop();
     return r;
 }
 
-test("own preview: blank until the swap works, then the small picture; viewers keep the hardware one", async () => {
-    const S = await setup({ worker: false, confirmTimeoutMs: 60000 });
-    let timer;
+test("viewers see the camera's colours: red, green, blue and skin", async () => {
+    const S = await setup({ units: AUS3 });
     try {
-        timer = sendPreview(S.fe);
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "viewer");
+        const c = document.createElement("canvas");
+        c.width = INJ.w; c.height = INJ.h;
+        const x = c.getContext("2d", { willReadFrequently: true });
+        const seen = () => {
+            x.drawImage(S.hwVideo(), 0, 0, INJ.w, INJ.h);
+            return [80, 240, 400, 560].map(at => [...x.getImageData(at, 180, 1, 1).data].slice(0, 3)); // the middle of each
+        };
+        const want = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [200, 150, 120]];
+        await waitFor(() => seen().every((p, i) => p.every((v, k) => Math.abs(v - want[i][k]) <= 16)), 8000, "the colours, got " + JSON.stringify(seen()))
+            .catch(e => { throw new Error(e.message + ", at the end " + JSON.stringify(seen())); });
+    } finally { S.close(); }
+});
+
+test("own stream: blank until the swap works, then a still card that says so; viewers get the hardware picture", async () => {
+    const S = await setup({ worker: false, confirmTimeoutMs: 60000 });
+    try {
         await sleep(600);
-        eq(await ownPicture(S.stream.getVideoTracks()[0]), [288, 162, 16, 16], "nothing swaps: nothing that could leak");
-    } finally { clearInterval(timer); S.close(); }
+        const own = await ownPicture(S.stream.getVideoTracks()[0]);
+        eq([own.size, own.min, own.max], [[288, 162], 16, 16], "nothing swaps: nothing that could leak");
+    } finally { S.close(); }
     const T = await setup();
     try {
         await waitFor(() => T.has("frameCordConfirmed"), 15000, "confirmed");
-        timer = sendPreview(T.fe);
         await sleep(600);
-        eq(await ownPicture(T.stream.getVideoTracks()[0]), [288, 162, 200, 40], "the streamer sees the picture");
+        const track = T.stream.getVideoTracks()[0], own = await ownPicture(track);
+        eq(own.size, [288, 162], "size");
+        assert(own.min >= 16 && own.min < 40 && own.max > 200 && own.max <= 235, "light text on dark: " + JSON.stringify(own));
+        await sleep(1500);
+        eq((await ownPicture(track)).hash, own.hash, "it does not change");
         await waitFor(() => T.hwVideo()?.videoWidth === INJ.w, 10000, "viewer");
-        assert(logs.some(l => l.includes("own preview is there")), "logged");
-        assert(logs.some(l => l.includes("hw-encode sending") && l.includes('"brightness":')), "what goes out is logged");
-        clearInterval(timer);
-        await sleep(2500);
-        eq(await ownPicture(T.stream.getVideoTracks()[0]), [288, 162, 16, 16], "no old picture is kept up");
-    } finally { clearInterval(timer); T.close(); }
+        await waitFor(() => logs.some(l => l.includes("hw-encode sending")), 15000, "what goes out is logged");
+    } finally { T.close(); }
 });
 
 test("a placeholder never reaches viewers, also when the worker knows another SSRC than the sender has", async () => {
     const S = await setup({ hwOpts: { pollMs: 60000 } });
-    let timer;
     try {
         await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
-        timer = sendPreview(S.fe);
         await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "injected picture");
         S.worker.postMessage({ frameCordHw: true, ssrc: 1, id: S.fe.starts[0].streamId });
         for (let i = 0; i < 20; i++) {
             await sleep(100);
             eq([S.hwVideo().videoWidth, S.hwVideo().videoHeight], [INJ.w, INJ.h], "what viewers get");
         }
-    } finally { clearInterval(timer); S.close(); }
+    } finally { S.close(); }
 });
 
 const toasts = [];
@@ -714,6 +721,7 @@ test("times: the first picture and the confirmed swap are logged with the time s
 window.runAll = async only => {
     AUS = (await (await fetch("/aus.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
     AUS2 = (await (await fetch("/aus2.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
+    AUS3 = (await (await fetch("/aus3.json")).json()).map(u => ({ key: u.k, data: Uint8Array.from(atob(u.b), c => c.charCodeAt(0)) }));
     VAAPI = await (await fetch("/vaapi.js")).text();
     const out = [];
     for (const [name, fn] of cases) {

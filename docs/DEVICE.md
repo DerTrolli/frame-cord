@@ -94,27 +94,33 @@ FRAME_CORD_HWENC=0 ~/.local/bin/frame-cord
 
 **The update button** can only be seen fully with the version after this one. Until then: Check for updates in the card says that this is the newest version.
 
-## Test round for 0.27.0
+## Test round for 0.27.1
 
-The owner does this after the release, one step at a time. It repeats what went wrong on Dec 24 ([results](STATUS.md#0260-on-the-headset)); nothing of it was seen on a headset before. Steps 5 and 6 need somebody else in the call who watches the stream.
+The owner does this after the release, one step at a time. Steps 1 to 4 repeat what was wrong on 0.27.0 ([results](STATUS.md#0270-on-the-headset)). Step 3 needs somebody else in the call who watches the stream.
 
 | # | Do this | Should happen | Why it is tested |
 | --- | --- | --- | --- |
-| 1 | Start 0.26.0 from Steam. Press Update in the notice or in Frame Cord Settings, then Restart now | It comes back by itself. The card says version 0.27.0 | The update button has never had an update to install |
-| 2 | Open the Steam menu | One Frame Cord, with the new icon | There were two |
-| 3 | Point at the window with a controller, hold grab and move it for a while. Put it down, then the same with your hands instead of controllers | The laser stays while you move and does not blink | The laser came and went |
-| 4 | In a call, look at the back of your left hand and turn it a little. Then point at the buttons with the right hand, hold grab and move them | Mute and Full mute are on the back of the hand, not at the thumb, upright. They stay where you put them, also after a restart | They sat at the thumb and vanished when the controller turned |
-| 5 | Press share, press it again at once, pick Headset view, Go Live | One dialog. "Starting Go Live" covers the window until the stream runs. Your own view shows the picture, small and slow. **The other person sees the game** | The own view was black. **What viewers get was never confirmed** |
-| 6 | While streaming, change to 480p, then 720p at 60, then 720p at 30 in Discord's stream menu. Mute and unmute once | A short freeze at each change, then the new quality for the viewer. Nothing at the mute | Changes did nothing |
-| 7 | Press the message box in the window | Steam's keyboard, or the installed one, opens; what you type arrives. If none comes, Frame Cord's own opens within a few seconds | New |
+| 1 | Start Frame Cord from Steam, press Update and Restart now if it offers it. Look at SteamVR's bar | One Frame Cord. The card in the settings says version 0.27.1 | There were two |
+| 2 | In a call, raise your wrist, point at Mute with the other hand, hold grab and pull | Nothing moves. The trigger still mutes | They could be pulled away by accident |
+| 3 | Go Live, Headset view, 720p. **Ask the other person: are the colours right?** | They see the game in its real colours | Everything was black, white and red |
+| 4 | Look at your own stream | A still card: "You are live" | The own preview was choppy and not wanted |
+
+Still open from 0.27.0, only if there is time:
+
+| # | Do this | Should happen | Why it is tested |
+| --- | --- | --- | --- |
+| 5 | Point at the window, hold grab and move it for a while. Put it down, then the same with your hands instead of controllers | The laser stays while you move and does not blink | The laser came and went on 0.26.0 |
+| 6 | Press share, press it again at once | One dialog. "Starting Go Live" covers the window until the stream runs | It took 5 to 10 s and opened several times |
+| 7 | While streaming, change to 480p, then 720p at 60, then 720p at 30 in Discord's stream menu. Mute and unmute once | A short freeze at each change, then the new quality for the viewer. Nothing at the mute | Changes did nothing up to 0.26.0 |
+| 8 | Press the message box in the window | Steam's keyboard, or the installed one, opens; what you type arrives. If none comes, Frame Cord's own opens within a few seconds | New in 0.27.0 |
 
 Afterwards, before the app is started twice more:
 
 ```bash
-grep -E 'aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
+grep -E 'menu tab|aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
 ```
 
-These lines hold no names, messages or addresses. How to read them: [stream](PERFORMANCE.md), [window](OVERLAY-WINDOW.md#what-the-log-says). If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.26.0.
+These lines hold no names, messages or addresses. How to read them: [stream](PERFORMANCE.md), [window](OVERLAY-WINDOW.md#what-the-log-says). `hw-encode camera` names the camera's picture format, `menu tab: off` says that the app added nothing to SteamVR's bar. If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.27.0.
 
 ## The next two sessions
 

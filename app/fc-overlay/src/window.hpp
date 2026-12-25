@@ -515,13 +515,12 @@ inline bool wrist_seen(const Pose &head, const Pose &chip, bool was) { return wr
 // Where the wrist buttons sit: on the back of the hand that holds the controller, in the controller's own axes. In a
 // neutral grip its +x points to the right for both hands, however the pose is tilted around x, so the back of the left
 // hand looks to -x and that of the right hand to +x. +z is toward the arm (openvr.h: -z is forward). side: 0 left.
-// The distances are guesses at half a hand plus a margin; nobody has seen them in a headset.
+// The distances are guesses at half a hand plus a margin; the owner found them right in 0.27.0.
 constexpr float WRIST_OUT = 0.06f, WRIST_BACK = 0.03f;
 // The middle of the hand on the Frame's controller, seen from the point that SteamVR tracks, for when its model does not
 // know. 0.26.0 had the buttons 5 cm up and 8 cm back, and the owner saw them on the front of the grip, where the thumb
 // rests: so the grip is 8 cm back, and up is the thumb's side. The 1 cm is a guess.
 constexpr V3 FRAME_GRIP{0, 0.01f, 0.08f};
-constexpr float WRIST_REACH = 0.30f;  // metres from the controller: further away they cannot be put by hand
 inline V3 wrist_normal(int side) { return {side ? 1.0f : -1.0f, 0, 0}; }
 inline V3 wrist_place(int side, V3 hand_middle) { return hand_middle + wrist_normal(side) * WRIST_OUT + V3{0, 0, WRIST_BACK}; }
 // The buttons turn about their own middle in quarter turns, so that their text stands upright however the arm is held.
@@ -583,21 +582,11 @@ struct Room {
 
 // What is remembered between runs: size, where in front of the wearer the window opens, and the button for the double
 // press on the Frame's left controller (SteamVR's name for it), which can be changed when a game needs D-pad down itself.
+// Other lines are left out: 0.27.0 wrote where the wrist buttons had been moved to, and they cannot be moved any more.
 struct Settings {
     static constexpr float MIN_W = 0.5f, MAX_W = 2.6f;
     float width = 1.0f, dist = 1.2f, up = -0.1f;
     std::string button = "dpad_down";
-    // Where the wrist buttons were put by hand, from the device, for the left and the right hand. A controller and a
-    // tracked hand are tracked at different points: a place that is right for one is wrong for the other.
-    struct Put {
-        V3 at;
-        bool set = false;
-    };
-    Put wrist[2][2];  // [tracked hand][side]
-    static const char *wrist_key(int hand, int side) {
-        static const char *const K[2][2] = {{"wrist_left", "wrist_right"}, {"wrist_left_hand", "wrist_right_hand"}};
-        return K[hand][side];
-    }
     static bool button_name(const std::string &s) { return !s.empty() && s.size() < 32 && s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos; }
     void clamp() {
         auto fix = [](float &v, float lo, float hi, float def) { v = std::isfinite(v) ? std::clamp(v, lo, hi) : def; };
@@ -615,11 +604,6 @@ struct Settings {
             else if (!strcmp(k, "distance")) dist = n;
             else if (!strcmp(k, "height")) up = n;
             else if (!strcmp(k, "button") && button_name(v)) button = v;
-            for (int i = 0; i < 4; i++) {
-                V3 p;
-                if (!strcmp(k, wrist_key(i / 2, i % 2)) && sscanf(v, "%f,%f,%f", &p.x, &p.y, &p.z) == 3 && len(p) <= WRIST_REACH)
-                    wrist[i / 2][i % 2] = {p, true};  // len() of garbage is not <= anything
-            }
         }
         fclose(f);
         clamp();
@@ -630,10 +614,6 @@ struct Settings {
         FILE *f = fopen(tmp.c_str(), "w");
         if (!f) return false;
         bool ok = fprintf(f, "width = %.3f\ndistance = %.3f\nheight = %.3f\nbutton = %s\n", width, dist, up, button.c_str()) > 0;
-        for (int i = 0; i < 4; i++) {
-            const Put &p = wrist[i / 2][i % 2];
-            if (p.set) ok = fprintf(f, "%s = %.4f,%.4f,%.4f\n", wrist_key(i / 2, i % 2), p.at.x, p.at.y, p.at.z) > 0 && ok;
-        }
         ok = fclose(f) == 0 && ok;
         return ok && rename(tmp.c_str(), path.c_str()) == 0;
     }

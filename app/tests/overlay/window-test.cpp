@@ -189,23 +189,19 @@ static void seeing() {
     Sparse sp;
     CHECK(sp.say(0) && !sp.say(1) && !sp.say(9) && sp.say(10.5) && sp.more() == " (2 like this left out)" && sp.more().empty());
 
-    // placed by hand: kept in the settings file for each hand, nothing from further than 30 cm
+    // 0.27.0 wrote places for the wrist buttons: such a file is read, and the next one is without them
     char path[] = "/tmp/fc-wrist-XXXXXX";
     close(mkstemp(path));
-    Settings put;
-    put.wrist[0][1] = {{0.1f, -0.02f, 0.05f}, true}, put.wrist[1][1] = {{0.03f, 0, 0.1f}, true};
-    CHECK(put.save(path));
-    Settings again;
-    again.load(path);
-    CHECK(!again.wrist[0][0].set && !again.wrist[1][0].set);
-    // a tracked hand has its own place
-    for (int hand = 0; hand < 2; hand++) CHECK(again.wrist[hand][1].set && near(again.wrist[hand][1].at, put.wrist[hand][1].at));
     FILE *f = fopen(path, "w");
-    fputs("wrist_left = 0.4,0,0\nwrist_right = nan,0,0\n", f);
+    fputs("wrist_left = 0.2,0.1,-0.1\nwidth = 1.5\nwrist_right_hand = nan,0,0\ndistance = 0.9\nheight = 0.2\nbutton = b\nwrist_left_hand = 9,9,9\n", f);
     fclose(f);
-    Settings far;
-    far.load(path);
-    for (int i = 0; i < 4; i++) CHECK(!far.wrist[i / 2][i % 2].set);
+    Settings old;
+    old.load(path);
+    CHECK(old.width == 1.5f && old.dist == 0.9f && old.up == 0.2f && old.button == "b" && old.save(path));
+    char text[300] = "";
+    f = fopen(path, "r");
+    CHECK(fread(text, 1, sizeof text - 1, f) > 0 && !strstr(text, "wrist") && strstr(text, "button = b"));
+    fclose(f);
     unlink(path);
 }
 

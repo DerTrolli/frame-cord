@@ -38,9 +38,9 @@ export async function bundleMain(src, here, outFile) {
 }
 
 /** Run ffmpeg with args, collect stdout. */
-export function runFfmpeg(args, env = process.env) {
+export function runFfmpeg(args, ffmpeg = "ffmpeg") {
     return new Promise((resolve, reject) => {
-        const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], env });
+        const p = spawn(ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"] });
         const out = []; let err = "";
         p.stdout.on("data", d => out.push(d));
         p.stderr.on("data", d => (err += d));
