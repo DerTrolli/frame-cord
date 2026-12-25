@@ -18,7 +18,7 @@ const req = createRequire(import.meta.url);
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
         "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_STALL_MS", "FRAME_CORD_HWENC_HEALTHY_MS",
-        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
+        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_CHECK_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -652,6 +652,146 @@ test("stop(): kills the encoder, no retry", async () => {
     E.stop();
     await sleep(1200);
     eq(fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n").length, 1, "spawns");
+});
+
+// ---- the GPU shows its colours before it scales a stream --------------------------------------
+/** NV12 of the check's stripes, from this table and not from the app's own sums. */
+const STRIPES_NV12 = [[235, 128, 128], [63, 102, 240], [173, 42, 26], [32, 240, 118], [126, 128, 128], [153, 111, 151]];
+function stripes(width, height, colours = STRIPES_NV12) {
+    const b = Buffer.alloc(width * height * 1.5);
+    const at = x => colours[Math.floor((x * colours.length) / width)];
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) b[y * width + x] = at(x)[0];
+    for (let y = 0; y < height / 2; y++) for (let x = 0; x < width; x++) b[width * (height + y) + x] = at(x & ~1)[1 + (x & 1)];
+    return b;
+}
+// what 0.27.0 made of them: green taken for red, the rest lost
+const RED_ONLY = [[63, 102, 240], [16, 128, 128], [63, 102, 240], [16, 128, 128], [39, 115, 184], [43, 113, 194]];
+const HD = { width: 1280, height: 720 };
+test("colour check: the right stripes pass at every size; the red picture, swapped colours, a sheared or a short one do not", () => {
+    for (const [w, h] of [[854, 480], [1280, 720], [1920, 1080]]) eq(core.colourCheckFault(stripes(w, h), { width: w, height: h }), null, `right at ${w}`);
+    const off = d => STRIPES_NV12.map(c => c.map(v => Math.max(0, Math.min(255, v + d))));
+    eq([core.colourCheckFault(stripes(1280, 720, off(2)), HD), core.colourCheckFault(stripes(1280, 720, off(-2)), HD)], [null, null], "rounding is no fault");
+    const red = core.colourCheckFault(stripes(1280, 720, RED_ONLY), HD);
+    assert(red.startsWith("white is 63,102,240 instead of 235,128,128; red is 16,128,128 instead of "), "the red picture: " + red);
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y, u, v]) => [y, v, u])), HD), "blue and red swapped");
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y]) => [y, 128, 128])), HD), "no colour at all");
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y]) => [y, 102, 240])), HD), "brightness right, everything reddish");
+    const sheared = stripes(1280, 720), row = Buffer.alloc(1280);
+    for (let y = 0; y < 720; y++) { const x = (y * 6) % 1280; sheared.copy(row, 0, y * 1280, (y + 1) * 1280); Buffer.concat([row.subarray(x), row.subarray(0, x)]).copy(sheared, y * 1280); }
+    assert(core.colourCheckFault(sheared, HD), "sheared");
+    assert(/^1000 bytes instead of 1382400$/.test(core.colourCheckFault(Buffer.alloc(1000), HD)), "short");
+});
+if (gpuWorks)
+    test("colour check: a real ffmpeg passes it with the stream's own chain, and fails it with 0.27.0's and frame.24's", () => {
+        const run = change => {
+            const a = core.colourCheckArgs(HD), i = a.indexOf("-vf") + 1;
+            a[i] = change(a[i]);
+            const r = spawnSync(GPU_FFMPEG, a.filter(x => a[i].includes("format=rgb0") || x !== "-noauto_conversion_filters"), { input: core.colourCheckPicture(), maxBuffer: 1 << 24 });
+            return r.status === 0 ? core.colourCheckFault(r.stdout, HD) : "exit " + r.status + " " + r.stderr;
+        };
+        const stream = core.buildFfmpegArgs("/dev/v", { ...HD, fps: 30, bitrate: 1e6 }, {});
+        assert(stream[stream.indexOf("-vf") + 1].startsWith("fps=30," + core.colourCheckArgs(HD).at(core.colourCheckArgs(HD).indexOf("-vf") + 1)), "the check runs the stream's own filters");
+        eq(run(vf => vf), null, "as the app does it");
+        assert(/white is 63,102,240/.test(run(vf => vf.replace("scale,format=rgb0,", ""))), "0.27.0: only red");
+        assert(/red is 16,128,240/.test(run(vf => vf.replace("setparams=colorspace=bt709,", ""))), "frame.24: no matrix");
+    });
+/** Go Live through the IPC handlers with an ffmpeg whose GPU answers the check like `answer` says. */
+function checkScenario(answer, extra = {}) {
+    const dir = tmpdir(), sender = fakeSender(41), f = path.join(dir, "ffmpeg.sh");
+    fs.writeFileSync(path.join(dir, "answer"), answer);
+    fs.writeFileSync(path.join(dir, "right"), stripes(1280, 720));
+    fs.writeFileSync(path.join(dir, "wrong"), stripes(1280, 720, RED_ONLY));
+    fs.writeFileSync(f, `#!/bin/bash
+case "$*" in *-encoders*) echo " V..... h264_v4l2m2m"; exit 0;; esac
+echo "$*" >> "${dir}/spawns.log"
+case "$*" in *"-i pipe:0"*) case $(cat "${dir}/answer") in
+    hang) exec sleep 60;;
+    refuse) echo "no such format" >&2; exit 234;;  # without reading the picture
+    nothing) exit 0;;
+    slow) sleep 1.2;;&
+    wrong) cat > "${dir}/asked-with"; exec cat "${dir}/wrong";;
+    *) cat > "${dir}/asked-with"; exec cat "${dir}/right";;
+esac;; esac
+exec sleep 60
+`, { mode: 0o755 });
+    const c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: LAVFI, FRAME_CORD_HWENC_CHECK_MS: "700", XDG_CURRENT_DESKTOP: "", ...extra });
+    c.enc.registerFrameEncoder();
+    const lines = () => (fs.existsSync(path.join(dir, "spawns.log")) ? fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n") : []);
+    return {
+        c, dir, answer: a => fs.writeFileSync(path.join(dir, "answer"), a),
+        /** starts a stream: how often the GPU was asked for it, and what scales it */
+        async live(o = {}) {
+            const n = lines().length;
+            const ok = await c.handlers.get(IPC.START)({ sender }, { width: 640, height: 360, fps: 30, streamId: "s", ...o });
+            await sleep(150);
+            const now = lines().slice(n), runs = now.filter(l => !l.includes("-i pipe:0"));
+            return [ok, now.length - runs.length, runs.map(l => (l.includes("scale_vulkan") ? "gpu" : l.includes("scale=") ? "cpu" : l)).join()];
+        },
+        stopStream: () => c.handlers.get(IPC.STOP)({ sender }, "s"), lines,
+        probe: () => c.handlers.get("FC_HWENC_PROBE")({ sender })
+    };
+}
+test("colour check: the GPU scales after it has shown the right colours, and is asked once", async () => {
+    const s = checkScenario("right");
+    try {
+        eq(await s.live(), [true, 1, "gpu"], "first stream");
+        eq(fs.statSync(path.join(s.dir, "asked-with")).size, 1920 * 1080 * 3, "it got the whole picture");
+        eq(await s.live({ width: 1280, height: 720 }), [true, 0, "gpu"], "the next one starts at once");
+        eq(await s.live({ width: 320, height: 180, take: 1 }), [true, 0, "gpu"], "a change does not ask");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: wrong colours, and the CPU scales every stream and every change; the GPU is not asked again", async () => {
+    const s = checkScenario("wrong");
+    try {
+        eq(await s.live(), [true, 1, "cpu"], "first stream");
+        eq(await s.live({ width: 320, height: 180, take: 1 }), [true, 0, "cpu"], "a change keeps the CPU");
+        s.answer("right");
+        eq(await s.live(), [true, 0, "cpu"], "next stream");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: it runs while the dialog is open, so the stream does not wait for it; never two at once", async () => {
+    const s = checkScenario("slow", { FRAME_CORD_HWENC_CHECK_MS: "5000" });
+    try {
+        const at = Date.now();
+        eq([await s.probe(), await s.probe()], [{ ok: true }, { ok: true }], "the dialog's question");
+        assert(Date.now() - at < 900, "which does not wait either");
+        eq(await s.live(), [true, 0, "gpu"], "picked quickly: the stream waits for the one that runs");
+        eq(s.lines().filter(l => l.includes("-i pipe:0")).length, 1, "asked once");
+        const again = Date.now();
+        eq(await s.live(), [true, 0, "gpu"], "next one");
+        assert(Date.now() - again < 600, "at once");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: a GPU that refuses or hangs: the CPU scales this stream, the next one asks again", async () => {
+    const s = checkScenario("refuse");
+    try {
+        eq(await s.live(), [true, 1, "cpu"], "refused");
+        s.answer("nothing");
+        eq(await s.live(), [true, 1, "cpu"], "no picture");
+        s.answer("hang");
+        const at = Date.now();
+        eq(await s.live(), [true, 1, "cpu"], "hangs");
+        assert(Date.now() - at < 2500, "given up in time");
+        s.answer("right");
+        eq(await s.live(), [true, 1, "gpu"], "works now");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: a stream stopped or replaced while the GPU is being asked starts nothing late", async () => {
+    const s = checkScenario("slow", { FRAME_CORD_HWENC_CHECK_MS: "5000" });
+    try {
+        const first = s.live();
+        await sleep(300);
+        s.stopStream();
+        eq(await first, [false, 1, ""], "stopped");
+        s.c.enc.stop();
+        eq(await s.live({ streamId: "t" }), [true, 0, "gpu"], "the answer still counts for the next one");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: not for a stream that the CPU scales anyway, nor with filters of one's own", async () => {
+    for (const [extra, want] of [[{ FRAME_CORD_HWENC_SCALER: "cpu" }, "cpu"], [{ FRAME_CORD_HWENC_VF: "scale=640:360" }, "cpu"]]) {
+        const s = checkScenario("wrong", extra);
+        try { eq(await s.live(), [true, 0, want], JSON.stringify(extra)); } finally { s.c.enc.stop(); }
+    }
 });
 
 // ---- a change of quality during a stream (main process) ----------------------------------------

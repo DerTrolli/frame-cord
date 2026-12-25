@@ -110,7 +110,7 @@ ffmpeg also marks that picture as full range. Whether the Frame's encoder writes
 
 Why, from the source of FFmpeg 8.0.1, the headset's version, and by running it (and 8.1.4) on software Vulkan here:
 
-1. The camera hands out RGB in a format that the GPU driver does not take. 24-bit RGB (3 bytes per pixel) is one that no GPU takes; 32-bit with blue first is one that a driver may refuse. ffmpeg then quietly converts before `hwupload`.
+1. The camera hands out RGB in a format that the GPU driver does not take. 24-bit RGB (3 bytes per pixel) is one that the software GPU here does not take, and we expect the same of the headset's driver; 32-bit with blue first is one that a driver may refuse. ffmpeg then quietly converts before `hwupload`.
 2. ffmpeg picks `gbrp` for that, which keeps green, blue and red in three separate planes.
 3. `scale_vulkan` reads only the first plane (`vf_scale_vulkan.c`, `scale_bilinear(0, ...)`). It takes green for red, and green and blue for zero.
 
@@ -120,11 +120,15 @@ Why, from the source of FFmpeg 8.0.1, the headset's version, and by running it (
 | skin 200,150,120 | 150,0,0 | 200,150,120 |
 | red, blue | black | red, blue |
 
+**The white is not explained.** The owner named black, white and red. This cause turns white into red, so it cannot give a white spot. Either that was said loosely, or the headset's driver has a second fault. Patch 0052 is there for the second case.
+
 - **Fix, patch 0049:** `scale,format=rgb0` before `hwupload`: the same picture in one plane with 4 bytes per pixel, red first. As far as we know Vulkan demands this format of every driver (from memory, the specification could not be opened here). `-noauto_conversion_filters` forbids ffmpeg to convert by itself. If a driver refuses `rgb0` all the same, ffmpeg stops at once and the app goes over to the CPU scaler, whose colours were always right.
 - **Tried here** with 24-bit and 32-bit pictures, red first and blue first, with drivers that take everything, that refuse blue first, and that take only planes (the last two played by a filter): always the right colours, or a clean stop.
 - Offering `bgr0` as well, our first idea, stays red with a 32-bit blue-first camera on a driver that refuses it.
-- **Why no test found it:** the runs above, `stream-cost.py` and our automated tests all fed 32-bit pictures. They now feed 24-bit ones, and one test looks at the colours on the viewer's side (`e2e`).
-- Which format the camera has, and what the headset's driver takes, was **not read on the headset**; the red picture says that they do not match. From 0.27.1 the log names the camera's format: `hw-encode camera ... delivers ...`.
+- **Check on the device, patch 0052:** at the first Go Live, while the dialog is open, the app sends one picture with six stripes (white, red, green, blue, grey, skin) through the same GPU filters at 1280x720, and compares what comes back with BT.709, 6 of 255 allowed. Right: the GPU scales, and is not asked again until the app restarts. Wrong: the CPU scales every stream. No picture within 3 s, or an error: the CPU scales this one. (On the headset the whole start, from ffmpeg's to the confirmed stream, took 1.3 s at 720p and 2.3 s at 1080p in the log of 0.26.0, so one picture should be there in time.) Tried here with ffmpeg 8.0.1 and 8.1.4: right for the app's filters (0.2 s), wrong for those of 0.27.0 and frame.24. It does not cover the encoder behind it.
+- **What the CPU costs instead:** 22 against 7 % of a core for the whole of ffmpeg at 720p30, measured on the headset on Dec 20 ([numbers](DEVICE.md)). Its colours were always right.
+- **Why no test found it:** the runs above, `stream-cost.py` and our automated tests all fed 32-bit pictures. They now feed 24-bit ones, and one test looks at the colours on the viewer's side (`e2e`). The tests with the real GPU filters need an ffmpeg with working Vulkan (`FRAME_CORD_TEST_FFMPEG`, see [TESTING](TESTING.md)); the one in CI has none and skips them. There, a stand-in for the upload guards the fix.
+- Which format the camera has, and what the headset's driver takes, was **not read on the headset**; the red picture says that they do not match. From 0.27.1 the log names the camera's format (`hw-encode camera ... delivers ...`) and the result of the check (`hw-encode colour check: ...`, with the colours that came back if they are wrong).
 - **To confirm on the headset**, by somebody who watches the stream.
 
 ### 1080p
@@ -299,5 +303,5 @@ Dropped: software scaling (three times the CPU, measured), HEVC (crashes in ffmp
 ## Notes for whoever continues
 
 - Patch numbers: [work plan](ROADMAP.md#how-the-drafts-got-to-main).
-- When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler, and a failed Vulkan scaler is tried again on every stream (from the code).
+- When the hardware encoder ends without a frame, the app may skip its retry with the CPU scaler (from the code).
 - The cloud environment could not reach the npm registry, so `app/build.sh --check` only runs in CI (`app.yml`, on every push to a branch).

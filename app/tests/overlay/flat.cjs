@@ -11,6 +11,9 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
     fs.writeFileSync(events, "");
     const mock = () => read(mockLog);
     const script = line => fs.appendFileSync(events, line + "\n");
+    // the newest helper's window: its number depends on whether there is a tab
+    const floatingWindow = () => [...mock().matchAll(/^CreateOverlay key=framecord\.window .* handle=(\d+)$/gm)].at(-1)?.[1];
+    const shownIn = log => log.includes(`\nShowOverlay handle=${floatingWindow()}\n`);
     const tex = h => mock().split("\n").filter(l => l.startsWith(`TEX handle=${h} `)).length;
     const lines = [];
     const said = re => lines.some(l => re.test(l));
@@ -28,7 +31,8 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
 
     const make = (extra = {}, target = wc) => new FrameOverlay(target, {
         helper: cfg.helper, socketPath: cfg.socket, shmPath: cfg.shm, backoff: [200], launcher: cfg.fakeLauncher,
-        helperArgs: ["--launcher", cfg.fakeLauncher],
+        // as the app starts it next to its flat window (overlayTab, helperWindowArgs)
+        helperArgs: ["--no-tab", "--launcher", cfg.fakeLauncher],
         helperEnv: {
             OPENVR_MOCK_LOG: mockLog, OPENVR_MOCK_EVENTS: events, OPENVR_MOCK_TEXLOG: "1", FC_OVERLAY_DEBUG: "1",
             OPENVR_MOCK_WORLD: "head 0 1.6 0;hand left -0.15 1.3 -0.2 -0.15 0 -0.1;hand right 0.15 1.3 -0.2 0.15 0 -0.1",
@@ -57,8 +61,9 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
     await overlay.start();
 
     await test("flat window: stays a normal visible window, and its picture reaches the floating window", async () => {
-        await waitFor(() => /^ShowOverlay handle=4099$/m.test(mock()) && tex(4099) >= 1, 20000, () => "window shown with a picture\n" + lines.join("\n") + "\n" + mock());
+        await waitFor(() => shownIn(mock()) && tex(floatingWindow()) >= 1, 20000, () => "window shown with a picture\n" + lines.join("\n") + "\n" + mock());
         assert(!wc.isOffscreen() && win.isVisible(), "a normal window");
+        assert(!/CreateDashboardOverlay|framecord\.callbar/.test(mock()), "nothing of ours in SteamVR's menu\n" + mock());
         await waitFor(() => status().visible && status().painting, 3000, "painting while seen");
         await js("document.body.style.background = document.documentElement.style.background = 'rgb(9, 99, 9)'");
         await waitFor(() => said(/px00=ff096309/), 5000, () => "the new colour in a frame\n" + lines.slice(-8).join("\n"));
@@ -72,9 +77,9 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         await doublePress();
         await waitFor(() => !status().visible && !status().painting, 4000, "hidden and not painting");
         await sleep(200);
-        const n = status().framesSent, t = tex(4099);
+        const n = status().framesSent, t = tex(floatingWindow());
         await sleep(700);
-        eq([status().framesSent - n, tex(4099) - t], [0, 0], "no pictures while hidden");
+        eq([status().framesSent - n, tex(floatingWindow()) - t], [0, 0], "no pictures while hidden");
         await doublePress();
         await waitFor(() => status().visible && status().painting && status().framesSent > n, 4000, "shown: pictures again");
     });
@@ -153,23 +158,18 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         eq(await js("window.__sent"), ["ok"], "message");
     });
 
-    await test("the menu tab again: pressed there, SteamVR's keyboard, and the page's closes", async () => {
-        script("shown");
-        script("down 100 580 1"); script("up 100 580 1");  // #ce, on the dashboard
-        await waitFor(() => /^ShowKeyboardForOverlay handle=4096 /m.test(mock()), 5000, () => "SteamVR keyboard\n" + lines.slice(-10).join("\n"));
-        await waitFor(async () => !(await panel()), 3000, "page keyboard closed");
-        eq(status().surface, "tab", "surface");
-        script("hidden");
+    await test("the keyboard goes when the field loses the focus", async () => {
         await js("document.activeElement.blur(); 0");
+        await waitFor(async () => !(await panel()) && !status().panel, 3000, "closed");
     });
 
     await test("another window size: shown as a whole with bars, and the laser still hits what it points at", async () => {
         win.setContentSize(1000, 1000);
         await waitFor(() => said(/page paints 1000x1000.*scaling it to fit/), 5000, () => "scaled\n" + lines.slice(-8).join("\n"));
-        const n = tex(4099);
+        const n = tex(floatingWindow());
         await js("window.__ev.length = 0; document.body.style.background = 'rgb(99, 9, 9)'");
-        await waitFor(() => tex(4099) > n, 5000, "a picture in the window's own size");
-        assert(!mock().slice(mock().indexOf("TEX handle=4099")).includes("TEX handle=4099 n=1 1000x1000"), "texture stays 1280x800");
+        await waitFor(() => tex(floatingWindow()) > n, 5000, "a picture in the window's own size");
+        assert(!mock().includes(`TEX handle=${floatingWindow()} n=1 1000x1000`), "texture stays 1280x800");
         await press(240 + 300 * 0.8, 200 * 0.8);  // page (300,200) in a picture scaled by 0.8, 240 px from the left
         await waitFor(async () => (await js("window.__ev")).some(e => e.type === "click"), 5000, "click");
         const c = (await js("window.__ev")).find(e => e.type === "click");
@@ -188,7 +188,7 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         await waitFor(() => status().connected && status().helperPid !== pid, 15000, "new helper");
         await waitFor(() => said(/window: state restored \(open=0 pinned=0 locked=0 block=0\)/), 5000, () => "state sent back\n" + lines.slice(-10).join("\n"));
         await sleep(2000);
-        assert(!/^ShowOverlay handle=4099$/m.test(mock().slice(at)), "not shown in front of a running game");
+        assert(!shownIn(mock().slice(at)), "not shown in front of a running game");
         await doublePress();
         await waitFor(() => status().visible, 4000, "shown again by the double press");
     });
@@ -221,7 +221,7 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         try {
             await waitFor(() => status().connected, 15000, "connected");
             script("kb " + kb);
-            await waitFor(() => /^ShowOverlay handle=4099$/m.test(since()), 10000, "window");
+            await waitFor(() => shownIn(since()), 10000, "window");
             await sleep(400);
             await fn(since, () => lines.slice(from));
         } finally { await overlay.stop(); }
@@ -246,7 +246,7 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         await steamsKeyboard("never", async (since, said) => {
             await press(100, 320);
             await waitFor(panel, 8000, () => "page keyboard\n" + said().slice(-10).join("\n"));
-            assert(/^ShowKeyboard /m.test(since()) && /^ShowKeyboardForOverlay handle=4099 /m.test(since()), "both tried");
+            assert(/^ShowKeyboard /m.test(since()) && since().includes(`\nShowKeyboardForOverlay handle=${floatingWindow()} `), "both tried");
             await key("o"); await key("k");
             await value("inp.value", "ok");
             eq(said().filter(l => l === "keyboard in the window: Frame Cord's own, because SteamVR brought none for this field").length, 1, "why");
@@ -262,6 +262,26 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
             eq((since().match(/^ShowKeyboard/gm) || []).length, n, "not asked again");
             await js("inp.blur(); 0");
         });
+    });
+
+    // FRAME_CORD_OVERLAY_TAB=1: a tab next to the flat window all the same
+    await test("with a tab: pressed there it is SteamVR's keyboard, and the page's closes", async () => {
+        fs.writeFileSync(events, "");
+        overlay = make({ helperArgs: ["--launcher", cfg.fakeLauncher] });
+        await overlay.start();
+        try {
+            await waitFor(() => status().connected && status().visible, 15000, "connected");
+            await sleep(400);
+            await press(100, 220);  // #ce, in the window
+            await waitFor(panel, 5000, () => "page keyboard\n" + lines.slice(-10).join("\n"));
+            script("shown");
+            script("down 100 580 1"); script("up 100 580 1");  // #ce, on the dashboard
+            await waitFor(() => /^ShowKeyboardForOverlay handle=4096 /m.test(mock()), 5000, () => "SteamVR keyboard\n" + lines.slice(-10).join("\n"));
+            await waitFor(async () => !(await panel()), 3000, "page keyboard closed");
+            eq(status().surface, "tab", "surface");
+            script("hidden");
+            await js("document.activeElement.blur(); 0");
+        } finally { await overlay.stop(); }
     });
 
     await test("the helper crashes three times in a row: not started again, the app is told", async () => {

@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 00:21:33 +0000
+Subject: [PATCH] Frame Cord: the GPU scales a stream only after it has shown
+ its colours
+
+The red picture up to 0.27.0 ran without a complaint from ffmpeg or the driver, so nothing went over to the CPU
+scaler. Now the app sends one picture with known colours through the same GPU filters while the first Go Live dialog is
+open, and looks at what comes back. If a colour is wrong, or no picture comes, the CPU scales the stream; on the
+headset that takes 22 instead of 7 % of one core (measured Dec 20). The log says which way it went and what came back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameEncoder.ts     | 52 ++++++++++++++++++++-
+ src/main/frameEncoderCore.ts | 90 ++++++++++++++++++++++++++++++------
+ 2 files changed, 127 insertions(+), 15 deletions(-)
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index fce0bcb..4664f87 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -21,6 +21,9 @@ import {
+     buildFfmpegArgs,
+     cameraFormat,
+     cameraProbeArgs,
++    colourCheckArgs,
++    colourCheckFault,
++    colourCheckPicture,
+     ffmpegCommand,
+     findHeadsetCameraDevice,
+     HwEncodeOptions,
+@@ -118,6 +121,44 @@ function askCamera(device: string, answer: (delivers: boolean) => void) {
+     }));
+ }
+ 
++/** How long the GPU gets for one picture, its start included. */
++const colourCheckMs = () => Number(process.env.FRAME_CORD_HWENC_CHECK_MS) || 3000;
++const CHECK_SIZE = { width: 1280, height: 720 };
++/** The colour check: running, or what it found on this device. */
++let gpuCheck: Promise<boolean> | null = null;
++
++/**
++ * Whether the GPU may scale the stream: only after it has given one known picture its right colours.
++ * ffmpeg and the driver do not complain about wrong ones: every stream was red up to 0.27.0. The CPU
++ * scaler is right everywhere and costs little more. Asked while the Go Live dialog is open.
++ */
++function gpuMayScale(): Promise<boolean> {
++    if (process.env.FRAME_CORD_HWENC_VF || process.env.FRAME_CORD_HWENC_SCALER === "cpu") return Promise.resolve(true);
++    return (gpuCheck ??= new Promise(resolve => {
++        const startedAt = Date.now();
++        const { cmd, args } = ffmpegCommand(FFMPEG, colourCheckArgs(CHECK_SIZE), canPdeathsig() ? SETPRIV : null);
++        const options = {
++            timeout: colourCheckMs(),
++            killSignal: "SIGKILL",
++            env: systemEnv(),
++            maxBuffer: 1 << 24
++        } as const;
++        const proc = execFile(cmd, args, { ...options, encoding: "buffer" }, (err, picture, stderr) => {
++            const failed =
++                err && (err.killed ? "no answer in time" : stderr.toString().trim().slice(-500) || err.message);
++            const fault = failed || colourCheckFault(picture, CHECK_SIZE);
++            // no picture says nothing about the next time
++            if (failed || !picture.length) gpuCheck = null;
++            const verdict = fault ? `not right on the GPU, the CPU scales: ${fault}` : "right on the GPU";
++            console.log(`[FrameCord] hw-encode colour check: ${verdict} (${Date.now() - startedAt} ms)`);
++            resolve(!fault);
++        });
++        // it may end before it has read the picture; its exit says why
++        proc.stdin?.on("error", () => {});
++        proc.stdin?.end(colourCheckPicture());
++    }));
++}
++
+ /** ffmpeg runs in its own process group, so the whole group can be signalled. */
+ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+     try {
+@@ -313,7 +354,11 @@ function senderGone(sender: WebContents) {
+ export function registerFrameEncoder() {
+     app.on("before-quit", killNow);
+     app.on("will-quit", killNow);
+-    handle(IpcEvents.FRAME_HWENC_PROBE, () => probe());
++    handle(IpcEvents.FRAME_HWENC_PROBE, async () => {
++        const can = await probe();
++        if (can.ok) gpuMayScale(); // the answer is there when the stream starts
++        return can;
++    });
+     handle(IpcEvents.FRAME_HWENC_START, async (e, o: HwEncodeOptions) => {
+         if (!existsSync("/dev") || !o || !(o.width > 0 && o.height > 0 && o.fps > 0)) return false;
+         const { sender } = e;
+@@ -345,9 +390,12 @@ export function registerFrameEncoder() {
+             }
+             holdsCamera = true;
+         }
++        const gpu = take ? true : await gpuMayScale();
++        if (token !== startToken) return false;
+         const size = { width: o.width, height: o.height, fps: o.fps };
+-        const run = {
++        const run: HwEncodeOptions = {
+             ...size,
++            ...(gpu ? {} : { scaler: "cpu" }),
+             bitrate: o.bitrate || streamBitrate(o.width, o.height, o.fps),
+             streamId: currentId
+         };
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index bee6419..6168838 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -16,9 +16,12 @@ import { basename, join } from "path";
+ const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
+ const CAMERA_NAME = /steamvr/i;
+ 
+-export interface HwEncodeOptions {
++interface Size {
+     width: number;
+     height: number;
++}
++
++export interface HwEncodeOptions extends Size {
+     fps: number;
+     /** bits per second */
+     bitrate: number;
+@@ -131,6 +134,74 @@ export function streamBitrate(width: number, height: number, fps: number) {
+     return Math.round(Math.min(Math.max(width * height * fps * 0.08, 2.5e6), 8e6));
+ }
+ 
++/**
++ * Shrinking and converting to NV12 on the GPU. The camera sends RGB. If the GPU does not take its format
++ * (24 bits a pixel, for one), ffmpeg converts it for the upload, and left alone it picks one plane per
++ * colour, of which scale_vulkan reads only the first: the whole picture was red. So convert to rgb0, which
++ * as far as we know every GPU has to take, and let ffmpeg convert nothing by itself: if one refuses it all
++ * the same, ffmpeg stops and the CPU scaler takes over, instead of a red stream.
++ */
++const GPU = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-noauto_conversion_filters"];
++const gpuFilters = (o: Size) =>
++    `scale,format=rgb0,hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`;
++
++/** The picture for the colour check: upright stripes of the same width, in the camera's size. */
++const CHECK = { width: 1920, height: 1080 };
++const STRIPES = {
++    white: [255, 255, 255],
++    red: [255, 0, 0],
++    green: [0, 255, 0],
++    blue: [0, 0, 255],
++    grey: [128, 128, 128],
++    skin: [200, 150, 120]
++};
++/** Of 255. Rounding costs 1; a wrong matrix, a lost plane or swapped colours cost far more. */
++const CHECK_TOLERANCE = 6;
++
++/** The stripes as 24-bit RGB, what the camera most likely sends. */
++export function colourCheckPicture(): Buffer {
++    const colours = Object.values(STRIPES);
++    const row = Buffer.alloc(CHECK.width * 3);
++    for (let x = 0; x < CHECK.width; x++) row.set(colours[Math.floor((x * colours.length) / CHECK.width)], x * 3);
++    return Buffer.alloc(row.length * CHECK.height, row);
++}
++
++/** ffmpeg arguments that send the stripes (stdin) through the GPU as a stream of this size goes, NV12 on stdout. */
++export function colourCheckArgs(o: Size): string[] {
++    const input = ["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", `${CHECK.width}x${CHECK.height}`];
++    return [
++        ...[...GPU, "-hide_banner", "-loglevel", "error", ...input, "-i", "pipe:0"],
++        ...["-frames:v", "1", "-vf", gpuFilters(o), "-f", "rawvideo", "pipe:1"]
++    ];
++}
++
++/** What is wrong with the stripes that came back (BT.709, limited range), or null when all have their colour. */
++export function colourCheckFault(nv12: Uint8Array, { width, height }: Size): string | null {
++    const luma = width * height;
++    if (nv12.length !== luma * 1.5) return `${nv12.length} bytes instead of ${luma * 1.5}`;
++    const names = Object.keys(STRIPES) as Array<keyof typeof STRIPES>;
++    const stripe = width / names.length;
++    const wrong = names.flatMap((name, i) => {
++        const [r, g, b] = STRIPES[name];
++        const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
++        const want = [
++            16 + (l * 219) / 255,
++            128 + (((b - l) / 1.8556) * 224) / 255,
++            128 + (((r - l) / 1.5748) * 224) / 255
++        ].map(Math.round);
++        // the middle half of the stripe, away from the blend at its edges
++        for (let y = 0; y < height; y += 8)
++            for (let x = Math.ceil((i + 0.25) * stripe); x < (i + 0.75) * stripe; x += 5) {
++                const uv = luma + (y >> 1) * width + (x & ~1);
++                const got = [nv12[y * width + x], nv12[uv], nv12[uv + 1]];
++                if (got.some((v, k) => Math.abs(v - want[k]) > CHECK_TOLERANCE))
++                    return [`${name} is ${got} instead of ${want}`];
++            }
++        return [];
++    });
++    return wrong.join("; ") || null;
++}
++
+ /** ffmpeg arguments: camera -> scale + NV12 -> hardware H.264 -> Annex B with AUDs on stdout. */
+ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = process.env): string[] {
+     const input = env.FRAME_CORD_HWENC_INPUT
+@@ -141,27 +212,20 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+     const vulkan = (o.scaler ?? "vulkan") === "vulkan";
+     const pad = encoderPadding(o.width, o.height);
+     const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
+-    // The camera sends RGB. If the GPU does not take its format (no GPU takes 24 bits a pixel), ffmpeg
+-    // converts it for the upload, and left alone it picks one plane per colour, of which scale_vulkan
+-    // reads only the first: the whole picture was red. So convert to rgb0, which Vulkan demands of
+-    // every GPU, and let ffmpeg convert nothing by itself (-noauto_conversion_filters below): if a GPU
+-    // refuses rgb0 all the same, ffmpeg stops and the CPU scaler takes over, instead of a red stream.
+-    // scale_vulkan also takes the colour matrix from its input, which for RGB is "none", and the CPU
+-    // scaler uses BT.601 unless told otherwise. Convert with BT.709 on both paths and say so in the
+-    // stream header, so that viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
++    // scale_vulkan takes the colour matrix from its input, which for RGB is "none", and the CPU scaler
++    // uses BT.601 unless told otherwise. Convert with BT.709 on both paths and say so in the stream
++    // header, so that viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
+     const vf = [
+         env.FRAME_CORD_HWENC_VF ||
+             (vulkan
+-                ? `fps=${o.fps},scale,format=rgb0,hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
++                ? `fps=${o.fps},${gpuFilters(o)}`
+                 : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12`),
+         padded ? `pad=${pad.width}:${pad.height}` : ""
+     ]
+         .filter(Boolean)
+         .join(",");
+     return [
+-        ...(vulkan && !env.FRAME_CORD_HWENC_VF
+-            ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-noauto_conversion_filters"]
+-            : []),
++        ...(vulkan && !env.FRAME_CORD_HWENC_VF ? GPU : []),
+         "-hide_banner",
+         "-loglevel",
+         "warning",

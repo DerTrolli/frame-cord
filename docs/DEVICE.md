@@ -100,9 +100,9 @@ The owner does this after the release, one step at a time. Steps 1 to 4 repeat w
 
 | # | Do this | Should happen | Why it is tested |
 | --- | --- | --- | --- |
-| 1 | Start Frame Cord from Steam, press Update and Restart now if it offers it. Look at SteamVR's bar | One Frame Cord. The card in the settings says version 0.27.1 | There were two |
+| 1 | Start Frame Cord from Steam, press Update and Restart now. Look at SteamVR's bar. If no update is offered: the card in the settings, Check for updates | One Frame Cord. The card in the settings says version 0.27.1; before it does, do not go on | There were two |
 | 2 | In a call, raise your wrist, point at Mute with the other hand, hold grab and pull | Nothing moves. The trigger still mutes | They could be pulled away by accident |
-| 3 | Go Live, Headset view, 720p. **Ask the other person: are the colours right?** | They see the game in its real colours | Everything was black, white and red |
+| 3 | Go Live, Headset view, 720p. **Ask the other person to name colours:** what is blue, what is green, is anything white? | The same colours as in the headset | Everything was black, white and red |
 | 4 | Look at your own stream | A still card: "You are live" | The own preview was choppy and not wanted |
 
 Still open from 0.27.0, only if there is time:
@@ -120,7 +120,22 @@ Afterwards, before the app is started twice more:
 grep -E 'menu tab|aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
 ```
 
-These lines hold no names, messages or addresses. How to read them: [stream](PERFORMANCE.md), [window](OVERLAY-WINDOW.md#what-the-log-says). `hw-encode camera` names the camera's picture format, `menu tab: off` says that the app added nothing to SteamVR's bar. If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.27.0.
+And once, for the two entries on 0.27.0, before the app has been started five more times (the launcher keeps five runs):
+
+```bash
+grep -H 'menu tab' ~/.local/share/frame-cord/app.log*
+```
+
+These lines hold no names, messages or addresses. How to read them: [stream](PERFORMANCE.md), [window](OVERLAY-WINDOW.md#what-the-log-says).
+
+- `hw-encode colour check: right on the GPU`: the fix works as meant. `not right on the GPU, the CPU scales: ...`: viewers get the right colours, but only because the CPU took over; the line says what the GPU made of them. **Send that line.**
+- `hw-encode retrying with CPU scaling`: the same, the GPU gave no picture.
+- `hw-encode camera` names the camera's picture format.
+- `menu tab: off` says that the app added nothing to SteamVR's bar. In the run of 0.27.0 with two entries it should say `on`. If it says `off` there, the second entry is not ours and 0.27.1 has not fixed it.
+
+If the colours are wrong **and** the check says right, the fault is behind the GPU, in the encoder: [session A](#session-a-encoder-and-capture-nobody-wears-the-headset).
+
+If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.27.0.
 
 ## The next two sessions
 

@@ -59,10 +59,10 @@ The details and the test steps are in [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WIND
 | Feature | State |
 | --- | --- |
 | Voice chat, mic, speakers, camera | Tested on a Frame |
-| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. Up to 0.27.0 the picture was only black, white and red; 0.27.1 corrects that, which nobody has seen on a Frame yet. 1080p ran smoothly once, 60 fps is not tested |
+| Go Live of the headset view, hardware encoded | Tested on a Frame at 720p30 with a full Beat Saber song. On 0.27.0 the picture was only black, white and red, probably in the versions before it too; 0.27.1 corrects that, which nobody has seen on a Frame yet. 1080p ran smoothly once, 60 fps is not tested |
 | Battery saver (Lite on battery: no animations) | Built; not checked unplugged yet |
 | Updates in the background | Tested on a Frame |
-| Update notice and button in the app (from 0.26.0) | Covered by automated tests, not tried on a Frame |
+| Update notice and button in the app (from 0.26.0) | Used on a Frame (Dec 24, 0.26.0 to 0.27.0) |
 | Going back a version (`--rollback`) | Covered by automated tests, not tried on a Frame |
 | Welcome screen, `install.sh --check` | Covered by automated tests, not tried on a Frame |
 | Frame Cord's own launch screen and settings page | Covered by automated tests, not seen on a Frame yet |
@@ -140,15 +140,17 @@ Set these in the environment of the launcher (`~/.local/bin/frame-cord`). The in
 | `FRAME_CORD_LEAN` | on in gamescope | `0` turns lean mode off, `1` forces it on |
 | `FRAME_CORD_PROFILE` | `auto` | `full` or `lite` forces the power profile; `auto` switches to Lite after 30 s on battery. Lite: no animations |
 | `FRAME_CORD_LOG` | on in gamescope | `0` turns the file log (`~/.local/share/frame-cord/app.log`) off, `1` forces it on |
-| `FRAME_CORD_OVERLAY` | the setting | `1` or `0` switches the SteamVR window and menu tab on or off, whatever the setting says (gamescope only, beta, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
+| `FRAME_CORD_OVERLAY` | the setting | `1` or `0` switches the SteamVR window on or off, whatever the setting says (gamescope only, beta, see [docs/OVERLAY-WINDOW.md](docs/OVERLAY-WINDOW.md)) |
 | `FRAME_CORD_OVERLAY_WRIST`, `_WINDOW`, `_OFFSCREEN` | setting, on, off | Wrist buttons `left`, `right` or `off`; `_WINDOW=0` starts the window hidden; `_OFFSCREEN=1` paints off screen, without the flat window |
+| `FRAME_CORD_OVERLAY_TAB` | off | `1` adds a tab in SteamVR's menu next to the flat window, for a start over SSH |
 | `FRAME_CORD_OVERLAY_SCROLL` | 100 | Pixels per scroll unit in the dashboard tab |
 | `FRAME_CORD_OVERLAY_BAR_GAP` | 0.14 | Metres between the dashboard tab and the call bar |
 | `FRAME_CORD_CAMERA_ONDEMAND` | on | `0` leaves SteamVR's camera feed alone |
 | `FRAME_CORD_HWENC` | on | `0` turns hardware Go Live encoding off |
 | `FRAME_CORD_FFMPEG` | `ffmpeg` | ffmpeg binary for hardware Go Live |
 | `FRAME_CORD_HWENC_CODEC` | `h264_v4l2m2m` | ffmpeg encoder to use |
-| `FRAME_CORD_HWENC_SCALER` | `vulkan` | `cpu` scales on the CPU instead of the GPU |
+| `FRAME_CORD_HWENC_SCALER` | the GPU, if its colours are right | `cpu` scales on the CPU instead |
+| `FRAME_CORD_HWENC_CHECK_MS` | 3000 | Wait for the GPU's answer to the colour check before the CPU does the scaling |
 | `FRAME_CORD_HWENC_WATCHDOG_MS` | 6000 | Wait for the first frame before falling back to CPU scaling |
 | `FRAME_CORD_HWENC_INPUT`, `_VF`, `_EXTRA` | none | Replace the ffmpeg input, replace the filter chain, add encoder options (for tests and tuning) |
 | `FRAME_CORD_PROFILE` | auto | `full` or `lite` overrides the power profile |

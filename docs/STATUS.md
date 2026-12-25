@@ -1,6 +1,6 @@
 # Status
 
-Checked Dec 24, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
+Checked Dec 25, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
 
 ## In one paragraph
 
@@ -11,7 +11,7 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | Item | State |
 | --- | --- |
 | Newest version | [`app-v0.27.1`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
-| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 47 patches (42 in 0.26.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
+| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 51 patches (47 in 0.27.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
 | On the owner's headset | **0.27.0** (Dec 24, through the update notice and Restart now). |
 
 ## Pull requests
@@ -83,9 +83,9 @@ What the owner reported on Dec 24, in part with somebody in the call.
 
 What was found, and what 0.27.1 does about it:
 
-- **Red picture: the cause is reproduced here** with ffmpeg 8.0.1, the headset's version; the camera's format on the headset is concluded, not read ([details](PERFORMANCE.md#red-pictures-up-to-0270)). It was in the stream itself, so viewers saw it too. Fixed with patch 0049.
+- **Red picture: a cause is found and reproduced here** with ffmpeg 8.0.1, the headset's version ([details](PERFORMANCE.md#red-pictures-up-to-0270)). It was in the stream itself, so viewers saw it too. Fixed with patch 0049. That it is the headset's only fault is likely, not proven: the camera's format there was not read, and this cause gives black and red, **not the white** that the owner named. So the app now also checks the GPU's colours on the device before the first stream, and lets the CPU do the work if they are wrong, whatever the reason (patch 0052).
 - **Own view: gone** (patch 0050). It is a still card, "You are live, viewers see your headset view". The second output of ffmpeg behind it is gone as well.
-- **Two entries: likely** the helper's tab again. The app left it out only when it could tell that Steam had started it. After Restart now from 0.26.0 it could not, because the older launcher had not passed that on. Now there is never a tab while there is a flat window (patch 0051). The headset's log would prove it: `menu tab: on` in the run with two entries.
+- **Two entries: likely** the helper's tab again. The app left it out only when it could tell that Steam had started it. After Restart now from 0.26.0 it could not, because the older launcher had not passed that on. 0.26.0 always had the tab and showed exactly two entries, so without it one should be left. Now there is never a tab while there is a flat window (patch 0051). The log of the run with two entries would prove it (`menu tab: on`). If it says `off`, the second entry has another cause and 0.27.1 does not remove it.
 - **Wrist buttons: fixed to the hand.** Nothing moves them. A place saved by 0.27.0 is ignored. Of the same kind, found in the code: until the grab button had been used once, holding the trigger near the window's edge carried the window away. Gone too.
 
 ### frame.25 on the headset
@@ -132,11 +132,11 @@ Automated tests (CI on ARM64): headset view, unit, end to end in Electron, probe
 Found by reading code or from device runs; "not verified" means nobody has reproduced it.
 
 1. **480p streams were probably garbled up to frame.24.** 854x480 does not fit the encoder's steps of 128. Read from the code and simulated, never seen on the headset ([details](PERFORMANCE.md#480p-is-probably-garbled-from-the-code-not-seen)). frame.25 pads the picture (patch 0036) and makes 720p the default. **To confirm on the headset.**
-2. **Wrong colours in hardware Go Live up to 0.27.0: only black, white and red.** Seen by the owner on 0.27.0, very likely in every version with the hardware encoder ([cause](PERFORMANCE.md#red-pictures-up-to-0270)). Fixed in 0.27.1 (patch 0049). An earlier fix for the colour matrix (patch 0037, frame.25) is also needed but did not help alone. **To confirm on the headset.**
+2. **Wrong colours in hardware Go Live up to 0.27.0: only black, white and red.** Seen by the owner on 0.27.0, very likely in every version with the hardware encoder ([cause](PERFORMANCE.md#red-pictures-up-to-0270)). Fixed in 0.27.1 (patch 0049), and the GPU's colours are checked on the device (patch 0052). An earlier fix for the colour matrix (patch 0037, frame.25) is also needed but did not help alone. **To confirm on the headset.**
 3. **SteamVR tab only, fixed in frame.25, not tried on a headset:** the helper could start SteamVR (another project reports that this can leave the headset stuck on passthrough), it gave up silently when it could not start, a crashed app was not started again, Restart lowered the app's priority each time, and a letter typed quickly could overtake Enter or Backspace.
 4. **Started from Steam, Go Live never got the hardware encoder.** Steam passes its own `LD_LIBRARY_PATH` (`~/.local/share/Steam/steamrtarm64`) to the launcher and everything after it. The system's ffmpeg then loads Steam's smaller `libavformat.so.62` and dies with `undefined symbol: avpriv_mpegts_parse_close`. Found on Dec 24 on SteamOS 0.5.12 and reproduced by hand there; with a clean environment ffmpeg works, so SteamOS is fine. Fixed twice: launcher v7 drops `LD_LIBRARY_PATH` and `LD_PRELOAD` (reaches installed headsets by itself), and the app starts ffmpeg without them (patch 0039, in 0.26.0). **To confirm on the headset**, started from Steam.
    **It also stayed hidden:** Go Live fell back to software encoding and said so only in `app.log`. From 0.26.0 it says so on screen. And up to frame.25, when ffmpeg stopped giving pictures in the middle of a stream, viewers kept a frozen picture; 0.26.0 restarts it.
-5. A failed Vulkan scaler is retried on every Go Live (6 s delay each time). The installer's self-update comes from `main` without a checksum.
+5. A GPU scaler that gives no picture is asked again at every Go Live (up to 3 s; 6 s up to 0.27.0). The installer's self-update comes from `main` without a checksum.
 6. **The renderer's current cost is unknown.** The often quoted 53 % of a core was measured on frame.6; frame.7 then shrank what it processes, and nobody has measured since.
 7. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
 8. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.

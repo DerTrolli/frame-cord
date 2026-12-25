@@ -5,12 +5,13 @@ Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#rel
 ## 0.27.1 (Dec 25)
 Fixes for what the first test of 0.27.0 in the headset found. Tested with stand-ins for the headset only, the colours with ffmpeg 8.0.1, the headset's version, on a software GPU. **Not tried on a Frame yet.**
 
-- **Go Live has all its colours.** The stream was black, white and red, for viewers too. The headset's camera sends a picture format that the GPU does not take, and ffmpeg's detour lost everything but one colour. If the GPU ever refuses the new format too, the CPU does that step instead of sending wrong colours. (Patch 0049.)
+- **Go Live has all its colours.** The stream was black, white and red, for viewers too. The headset's camera sends a picture format that the GPU does not take, and ffmpeg's detour lost everything but one colour. (Patch 0049.)
+- **The GPU has to prove its colours.** Before the first stream it gets one picture with known colours. If they come back wrong, or not at all, the CPU does that step: right colours for a little more work. (Patch 0052.)
 - **No preview of your own stream any more.** It was choppy and not wanted. Your own view is a still card that says that you are live. (Patch 0050.)
-- **One Frame Cord in SteamVR's bar,** also after Restart now, an update, or a start that did not come from Steam. (Patch 0051.)
+- **One Frame Cord in SteamVR's bar,** also after Restart now or an update. (Patch 0051.)
 - **Mute and Full mute on the wrist stay where they are.** Nothing moves them any more, and a place saved by 0.27.0 is ignored.
 - **Only the grab button moves the window.** Until it had been used once, holding the trigger near the window's edge carried the window away too.
-- The log names the camera's picture format.
+- The log names the camera's picture format and the result of the colour check.
 
 ## 0.27.0 (Dec 24)
 Fixes from the first test of 0.26.0 in the headset, and Steam's keyboard. Tested with stand-ins for the headset only. **Nothing of it was tried on a Frame.**
