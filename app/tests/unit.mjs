@@ -18,7 +18,7 @@ const req = createRequire(import.meta.url);
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
         "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_STALL_MS", "FRAME_CORD_HWENC_HEALTHY_MS",
-        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
+        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_CHECK_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -159,12 +159,29 @@ test("args (cpu): fps filter before scale, -bf 0, -g fps, aud insert, bsf for SP
 test("args (vulkan, default scaler): init_hw_device before inputs, fps before hwupload/scale_vulkan", () => {
     const c = load();
     const a = c.buildFfmpegArgs("/dev/video3", O, {});
-    eq(a.slice(0, 4), ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"], "hw device first");
+    eq(a.slice(0, 5), ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-noauto_conversion_filters"], "hw device first");
     const vf = a[a.indexOf("-vf") + 1];
     assert(vf.indexOf("fps=30") === 0 && vf.indexOf("fps=") < vf.indexOf("hwupload") && vf.indexOf("hwupload") < vf.indexOf("scale_vulkan"), vf);
     assert(vf.includes("scale_vulkan=w=640:h=360:format=nv12") && vf.includes("hwdownload,format=nv12"), vf);
     // before hwupload it has no effect, and without it scale_vulkan converts RGB with no matrix at all
     assert(vf.includes("hwupload,setparams=colorspace=bt709,scale_vulkan="), "colour matrix right before scale_vulkan: " + vf);
+    assert(vf.startsWith("fps=30,scale,format=rgb0,hwupload,"), "one plane goes to the GPU, scale_vulkan reads no other: " + vf);
+});
+test("args (vulkan): every camera format reaches the GPU as rgb0; a GPU that refuses it gets nothing, not three planes", () => {
+    const c = load();
+    // A format filter in the place of hwupload plays the GPU driver, so this needs no GPU
+    const upload = (camera, takes) => {
+        const a = c.buildFfmpegArgs("/dev/null", O, { FRAME_CORD_HWENC_INPUT: `-f lavfi -i color=c=0xff8040:size=64x64:rate=30,format=${camera}` });
+        const before = a[a.indexOf("-vf") + 1].split("hwupload")[0];
+        const own = a.filter(x => x === "-noauto_conversion_filters");
+        const r = spawnSync("ffmpeg", ["-v", "error", "-nostdin", ...own, ...a.slice(a.indexOf("-f"), a.indexOf("-an")), "-vf", `${before}format=${takes}`, "-frames:v", "1", "-f", "rawvideo", "-"]);
+        return r.status === 0 ? [...r.stdout.subarray(0, 3)] : "stopped";
+    };
+    for (const camera of ["rgb24", "bgr24", "rgb0", "bgr0", "0rgb", "bgra", "argb"]) {
+        eq(upload(camera, "bgr0|bgra|rgb0|rgba|gbrp"), [255, 128, 64], camera + ", a GPU that takes all");
+        eq(upload(camera, "rgb0|rgba|gbrp"), [255, 128, 64], camera + ", a GPU without blue first");
+        eq(upload(camera, "gbrp"), "stopped", camera + ", a GPU with planes only");
+    }
 });
 test("args: FRAME_CORD_HWENC_INPUT/VF/EXTRA overrides", () => {
     const c = load();
@@ -192,19 +209,35 @@ test("args: input padded to the encoder's 128x32 steps, cropped back in the stre
         eq(out.stdout.trim(), `${w},${h}`, "decoded size");
     }
 });
-test("args: RGB camera colours arrive as BT.709, and the stream header says so", async () => {
-    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
-    // red, green, blue, grey and what BT.709 (limited range) makes of them
-    for (const [rgb, want] of [["ff0000", [63, 102, 240]], ["00ff00", [173, 42, 26]], ["0000ff", [32, 240, 118]], ["808080", [126, 128, 128]]]) {
-        const env = { FRAME_CORD_HWENC_INPUT: `-f lavfi -i color=c=0x${rgb}:size=1920x1080:rate=72,format=bgr0 -t 0.2`, FRAME_CORD_HWENC_EXTRA: "-qp 1" };
-        const file = path.join(tmpdir(), "c.h264");
-        fs.writeFileSync(file, await runFfmpeg(c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler: "cpu" }, env)));
-        const raw = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], { maxBuffer: 1 << 24 }).stdout;
-        const n = 854 * 480, got = [raw[n / 2 + 400], raw[n + n / 8 + 200], raw[n + n / 4 + n / 8 + 200]];
-        assert(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${rgb}: sent ${got}, BT.709 is ${want}`);
-        const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries", "-of", "default=nk=1:nw=1", file], { encoding: "utf8" });
-        eq(probe.stdout.trim().split("\n"), ["tv", "bt709", "bt709", "bt709"], "stream header");
-    }
+// the system's ffmpeg cannot always use Vulkan without a GPU (6.1 cannot, 8 can): then the GPU path is not run
+const GPU_FFMPEG = process.env.FRAME_CORD_TEST_FFMPEG || "ffmpeg";
+const gpuWorks = spawnSync(GPU_FFMPEG, ["-v", "error", "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", "color=size=64x64:rate=1,format=bgr0",
+    "-vf", "hwupload,setparams=colorspace=bt709,scale_vulkan=w=32:h=32:format=nv12,hwdownload,format=nv12", "-frames:v", "1", "-f", "null", "-"], { timeout: 60000 }).status === 0;
+if (!gpuWorks) console.log("SKIP  the GPU scaler's colours: this ffmpeg has no working Vulkan (FRAME_CORD_TEST_FFMPEG names another one)");
+for (const scaler of gpuWorks ? ["cpu", "vulkan"] : ["cpu"])
+    test(`args (${scaler}): RGB camera colours arrive as BT.709, whatever the byte order, and the stream header says so`, async () => {
+        const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
+        // colours and what BT.709 (limited range) makes of them
+        const COLOURS = [["ff0000", [63, 102, 240]], ["00ff00", [173, 42, 26]], ["0000ff", [32, 240, 118]], ["808080", [126, 128, 128]], ["ffffff", [235, 128, 128]], ["c89678", [153, 111, 151]]];
+        for (const format of ["rgb24", "bgr24", "bgr0", "rgb0"])
+            for (const [rgb, want] of COLOURS) {
+                const env = { FRAME_CORD_HWENC_INPUT: `-f lavfi -i color=c=0x${rgb}:size=1920x1080:rate=72,format=${format} -t 0.1`, FRAME_CORD_HWENC_EXTRA: "-qp 1 -preset ultrafast" };
+                const file = path.join(tmpdir(), "c.h264");
+                const args = c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler }, env);
+                fs.writeFileSync(file, await runFfmpeg(args, scaler === "cpu" ? "ffmpeg" : GPU_FFMPEG));
+                const raw = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], { maxBuffer: 1 << 24 }).stdout;
+                const n = 854 * 480, got = [raw[n / 2 + 400], raw[n + n / 8 + 200], raw[n + n / 4 + n / 8 + 200]];
+                assert(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${format} ${rgb}: sent ${got}, BT.709 is ${want}`);
+                if (rgb !== "ff0000") continue;
+                const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries", "-of", "default=nk=1:nw=1", file], { encoding: "utf8" });
+                eq(probe.stdout.trim().split("\n"), ["tv", "bt709", "bt709", "bt709"], "stream header");
+            }
+    });
+test("camera format: read from the loopback device, for the log", () => {
+    const dir = tmpdir();
+    fs.mkdirSync(path.join(dir, "video99"));
+    fs.writeFileSync(path.join(dir, "video99/format"), "RGB3:1920x1080@72\n");
+    eq([core.cameraFormat("/dev/video99", dir), core.cameraFormat("/dev/video7", dir)], ["RGB3:1920x1080@72", null], "format, and none");
 });
 test("args: 60 fps changes -g and fps filter", () => {
     const a = load().buildFfmpegArgs("/dev/v", { ...O, fps: 60, scaler: "cpu" }, {});
@@ -619,6 +652,160 @@ test("stop(): kills the encoder, no retry", async () => {
     E.stop();
     await sleep(1200);
     eq(fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n").length, 1, "spawns");
+});
+
+// ---- the GPU shows its colours before it scales a stream --------------------------------------
+/** NV12 of the check's stripes, from this table and not from the app's own sums. */
+const STRIPES_NV12 = [[235, 128, 128], [63, 102, 240], [173, 42, 26], [32, 240, 118], [126, 128, 128], [153, 111, 151]];
+function stripes(width, height, colours = STRIPES_NV12) {
+    const b = Buffer.alloc(width * height * 1.5);
+    const at = x => colours[Math.floor((x * colours.length) / width)];
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) b[y * width + x] = at(x)[0];
+    for (let y = 0; y < height / 2; y++) for (let x = 0; x < width; x++) b[width * (height + y) + x] = at(x & ~1)[1 + (x & 1)];
+    return b;
+}
+// what 0.27.0 made of them: green taken for red, the rest lost
+const RED_ONLY = [[63, 102, 240], [16, 128, 128], [63, 102, 240], [16, 128, 128], [39, 115, 184], [43, 113, 194]];
+const HD = { width: 1280, height: 720 };
+test("colour check: the right stripes pass at every size; the red picture, swapped colours, a sheared or a short one do not", () => {
+    for (const [w, h] of [[854, 480], [1280, 720], [1920, 1080]]) eq(core.colourCheckFault(stripes(w, h), { width: w, height: h }), null, `right at ${w}`);
+    const off = d => STRIPES_NV12.map(c => c.map(v => Math.max(0, Math.min(255, v + d))));
+    eq([core.colourCheckFault(stripes(1280, 720, off(2)), HD), core.colourCheckFault(stripes(1280, 720, off(-2)), HD)], [null, null], "rounding is no fault");
+    const red = core.colourCheckFault(stripes(1280, 720, RED_ONLY), HD);
+    assert(red.startsWith("white is 63,102,240 instead of 235,128,128; red is 16,128,128 instead of "), "the red picture: " + red);
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y, u, v]) => [y, v, u])), HD), "blue and red swapped");
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y]) => [y, 128, 128])), HD), "no colour at all");
+    assert(core.colourCheckFault(stripes(1280, 720, STRIPES_NV12.map(([y]) => [y, 102, 240])), HD), "brightness right, everything reddish");
+    const sheared = stripes(1280, 720), row = Buffer.alloc(1280);
+    for (let y = 0; y < 720; y++) { const x = (y * 6) % 1280; sheared.copy(row, 0, y * 1280, (y + 1) * 1280); Buffer.concat([row.subarray(x), row.subarray(0, x)]).copy(sheared, y * 1280); }
+    assert(core.colourCheckFault(sheared, HD), "sheared");
+    assert(/^1000 bytes instead of 1382400$/.test(core.colourCheckFault(Buffer.alloc(1000), HD)), "short");
+});
+if (gpuWorks)
+    test("colour check: a real ffmpeg passes it with the stream's own chain, and fails it with 0.27.0's and frame.24's", () => {
+        const run = change => {
+            const a = core.colourCheckArgs(HD), i = a.indexOf("-vf") + 1;
+            a[i] = change(a[i]);
+            const r = spawnSync(GPU_FFMPEG, a.filter(x => a[i].includes("format=rgb0") || x !== "-noauto_conversion_filters"), { input: core.colourCheckPicture(), maxBuffer: 1 << 24 });
+            return r.status === 0 ? core.colourCheckFault(r.stdout, HD) : "exit " + r.status + " " + r.stderr;
+        };
+        const stream = core.buildFfmpegArgs("/dev/v", { ...HD, fps: 30, bitrate: 1e6 }, {});
+        assert(stream[stream.indexOf("-vf") + 1].startsWith("fps=30," + core.colourCheckArgs(HD).at(core.colourCheckArgs(HD).indexOf("-vf") + 1)), "the check runs the stream's own filters");
+        eq(run(vf => vf), null, "as the app does it");
+        assert(/white is 63,102,240/.test(run(vf => vf.replace("scale,format=rgb0,", ""))), "0.27.0: only red");
+        assert(/red is 16,128,240/.test(run(vf => vf.replace("setparams=colorspace=bt709,", ""))), "frame.24: no matrix");
+    });
+/** Go Live through the IPC handlers with an ffmpeg whose GPU answers the check like `answer` says. */
+function checkScenario(answer, extra = {}) {
+    const dir = tmpdir(), sender = fakeSender(41), f = path.join(dir, "ffmpeg.sh");
+    fs.writeFileSync(path.join(dir, "answer"), answer);
+    fs.writeFileSync(path.join(dir, "right"), stripes(1280, 720));
+    fs.writeFileSync(path.join(dir, "wrong"), stripes(1280, 720, RED_ONLY));
+    fs.writeFileSync(f, `#!/bin/bash
+case "$*" in *-encoders*) echo " V..... h264_v4l2m2m"; exit 0;; esac
+case "$*" in *"-i pipe:0"*) echo $$ > "${dir}/check.pid";; esac
+echo "$*" >> "${dir}/spawns.log"
+case "$*" in *"-i pipe:0"*) case $(cat "${dir}/answer") in
+    hang) exec sleep 60;;
+    refuse) echo "no such format" >&2; exit 234;;  # without reading the picture
+    nothing) exit 0;;
+    slow) sleep 1.2;;&
+    wrong) cat > "${dir}/asked-with"; exec cat "${dir}/wrong";;
+    *) cat > "${dir}/asked-with"; exec cat "${dir}/right";;
+esac;; esac
+exec sleep 60
+`, { mode: 0o755 });
+    const c = load({ FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: LAVFI, FRAME_CORD_HWENC_CHECK_MS: "700", XDG_CURRENT_DESKTOP: "", ...extra });
+    c.enc.registerFrameEncoder();
+    const lines = () => (fs.existsSync(path.join(dir, "spawns.log")) ? fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n") : []);
+    return {
+        c, dir, answer: a => fs.writeFileSync(path.join(dir, "answer"), a),
+        /** starts a stream: how often the GPU was asked for it, and what scales it */
+        async live(o = {}) {
+            const n = lines().length;
+            const ok = await c.handlers.get(IPC.START)({ sender }, { width: 640, height: 360, fps: 30, streamId: "s", ...o });
+            const runsOf = ls => ls.filter(l => !l.includes("-i pipe:0"));
+            if (ok) await until(() => runsOf(lines().slice(n)).length, 8000, "the stream's ffmpeg");
+            await sleep(150);  // nothing more may come
+            const now = lines().slice(n), runs = runsOf(now);
+            return [ok, now.length - runs.length, runs.map(l => (l.includes("scale_vulkan") ? "gpu" : l.includes("scale=") ? "cpu" : l)).join()];
+        },
+        stopStream: () => c.handlers.get(IPC.STOP)({ sender }, "s"), lines,
+        probe: () => c.handlers.get("FC_HWENC_PROBE")({ sender })
+    };
+}
+test("colour check: the GPU scales after it has shown the right colours, and is asked once", async () => {
+    const s = checkScenario("right");
+    try {
+        eq(await s.live(), [true, 1, "gpu"], "first stream");
+        eq(fs.statSync(path.join(s.dir, "asked-with")).size, 1920 * 1080 * 3, "it got the whole picture");
+        eq(await s.live({ width: 1280, height: 720 }), [true, 0, "gpu"], "the next one starts at once");
+        eq(await s.live({ width: 320, height: 180, take: 1 }), [true, 0, "gpu"], "a change does not ask");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: wrong colours, and the CPU scales every stream and every change; the GPU is not asked again", async () => {
+    const s = checkScenario("wrong");
+    try {
+        eq(await s.live(), [true, 1, "cpu"], "first stream");
+        eq(await s.live({ width: 320, height: 180, take: 1 }), [true, 0, "cpu"], "a change keeps the CPU");
+        s.answer("right");
+        eq(await s.live(), [true, 0, "cpu"], "next stream");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: it runs while the dialog is open, so the stream does not wait for it; never two at once", async () => {
+    const s = checkScenario("slow", { FRAME_CORD_HWENC_CHECK_MS: "5000" });
+    try {
+        const at = Date.now();
+        eq([await s.probe(), await s.probe()], [{ ok: true }, { ok: true }], "the dialog's question");
+        assert(Date.now() - at < 900, "which does not wait either");
+        eq(await s.live(), [true, 0, "gpu"], "picked quickly: the stream waits for the one that runs");
+        eq(s.lines().filter(l => l.includes("-i pipe:0")).length, 1, "asked once");
+        const again = Date.now();
+        eq(await s.live(), [true, 0, "gpu"], "next one");
+        assert(Date.now() - again < 600, "at once");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: a GPU that refuses or hangs: the CPU scales this stream, the next one asks again", async () => {
+    const s = checkScenario("refuse");
+    try {
+        eq(await s.live(), [true, 1, "cpu"], "refused");
+        s.answer("nothing");
+        eq(await s.live(), [true, 1, "cpu"], "no picture");
+        s.answer("hang");
+        const at = Date.now();
+        eq(await s.live(), [true, 1, "cpu"], "hangs");
+        assert(Date.now() - at < 2500, "given up in time");
+        s.answer("right");
+        eq(await s.live(), [true, 1, "gpu"], "works now");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: a stream stopped or replaced while the GPU is being asked starts nothing late", async () => {
+    const s = checkScenario("slow", { FRAME_CORD_HWENC_CHECK_MS: "5000" });
+    try {
+        const first = s.live();
+        await sleep(300);
+        s.stopStream();
+        eq(await first, [false, 1, ""], "stopped");
+        s.c.enc.stop();
+        eq(await s.live({ streamId: "t" }), [true, 0, "gpu"], "the answer still counts for the next one");
+    } finally { s.c.enc.stop(); }
+});
+test("colour check: the app quits while the GPU is being asked: it is ended at once, also without setpriv", async () => {
+    for (const extra of [{}, { FRAME_CORD_SETPRIV: "/nonexistent/setpriv" }]) {
+        const s = checkScenario("hang", { FRAME_CORD_HWENC_CHECK_MS: "60000", ...extra });
+        await s.probe();
+        await until(() => s.lines().length, 8000, "the check");
+        const pid = Number(fs.readFileSync(path.join(s.dir, "check.pid"), "utf8"));
+        assert(alive(pid), "it runs");
+        s.c.appEvents["before-quit"].forEach(quit => quit());
+        if (!(await gone(pid, 2000))) { process.kill(pid, "SIGKILL"); throw new Error("still running 2 s after the app quit"); }
+    }
+});
+test("colour check: not for a stream that the CPU scales anyway, nor with filters of one's own", async () => {
+    for (const [extra, want] of [[{ FRAME_CORD_HWENC_SCALER: "cpu" }, "cpu"], [{ FRAME_CORD_HWENC_VF: "scale=640:360" }, "cpu"]]) {
+        const s = checkScenario("wrong", extra);
+        try { eq(await s.live(), [true, 0, want], JSON.stringify(extra)); } finally { s.c.enc.stop(); }
+    }
 });
 
 // ---- a change of quality during a stream (main process) ----------------------------------------
@@ -1672,128 +1859,6 @@ test("signals: start env line says which display variables were set", () => {
     assert(l.includes("DISPLAY=:0") && l.includes("WAYLAND_DISPLAY=unset") && l.includes("XDG_CURRENT_DESKTOP=gamescope"), l);
 });
 
-// ---- the streamer's own preview -------------------------------------------------------------
-const PREVIEW_BYTES = 288 * 162 * 1.5;
-// the source ends by itself: a -t would end only the first of the two outputs, and ffmpeg would go on
-const ENDING = "-f lavfi -i testsrc2=size=1920x1080:rate=72:duration=2";
-const previews = target => target.sent.filter(m => m.ch === "FC_HWENC_PREVIEW");
-const meanLuma = frame => frame.subarray(0, 288 * 162).reduce((a, b) => a + b, 0) / (288 * 162);
-/** Real ffmpeg with the app's own arguments; fd 3 is read unless `read` is false. */
-function withPreview(c, input, { read = true } = {}) {
-    const env = { FRAME_CORD_HWENC_INPUT: input, FRAME_CORD_HWENC_EXTRA: "-preset ultrafast" };
-    const args = c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6, scaler: "cpu", preview: true }, env);
-    const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe", "pipe"] });
-    const units = [], frames = [];
-    const splitter = new c.AnnexBSplitter(u => units.push(u));
-    const cut = c.rawFrames(c.PREVIEW_BYTES, f => frames.push(f));
-    let err = "", last = Date.now();
-    p.stdout.on("data", d => { last = Date.now(); splitter.push(d); });
-    p.stderr.on("data", d => (err += d));
-    if (read) p.stdio[3].on("data", cut);
-    else p.stdio[3].pause();
-    return { p, args, units, frames, splitter, err: () => err, last: () => last };
-}
-test("preview: ffmpeg writes the encoder's own picture, 288x162 at 5 fps, next to the unchanged stream", async () => {
-    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
-    eq(c.PREVIEW_BYTES, PREVIEW_BYTES, "frame size");
-    const hw = fs.readFileSync(path.join(src, "src/renderer/frame/hwStream.ts"), "utf8");
-    assert(hw.includes(`PLACEHOLDER_SIZE = { width: ${c.PREVIEW.width}, height: ${c.PREVIEW.height} }`), "the placeholder's size");
-    const r = withPreview(c, ENDING);
-    const code = await new Promise(done => r.p.on("close", done));
-    r.splitter.flush();
-    eq(code, 0, "exit: " + r.err().slice(-300));
-    eq(r.units.length, 60, "units");
-    // a chunk may hold more than one picture, of which only the newest counts
-    assert(r.frames.length >= 5 && r.frames.length <= 11, "about 5 a second: " + r.frames.length);
-    assert(r.frames.every(f => f.length === PREVIEW_BYTES), "whole pictures");
-    const y = meanLuma(r.frames.at(-1));
-    assert(y > 50 && y < 200, "a real picture, not black: " + y);
-    assert(/crop_right=42/.test(r.args.join(" ")), "the stream is still padded and cropped");
-    assert(!c.buildFfmpegArgs("/dev/null", { width: 854, height: 480, fps: 30, bitrate: 1e6 }, {}).includes("pipe:3"), "only when asked for");
-});
-test("preview: a pipe nobody reads never holds the encoder back", async () => {
-    const c = load({ FRAME_CORD_HWENC_CODEC: "libx264" });
-    const r = withPreview(c, "-re -f lavfi -i testsrc2=size=1280x720:rate=30:duration=8", { read: false });
-    const t0 = Date.now();
-    await sleep(9500);
-    const [n, ran] = [r.units.length, r.last() - t0];
-    r.p.kill("SIGKILL");
-    // without the fifo muxer the pictures stop after about 4 s, when the pipe is full
-    assert(ran > 7000 && n > 200, `pictures until the end: ${n} units, last after ${ran} ms`);
-});
-test("preview: rawFrames keeps the newest whole picture of a chunk and carries the rest over", () => {
-    const got = [];
-    const cut = load().rawFrames(4, f => got.push([...f]));
-    cut(new Uint8Array([1, 1, 1]));
-    cut(new Uint8Array([1, 2, 2, 2, 2, 3]));
-    cut(new Uint8Array([3, 3, 3]));
-    eq(got, [[2, 2, 2, 2], [3, 3, 3, 3]], "frames");
-});
-/** Starts a stream as the page's start request does (with the preview), with a fake ffmpeg. */
-async function previewScenario(script, env = {}) {
-    const dir = tmpdir();
-    const f = path.join(dir, "ffmpeg-fake.sh");
-    fs.writeFileSync(f, `#!/bin/bash
-case "$*" in *"-f null"*) exec /usr/bin/ffmpeg "$@";; esac
-echo "$*" >> "${dir}/spawns.log"
-${script.replaceAll("$DIR", dir)}
-exec /usr/bin/ffmpeg "$@"
-`, { mode: 0o755 });
-    load({
-        FRAME_CORD_FFMPEG: f, FRAME_CORD_HWENC_INPUT: ENDING, FRAME_CORD_HWENC_CODEC: "libx264",
-        FRAME_CORD_HWENC_EXTRA: "-preset ultrafast", FRAME_CORD_HWENC_WATCHDOG_MS: "1500", ...env
-    });
-    const E = req(bundlePath).enc;
-    const target = mockTarget();
-    E.start(target, { width: 640, height: 360, fps: 30, bitrate: 1e6, preview: true });
-    try {
-        await until(() => target.sent.some(m => m.ch === "FC_HWENC_ENDED"), 30000, "FC_HWENC_ENDED");
-    } finally { E.stop(); }
-    const spawns = fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
-    // what each spawn was: the scaler, and "+preview" when it had the second output
-    const kinds = spawns.map(l => (l.includes("scale_vulkan") ? "gpu" : "cpu") + (l.includes("pipe:3") ? "+preview" : ""));
-    return { target, kinds, aus: target.sent.filter(m => m.ch === "FC_HWENC_AU"), end: target.sent.find(m => m.ch === "FC_HWENC_ENDED") };
-}
-test("preview: its pictures reach the page", async () => {
-    const r = await previewScenario("", { FRAME_CORD_HWENC_SCALER: "cpu" });
-    eq(r.kinds, ["cpu+preview"], "spawns");
-    eq(r.aus.length, 60, "units");
-    assert(previews(r.target).length >= 5, "previews: " + previews(r.target).length);
-    assert(previews(r.target).every(m => m.a[0].length === PREVIEW_BYTES), "size");
-});
-test("preview: an ffmpeg that fails because of it streams without it, on the same scaler", async () => {
-    const r = await previewScenario(`case "$*" in *pipe:3*) echo "no fifo here" >&2; exit 1;; esac`, { FRAME_CORD_HWENC_SCALER: "cpu" });
-    eq(r.kinds, ["cpu+preview", "cpu"], "spawns");
-    eq([r.aus.length, r.end.a[0]], [60, 0], "the stream is complete");
-});
-test("preview: a GPU that fails keeps the preview on the CPU path", async () => {
-    const r = await previewScenario(`case "$*" in *scale_vulkan*) echo "vulkan exploded" >&2; exit 1;; esac`);
-    eq(r.kinds, ["gpu+preview", "gpu", "cpu+preview"], "spawns");
-    eq(r.aus.length, 60, "units");
-});
-test("preview: with a GPU that hangs, no time is spent on a second GPU try", async () => {
-    const r = await previewScenario(`case "$*" in *scale_vulkan*) exec sleep 60;; esac`);
-    eq(r.kinds, ["gpu+preview", "cpu+preview"], "spawns");
-    eq(r.aus.length, 60, "units");
-});
-test("preview: everything failing still ends, after four tries at most", async () => {
-    const r = await previewScenario(`exit 1`);
-    eq(r.kinds, ["gpu+preview", "gpu", "cpu+preview", "cpu"], "spawns");
-    eq(r.aus.length, 0, "no units");
-});
-test("preview: the restart after a stall goes without it", async () => {
-    const r = await previewScenario(`[ $(wc -l < "$DIR/spawns.log") = 1 ] && { /usr/bin/ffmpeg "$@"; exec sleep 60; }`,
-        { FRAME_CORD_HWENC_SCALER: "cpu", FRAME_CORD_HWENC_STALL_MS: "1200" });
-    eq(r.kinds, ["cpu+preview", "cpu"], "spawns");
-});
-test("preview: StreamRouter hands it to its stream only", () => {
-    const r = new (load().StreamRouter)(() => {});
-    const got = [];
-    r.add("A", () => {}, () => {}, f => got.push(["A", f]));
-    r.add("B", () => {}, () => {});
-    r.preview(1, "A"); r.preview(2, "B"); r.preview(3, "gone");
-    eq(got, [["A", 1]], "routed by id");
-});
 test("worker: a placeholder is never sent to viewers, whether or not the swap is set up for its sender", async () => {
     const w = loadWorker();
     const sized = (ssrc, width, height, mime) => {

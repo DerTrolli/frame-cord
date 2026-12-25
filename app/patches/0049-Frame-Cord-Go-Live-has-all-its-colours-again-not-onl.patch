@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 00:05:17 +0000
+Subject: [PATCH] Frame Cord: Go Live has all its colours again, not only red
+
+The camera's RGB comes in a format that the GPU does not take. ffmpeg then converted it by itself, to
+one plane per colour, and scale_vulkan reads only the first plane: viewers saw black and red. The
+picture is now made rgb0 before the upload, and ffmpeg may convert nothing by itself, so a GPU that
+refuses rgb0 ends the encoder and the CPU scaler takes over. The log names the camera's format.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ src/main/frameEncoder.ts     |  2 ++
+ src/main/frameEncoderCore.ts | 30 +++++++++++++++++++++++-------
+ 2 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 86d6bf4..c1483a9 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -19,6 +19,7 @@ import { ensureCamera, releaseCamera } from "./frameCamera";
+ import {
+     AnnexBSplitter,
+     buildFfmpegArgs,
++    cameraFormat,
+     cameraProbeArgs,
+     ffmpegCommand,
+     findHeadsetCameraDevice,
+@@ -177,6 +178,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     const device = findHeadsetCameraDevice() ?? "/dev/video99";
+     const args = buildFfmpegArgs(device, o);
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
++    console.log(`[FrameCord] hw-encode camera ${device} delivers ${cameraFormat(device) ?? "an unknown format"}`);
+ 
+     const { cmd, args: spawnArgs } = ffmpegCommand(FFMPEG, args, canPdeathsig() ? SETPRIV : null);
+     const proc = spawn(cmd, spawnArgs, {
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 8845c23..1937997 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -11,7 +11,7 @@
+ // access units are sent to the renderer, which swaps them into Discord's video sender.
+ 
+ import { readdirSync, readFileSync } from "fs";
+-import { join } from "path";
++import { basename, join } from "path";
+ 
+ const CODEC = process.env.FRAME_CORD_HWENC_CODEC || "h264_v4l2m2m";
+ const CAMERA_NAME = /steamvr/i;
+@@ -87,6 +87,16 @@ export function findHeadsetCameraDevice(sysfs = "/sys/class/video4linux"): strin
+     return null;
+ }
+ 
++/** What the camera delivers, e.g. "RGB3:1920x1080@72" (v4l2loopback says so in sysfs), or null. */
++export function cameraFormat(device: string, sysfs = "/sys/class/video4linux"): string | null {
++    try {
++        const format = readFileSync(join(sysfs, basename(device), "format"), "utf8").trim();
++        return format.slice(0, 60) || null;
++    } catch {
++        return null; // not a loopback device
++    }
++}
++
+ /**
+  * ffmpeg arguments that ask the camera for a few pictures and throw them away: does it deliver? More
+  * than one, so that a picture left over in the device does not count as delivering.
+@@ -155,14 +165,18 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+     const vulkan = (o.scaler ?? "vulkan") === "vulkan";
+     const pad = encoderPadding(o.width, o.height);
+     const padded = !env.FRAME_CORD_HWENC_VF && (pad.cropRight > 0 || pad.cropBottom > 0);
+-    // The camera sends RGB. scale_vulkan takes the colour matrix from its input, which for RGB is
+-    // "none": everything but grey got a wrong colour. The CPU scaler uses BT.601 unless told
+-    // otherwise. Convert with BT.709 on both paths and say so in the stream header, so that
+-    // viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
++    // The camera sends RGB. If the GPU does not take its format (no GPU takes 24 bits a pixel), ffmpeg
++    // converts it for the upload, and left alone it picks one plane per colour, of which scale_vulkan
++    // reads only the first: the whole picture was red. So convert to rgb0, which Vulkan demands of
++    // every GPU, and let ffmpeg convert nothing by itself (-noauto_conversion_filters below): if a GPU
++    // refuses rgb0 all the same, ffmpeg stops and the CPU scaler takes over, instead of a red stream.
++    // scale_vulkan also takes the colour matrix from its input, which for RGB is "none", and the CPU
++    // scaler uses BT.601 unless told otherwise. Convert with BT.709 on both paths and say so in the
++    // stream header, so that viewers need not guess (docs/PERFORMANCE.md, "Wrong colours").
+     const scaled =
+         env.FRAME_CORD_HWENC_VF ||
+         (vulkan
+-            ? `fps=${o.fps},hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
++            ? `fps=${o.fps},scale,format=rgb0,hwupload,setparams=colorspace=bt709,scale_vulkan=w=${o.width}:h=${o.height}:format=nv12,hwdownload,format=nv12`
+             : `fps=${o.fps},scale=${o.width}:${o.height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12`);
+     const padding = padded ? `pad=${pad.width}:${pad.height}` : "";
+     const vf = [scaled, padding].filter(Boolean).join(",");
+@@ -171,7 +185,9 @@ export function buildFfmpegArgs(device: string, o: HwEncodeOptions, env = proces
+         `[0:v]${scaled},split=2[pic][small];[pic]${padding || "null"}[main];` +
+         `[small]fps=${PREVIEW.fps},scale=${PREVIEW.width}:${PREVIEW.height}:flags=fast_bilinear,format=yuv420p[preview]`;
+     return [
+-        ...(vulkan && !env.FRAME_CORD_HWENC_VF ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"] : []),
++        ...(vulkan && !env.FRAME_CORD_HWENC_VF
++            ? ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-noauto_conversion_filters"]
++            : []),
+         "-hide_banner",
+         "-loglevel",
+         "warning",
