@@ -148,20 +148,21 @@ def inside(dt):
     return {n: round(v[0] / cm.MB, 1) for n, v in page.items() if v[0] >= cm.MB and ("/" not in n or "/buckets/" in n and n.startswith("malloc"))}
 
 
-def heavy(run):
-    """Some starts hold one group of blocks in malloc twice, 19 MB in all, with or without a switch. Compare only like with like."""
-    return sum(v for n, v in run["page"].items() if re.search(r"allocated_objects.*bucket_0(229376|262144|327680)$", n)) > 33
+def pictures(run):
+    """How often the background picture of Discord's login page is in malloc: once or twice, by chance, 19 MB of RAM each time.
+    Compare only like with like. (Found with the "loaded again" variants: without SVG pictures one group of blocks is gone.)"""
+    return round(sum(v for n, v in run["page"].items() if re.search(r"allocated_objects.*bucket_0(229376|262144|327680)$", n)) / 22.5)
 
 
 def change(runs, name, key):
-    """What a variant changes: the median distance of its starts from the partner's starts of the same kind, or None."""
+    """What a variant changes: the median distance of its starts from the partner's starts of the same kind, None without any."""
     mine = [r for r in runs if r["variant"] == name]
     partner = mine[0].get("against", "as it is")
     total = lambda r: sum(p[key] for p in r["processes"].values())
     away = []
-    for kind in (False, True):
-        base = [total(r) for r in runs if r["variant"] == partner and heavy(r) == kind]
-        away += [total(r) - statistics.median(base) for r in mine if heavy(r) == kind and base]
+    for kind in {pictures(r) for r in mine}:
+        base = [total(r) for r in runs if r["variant"] == partner and pictures(r) == kind]
+        away += [total(r) - statistics.median(base) for r in mine if pictures(r) == kind and base]
     return statistics.median(away) if away else None
 
 
@@ -258,7 +259,7 @@ def lab(o, exe, out, work, names):
         m = {k: statistics.median(v) for k, v in t.items()}
         by = {k: f"{'?':>8}" if (c := change(runs, name, k)) is None else f"{c:+8.0f}" for k in ("pss", "uss")}
         against = next(r for r in runs if r["variant"] == name).get("against", "as it is")
-        print(f"{name:44}{m['pss']:8.0f}{by['pss']}{m['uss']:8.0f}{by['uss']}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}, {sum(heavy(r) for r in runs if r['variant'] == name)} heavy{'' if against == 'as it is' else ', against: ' + against}")
+        print(f"{name:44}{m['pss']:8.0f}{by['pss']}{m['uss']:8.0f}{by['uss']}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}, {sum(pictures(r) > 1 for r in runs if r['variant'] == name)} with the login picture twice{'' if against == 'as it is' else ', against: ' + against}")
     sys.exit(1 if failed else 0)
 
 

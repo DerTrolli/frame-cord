@@ -188,6 +188,94 @@ framecorder states that SteamVR ignores requests for another size of this view o
 
 What it removes for certain: the camera feed process and ffmpeg's copies. **Measured** cost of those two today: 12 to 17 % plus 7 to 11 % of a core. What the helper itself would cost at 30 fps is not measured.
 
+## Flame graphs: where RAM and CPU go
+
+Asked for by the owner on Dec 26. `tools/cost-map.py` looks at one running Frame Cord and draws, for every process, what its RAM and its CPU time are spent on.
+
+- **The sizes come from Linux.** RAM is PSS from `/proc/PID/smaps`: memory that several processes share is split between them, so the sum is right. CPU is the time that Linux counted per thread. Both are read first, before anything is switched on in the app.
+- **What is inside comes from Chromium.** One memory dump (memory by allocator), then a recording of at most 10 s (tasks and JavaScript functions), over the DevTools port. `--heap` also shows which script holds the JavaScript memory.
+- **Nothing private is kept**: only names of functions, script files and libraries, and numbers. No page addresses, no messages. The raw recording comes over the connection and is never written to the disk.
+- `tools/cost-lab.py` starts a built app again and again with one switch changed at a time and compares. What needs a minute to show is counted against a run that waited as long: RAM falls by about 12 MB in that minute by itself. Not for the headset.
+- The job [`cost-map`](../.github/workflows/cost-map.yml) runs both on ARM64 with the newest release and Discord's real login page, in every pull request that touches these tools. Its artifacts hold the recordings and `lab.json`.
+
+```bash
+python3 -I tools/cost-map.py page REC.json [REC.json ...] --lab */lab.json -o cost-map.html   # the page with the graphs
+```
+
+### On the headset
+
+**Not done yet.** The method was checked in the sources of Electron 45.8.2, Chromium 156 and Linux 7.2, and tried on ARM64 in CI, not on the Frame. It needs no root and installs nothing. Rules in [DEVICE.md](DEVICE.md) apply: the owner's go-ahead, headset unworn, nobody else on it.
+
+```bash
+ssh frame 'cat > /tmp/cost-map.py' < tools/cost-map.py
+ssh frame 'pgrep -x vrcompositor'   # note the number
+ssh frame 'FRAME_CORD_UPDATE=0 FRAME_CORD_RESTARTS=0 FRAME_CORD_STOP_AFTER=600 ~/.local/bin/frame-cord --remote-debugging-port=9333' &
+ssh frame 'ss -ltn | grep 9333'     # must say 127.0.0.1 and nothing else
+ssh frame 'python3 -I /tmp/cost-map.py record --scene "logged in, idle" -o /tmp/idle.json'
+```
+
+- **While the port is open, every program on the headset can use the Discord login.** It closes only with the app. `FRAME_CORD_STOP_AFTER` ends the app after ten minutes; close it earlier when done, check that port 9333 is gone and that `vrcompositor` still has its number, then start normally.
+- In a game use `--beside-a-game`: it reads `/proc` only. The recording inside Chromium takes 10,000 samples a second in every JavaScript thread (fixed in V8), which a game could feel.
+- `--load` and `--heap` load Discord again and end a call.
+- Graphics memory is listed on its own. On the Frame's driver it is not part of PSS (from the kernel source).
+- Never take a heap snapshot (`.heapsnapshot`): it holds messages and the login.
+
+### Result on ARM64, Discord's login page (Dec 26)
+
+| Process | RAM idle | of it Linux could throw out | CPU idle | RAM right after loading | CPU while loading (15 s) |
+| --- | --- | --- | --- | --- | --- |
+| Discord's page (renderer) | 276 MB | 63 MB | 0.24 % | 435 MB | 12.5 % |
+| Main process | 98 MB | 58 MB | 0.04 % | 102 MB | 1.1 % |
+| Network service | 34 MB | 17 MB | 0.01 % | 33 MB | 0.4 % |
+| Two zygotes, templates for new processes | 31 MB | 22 MB | 0.00 % | 31 MB | 0.0 % |
+| Audio service | 25 MB | 14 MB | 0.01 % | 25 MB | 0.0 % |
+| GPU process | 23 MB | 9 MB | 0.14 % | 24 MB | 0.8 % |
+| **All** | **486 MB** | 182 MB | 0.44 % | **651 MB** | 14.9 % |
+
+Inside Discord's page, idle: JavaScript 76 MB, C++ objects 62 MB, Chromium's program 60 MB, loaded files, nearly all scripts, 47 MB, page elements 16 MB, page data 5 MB. Of the C++ objects about 23 MB are the background picture of the login page. Logged in it is not shown; whether it leaves the memory then is not checked.
+
+Read it with care: nobody is logged in, no graphics chip, no sandbox, no call. It says how the parts compare and what a switch does to them, **not what the headset uses**. The older figures (594 and 613 MB at the login page) come from the smoke test: a first start with an empty folder, counted after 30 s, when V8 has not cleaned up yet.
+
+**What single switches change** (128 starts, median difference in RAM). As it is: 17 starts with about 497 MB and 19 with about 516 MB. The heavier ones hold the login page's background picture twice, by chance; each start is compared only with starts of its own kind.
+
+| Changed | RAM | Lowest to highest | Starts |
+| --- | --- | --- | --- |
+| Script text packed and used files let go | -39 MB | -41 to -37 | 6 |
+| Script text packed | -22 MB | -24 to -17 | 6 |
+| Used script files let go | -18 MB | -19 to -17 | 6 |
+| Network inside the main process | -13 MB | -14 to -10 | 8 |
+| Small young heap (4 MB) | -3 MB | -3 to -1 | 4 |
+| Small young heap (2 MB) | -3 MB | -3 to -2 | 4 |
+| GPU work inside the main process | -3 MB | -4 to 0 | 8 |
+| One raster thread | -2 MB | -4 to -2 | 4 |
+| V8 optimizes for size | -2 MB | -3 to +2 | 4 |
+| 60 s after a clean-up signal | 0 MB | -1 to +1 | 8 |
+| Without lean mode | 0 MB | -1 to +1 | 6 |
+| Low-end device mode | 0 MB | -2 to +1 | 4 |
+| Lite profile | +1 MB | -1 to +1 | 6 |
+| Graphics driver in use (software) | +71 MB | +69 to +73 | 4 |
+
+A switch that changes V8 needs a warm-up of its own: V8's stored code only fits the switches it was made with. Without that, "V8 optimizes for size" seemed to save 24 MB, which was only the missing code, and every start cost 1 s more CPU. Keeping no loaded files (`--disable-features=MemoryCacheStrongReference`) saved 8 MB in 4 starts of an earlier run. It was not tried together with the others.
+
+### What was found on the way
+
+| Finding | How sure |
+| --- | --- |
+| **Chromium can pack the text of Discord's scripts away, but only for a page in the background** (`LessAggressiveParkableString`, on by default). Ours never counts as one. `--disable-features=LessAggressiveParkableString` packs it 60 s after the start: **22 MB less** in 6 starts. In 2 of them it cost about 3 s more CPU once, why is open | From Chromium's code and measured. The price: the first call into a packed script waits until it is unpacked, 4 to 6 ms for a 5 MB script on x64. Not measured on the headset |
+| **Every script file that has run stays in memory with V8's code cache for it**, about 19 MB, as long as its `<script>` element is in the page. Discord leaves them in. Taking them out after the start lets go of it: **18 MB less**, and **39 MB less** together with the packed text (6 starts each, none of the last with extra CPU) | Measured. All functions still worked on a test page. Discord logged in is not tried |
+| Loading Discord takes 1.7 to 2.5 s of CPU, about 2 s of it in the page, and 30 % of the page's part is V8 cleaning up. Vencord's own functions take about 0.2 s of it | Measured on ARM64, login page |
+| At rest the app takes 0.2 to 2.5 % of a core, with or without any switch. The jumps are most likely V8's late clean-up, so small CPU differences at rest say nothing | Measured |
+| Chromium's report does not say what is in "C++ objects (malloc)" (62 to 82 MB of the page). About 23 MB are **the background picture of Discord's login page**, an SVG of 1440x900, and by chance it is there twice | Measured: gone when the page is loaded without SVG pictures. The rest is open: Chromium's own sampler (`Memory.getSamplingProfile`) did not answer within 90 s here |
+| Four of the six names in our lean list (`MediaRouter`, `DialMediaRouteProvider`, `OptimizationHints`, `Translate`) are not in Electron 45.8.2, and Electron switches the spare renderer off itself. That is why lean mode saves nothing | Certain: searched in the program and measured |
+| Electron reports the whole window as changed for every frame (`frame_subscriber.cc:165`). So the floating window copies 4 MB several times for a blinking cursor, and the helper's partial upload is never used | Certain: read, and seen in the real Electron (8 of 8 frames for a change of 4x20 pixels) |
+| While Go Live runs, the still card in the streamer's own tile is a new video picture for every encoded frame (`hwStream.ts`), so the page draws it again each time | From the code. Cost not measured. Pausing the `<video>` does not help, Discord starts it again; its video component has to be told |
+| Discord stops receiving other people's video after 30 s out of sight. Ours never counts as out of sight (`backgroundThrottling: false`) | From the code of both (Discord build 701370). Cost not measured |
+| `backgroundThrottling: false` also keeps the drawn tiles of a hidden page and V8 in its fast, memory-hungry mode. Leaving throttling on and adding `--disable-background-timer-throttling` and `--disable-renderer-backgrounding` would stop only the drawing | From Chromium's code. Whether gamescope ever reports a window as hidden is not known |
+| Krisp noise cancellation is on by default in web clients and keeps running while muted | From Discord's code. Cost not measured |
+| Linux Chromium never notices that RAM is short, so Discord does not shrink by itself when a game needs it | From the code |
+| Our `usage` log line counts RSS, which counts shared memory once per process. Sums of it are too high. How the 840 MB of Dec 13 were counted is not written down | Certain. Compare only PSS with PSS |
+
+
 ## Memory and background use
 
 **Measured**: about 594 MB at the login screen; turning off Chromium features in frame.5 saved none of it.
@@ -195,8 +283,12 @@ What it removes for certain: the camera feed process and ffmpeg's copies. **Meas
 | Idea | What we know | Verdict |
 | --- | --- | --- |
 | Stop drawing while the window is not visible | The app sets `backgroundThrottling: false` (`mainWindow.ts`), so a hidden window keeps running at full rate (from the code). Must not disturb a call or the frame swap | Worth a test. In overlay mode it already stops when hidden |
-| Network and audio service inside the main process | `LITE-PLAN.md` guesses 20 to 40 MB each. No source found that confirms it. A crash there would take the app down | Only with a measurement |
-| `--enable-low-end-device-mode` | No figures found for desktop Linux | Only with a measurement |
+| Network service inside the main process (`--enable-features=NetworkServiceInProcess2`; the name without the 2 does nothing) | Saves 13 MB (measured on ARM64). A crash there would take the app down | Possible, small |
+| Audio service inside the main process | Go Live finds it by its name to keep the call out of the stream's sound (`venmic.ts`) | No |
+| `--enable-low-end-device-mode` | Changes nothing (measured on ARM64). It also allows 16-bit colours | No |
+| Smaller limits for drawn tiles (`--force-gpu-mem-available-mb`, `--force-gpu-mem-discardable-limit-mb`) | Helped Steam's own web helper on a small ARM device ([MicroDeck PR 23](https://github.com/xXJSONDeruloXx/MicroDeck/pull/23): 764 to 627 MB in one pair of runs, 771 to 671 in the other). Needs a real graphics chip to test | Only on the headset |
+| Clean-up signal to Chromium when a game starts | On Linux it never reaches the page (from the code). Sent by hand it changes nothing either, against a start that waited as long (measured). | No |
+| Let the kernel move a hidden Discord into compressed swap when a game starts (cgroup `memory.reclaim`) | Not tried. Unknown whether the headset has zram and hands the memory controller to user services. A call could stutter when pages come back | Look at the headset first |
 | V8 lite mode | [V8's figures](https://v8.dev/blog/v8-lite): 22 % smaller heap, but it turns off code optimization. Most savings are in normal V8 already | No, costs CPU |
 | Not watching others' streams on battery | Video decoding is in software here (from the code: hardware decoding is off) | Good, but changes what people see: a setting |
 | Newer Electron | Discord gained 17 % CPU from Electron 42 (article above). We are on 45.5 | Done, comes with Vesktop |
@@ -293,10 +385,17 @@ Ranked by expected benefit against effort and risk.
 | 4 | Log what a stream costs (patch 0035) | Shows where the CPU goes from normal use | Small, low: one line every 10 s, only while streaming | In frame.25 |
 | 5 | Own capture and encode helper from framecorder | Removes camera feed and copies; allows keyframes on request and live bitrate | Large: Rust helper, CI build, fallback. Medium risk: talks to SteamVR | After step 2 |
 | 6 | Offer 1080p, as far as the account allows | Sharper for viewers | Small once step 1 passes, more bitrate and encoder work | After step 1 |
-| 7 | Slim down the renderer | Unknown until step 3 | Unknown | After step 3 |
+| 7 | Slim down the renderer | It is the largest part of the RAM ([flame graphs](#flame-graphs-where-ram-and-cpu-go)) | See 11 to 16 | After a recording on the headset |
 | 8 | Throttle the hidden window | None as written, see the check above | | Dropped |
 | 9 | Fewer keyframes, on request | Better picture at the same bitrate | With ffmpeg if the device has the control, else with 5 | After step 1 |
-| 10 | Memory switches | Probably small | Small, but only with before and after numbers | Low priority |
+| 10 | Memory switches | Small: 13 MB for the network service, next to nothing for the others (measured on ARM64) | Tiny | Owner's choice |
+| 10a | **Pack the text of the scripts, let go of used script files** ([what was found](#what-was-found-on-the-way)) | 39 MB less RAM at the login page | Small: one switch in `main.ts`, one line after the start. A pause of some ms when a packed script is needed | Best saving so far. Owner's choice, then a check logged in |
+| 11 | **Flame graphs on the headset**, logged in: idle, in a call, with Go Live ([how](#on-the-headset)) | Decides 12 to 16 | Small. The port gives access to the login for some minutes | Next, needs the owner's go-ahead |
+| 12 | The still card in the own tile is not played as a video | CPU in every stream | Medium: a patch of Discord's video component; the frames for viewers must keep flowing | After 11 |
+| 13 | Floating window: compare rows, send only what changed. Compare with what is in the **same** slot, there are two | CPU while the window is open | Small, low | After 11, or right away |
+| 14 | Tell Discord when nobody sees it (visibility only, never focus), and stop drawing while hidden | CPU in calls with video, and RAM | Medium: must come back at once | After 11 |
+| 15 | Krisp off or lighter, also while muted | CPU in every call | Small, but friends may hear more noise | Try by hand first: change it in Discord's voice settings, then join the call again |
+| 16 | Small clean-ups: lean list, badge counting, statistics in calls without video, PSS instead of RSS in the log | Next to nothing | Small, low | Together with other work |
 
 Dropped: software scaling (three times the CPU, measured), HEVC (crashes in ffmpeg, and the swap only handles H.264), AV1 (no hardware encoder), other Discord clients, anything that needs the user's token.
 

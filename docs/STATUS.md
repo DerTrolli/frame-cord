@@ -1,6 +1,6 @@
 # Status
 
-Checked Dec 25, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
+Checked Dec 26, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
 
 ## In one paragraph
 
@@ -15,6 +15,8 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | On the owner's headset | **0.27.0** (Dec 24, through the update notice and Restart now). |
 
 ## Pull requests
+
+**Open:** [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), a draft: tools that show where RAM and CPU go for every process, and what was found ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). It changes nothing in the app and nothing in the installer. Measured on ARM64 at Discord's login page; **the recording on the headset is still to do**.
 
 0.27.1 is one pull request, 0.27.0 is [PR 14](https://github.com/DerTrolli/frame-cord/pull/14), 0.26.0 is one pull request as well. Before them, everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame-cord/pull/10), one merge that contains [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) (installer, launcher, welcome screen), [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules) and [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (Go Live quality and colours). The work of PR 1, 2 and 3 came in with PR 4. [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) is an old status table, replaced by this file. It can be closed.
 

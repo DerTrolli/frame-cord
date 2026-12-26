@@ -219,7 +219,7 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 | Encode pipeline alone, 720p30 2.5 Mbit, Vulkan scaler / CPU scaler | ffmpeg 7 % / 22 % of a core | Dec 20, no game |
 | Same while playing Beat Saber, two runs | no stutter noticed; GPU clock stayed at its 903 MHz maximum (one dip to 834); SoC 2 to 5 °C warmer with either scaler | Dec 20 |
 | SteamVR camera feed running unused | about 14 % of a core (why it is stopped when idle) | Dec 14 |
-| Memory | about 840 MB on the device with about 4 GB free; the lean flags saved nothing measurable (about 595 MB at login in CI with and without) | Dec 13 to 14 |
+| Memory | about 840 MB on the device with about 4 GB free (how it was counted is not written down, so do not compare it with PSS); the lean flags saved nothing measurable (about 595 MB at login in CI with and without) | Dec 13 to 14 |
 | Overlay texture submit (`fc-overlay` smoke, 97 calls) | 0.29 ms average, 0.77 ms p95; upload 1.2 ms average | Dec 14, frame.18 |
 
 ## Lessons

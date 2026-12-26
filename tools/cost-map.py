@@ -696,8 +696,15 @@ def say(r):
     print(f"  {'all':32}{s(lambda p: p['pss']) / 1024:8.1f}{s(lambda p: p['uss']) / 1024:8.1f}{s(lambda p: p['cpu']['v']) / 10:8.2f}{s(lambda p: p['woken']):9}{s(lambda p: p['threads']):9}")
 
 
+def short(lab):
+    """A comparison with only what the page shows."""
+    blocks = re.compile(r"allocated_objects.*bucket_0(229376|262144|327680)$")
+    return {"runs": [{**{k: r[k] for k in ("variant", "against") if k in r}, "processes": {n: {"pss": round(p["pss"], 3)} for n, p in r["processes"].items()},
+                      "page": {n: v for n, v in r.get("page", {}).items() if blocks.search(n)}} for r in lab["runs"]]}
+
+
 def page(o):
-    pack = lambda files: json.dumps([json.load(open(f)) for f in files], separators=(",", ":")).replace("<", "\\u003c")
+    pack = lambda files: json.dumps([short(d) if "runs" in d else d for d in (json.load(open(f)) for f in files)], separators=(",", ":")).replace("<", "\\u003c")
     template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cost-map.html")).read()
     with open(o.out, "w") as f:
         f.write(re.sub(r"/\*(RECORDINGS|LAB)\*/\[\]", lambda m: pack(o.files if m.group(1) == "RECORDINGS" else o.lab), template))
