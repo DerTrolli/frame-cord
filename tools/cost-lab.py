@@ -7,13 +7,14 @@ For the build server (.github/workflows/cost-map.yml) and a PC, never for the he
 screen and Discord's login page. The variants take turns, so that slow changes of the machine hit all of them alike.
 --record also takes flame graphs of the app as it is (tools/cost-map.py). Needs xvfb and an internet connection.
 """
-import argparse, importlib.util, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, importlib.util, json, os, re, shutil, signal, socket, statistics, subprocess, sys, tempfile, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("cost_map", os.path.join(here, "cost-map.py"))
 cm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cm)
 
+NOT_COPIED = shutil.ignore_patterns("Singleton*", "*.sock")
 CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
 # The script elements of the page have done their work, but each one keeps its file and V8's code cache for it in memory
 LET_GO = "document.querySelectorAll('script[src]').forEach(s => s.remove())"
@@ -141,10 +142,21 @@ def inside(dt):
     return {n: round(v[0] / cm.MB, 1) for n, v in page.items() if v[0] >= cm.MB and ("/" not in n or "/buckets/" in n and n.startswith("malloc"))}
 
 
-def light(values):
-    """The value that a quarter of the starts stays at or below. Some starts are 19 MB heavier, with or without a switch: a
-    median jumps with their number, this one does not."""
-    return sorted(values)[(len(values) - 1) // 4]
+def heavy(run):
+    """Some starts hold one group of blocks in malloc twice, 19 MB in all, with or without a switch. Compare only like with like."""
+    return sum(v for n, v in run["page"].items() if re.search(r"allocated_objects.*bucket_0(229376|262144|327680)$", n)) > 33
+
+
+def change(runs, name, key):
+    """What a variant changes: the median distance of its starts from the partner's starts of the same kind, or None."""
+    mine = [r for r in runs if r["variant"] == name]
+    partner = mine[0].get("against", "as it is")
+    total = lambda r: sum(p[key] for p in r["processes"].values())
+    away = []
+    for kind in (False, True):
+        base = [total(r) for r in runs if r["variant"] == partner and heavy(r) == kind]
+        away += [total(r) - statistics.median(base) for r in mine if heavy(r) == kind and base]
+    return statistics.median(away) if away else None
 
 
 def main():
@@ -177,18 +189,31 @@ def lab(o, exe, out, work, names):
     os.makedirs(warm + "/.config/frame-cord")
     with open(warm + "/.config/frame-cord/state.json", "w") as f:
         f.write('{"firstLaunch": false}')
-    app = App(exe, warm, "as it is")
-    try:
-        app.ready()
-        time.sleep(15)
-    finally:
-        app.stop()
+    def warm_up(home, name, tries=2):
+        app = App(exe, home, name)
+        try:
+            app.ready()
+            time.sleep(15)
+            return
+        except RuntimeError:  # Discord did not answer in time
+            if tries == 1:
+                raise
+        finally:
+            app.stop()
+        warm_up(home, name, tries - 1)
+    warm_up(warm, "as it is")
+    # V8's stored code only fits the switches it was made with: without a warm-up of its own, a switch seems to save what is missing
+    homes = {}
+    for i, name in enumerate(n for n in names if VARIANTS[n][0] or VARIANTS[n][0] is None):
+        homes[name] = f"{warm}-{i}"
+        shutil.copytree(warm, homes[name], symlinks=True, ignore=NOT_COPIED)
+        warm_up(homes[name], name)
     runs, failed = [], 0
     for r in range(o.rounds):
         for name in names if r % 2 == 0 else names[::-1]:
             home = work + "/run"
             shutil.rmtree(home, ignore_errors=True)
-            shutil.copytree(warm, home, symlinks=True, ignore=shutil.ignore_patterns("Singleton*", "*.sock"))
+            shutil.copytree(homes.get(name, warm), home, symlinks=True, ignore=NOT_COPIED)
             app = App(exe, home, name)
             try:
                 dt = app.ready()
@@ -218,17 +243,16 @@ def lab(o, exe, out, work, names):
                 app.stop()
     with open(os.path.join(out, "lab.json"), "w") as f:
         json.dump({"runs": runs}, f)
-    print(f"\n{'lighter starts of ' + str(o.rounds):38}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
-    middle = {}
+    print(f"\n{'median of ' + str(o.rounds):44}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
     for name in names:
-        t = {k: [sum(v[k] for v in r["processes"].values()) for r in runs if r["variant"] == name] for k in ("pss", "uss", "cpu", "since_start")}
+        t = {k: [sum(p[k] for p in r["processes"].values()) for r in runs if r["variant"] == name] for k in ("pss", "uss", "cpu", "since_start")}
         if not t["pss"]:
-            print(f"{name:38} no run worked")
+            print(f"{name:44} no run worked")
             continue
-        m = middle[name] = {k: light(v) for k, v in t.items()}
-        against = next((r["against"] for r in runs if r["variant"] == name and "against" in r), "as it is")
-        change = lambda k: f"{m[k] - middle[against][k]:+8.0f}" if against in middle else f"{'?':>8}"
-        print(f"{name:38}{m['pss']:8.0f}{change('pss')}{m['uss']:8.0f}{change('uss')}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}{'' if against == 'as it is' else '   against: ' + against}")
+        m = {k: statistics.median(v) for k, v in t.items()}
+        by = {k: f"{'?':>8}" if (c := change(runs, name, k)) is None else f"{c:+8.0f}" for k in ("pss", "uss")}
+        against = next(r for r in runs if r["variant"] == name).get("against", "as it is")
+        print(f"{name:44}{m['pss']:8.0f}{by['pss']}{m['uss']:8.0f}{by['uss']}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}, {sum(heavy(r) for r in runs if r['variant'] == name)} heavy{'' if against == 'as it is' else ', against: ' + against}")
     sys.exit(1 if failed else 0)
 
 

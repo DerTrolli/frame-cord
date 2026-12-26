@@ -79,7 +79,7 @@ code{overflow-wrap:anywhere;font-size:.92em}
 </section>
 <section id="lab" hidden>
 <h2>What single switches change</h2>
-<p><span>The same app, started again and again with one thing changed. Left of zero is less RAM. Some starts are about 19 MB heavier than others, with or without a switch, so the dots compare the lighter starts. The line goes from the lightest to the heaviest one. What needs a minute to show is counted against starts that waited as long.</span></p>
+<p><span>The same app, started again and again with one thing changed. Left of zero is less RAM. Dot: the middle result. Line: lowest to highest. Some starts are about 19 MB heavier than others, with or without a switch, so each start is compared only with starts of its own kind. What needs a minute to show is counted against starts that waited as long.</span></p>
 <div id="labrows"></div>
 <p class="dim" id="labnote"></p>
 </section>
@@ -295,20 +295,24 @@ $("map").append(document.createElementNS("http://www.w3.org/2000/svg", "svg"), .
 pick("renderer");
 const mapSize = new ResizeObserver(lines); mapSize.observe($("map"));
 
-// A quarter of the starts stays at or below this: heavier starts come at random and would move a middle value
-const light = l => [...l].sort((a, b) => a - b)[(l.length - 1) >> 2];
 const signed = v => (Math.round(v) ? (v > 0 ? "+" : "−") + Math.abs(Math.round(v)) : "±0") + " MB";
 const cap = t => t ? t[0].toUpperCase() + t.slice(1) : "Recording";
-const starts = {}, partner = {};
-for (const r of LAB.flatMap(l => l.runs)) { (starts[r.variant] ||= []).push(Object.values(r.processes).reduce((a, p) => a + p.pss, 0)); partner[r.variant] = r.against || "as it is"; }
-const partners = new Set(Object.values(partner)), rows = Object.keys(starts).filter(v => !partners.has(v) && starts[partner[v]]).map(v => {
-  const base = light(starts[partner[v]]), l = starts[v];
-  return { v, n: l.length, mid: light(l) - base, lo: Math.min(...l) - base, hi: Math.max(...l) - base };
-}).sort((a, b) => a.mid - b.mid);
+const median = l => { const s = [...l].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const total = r => Object.values(r.processes).reduce((a, p) => a + p.pss, 0), RUNS = LAB.flatMap(l => l.runs), partner = {};
+// Some starts hold one group of blocks in malloc twice, 19 MB in all (cost-lab.py, heavy): only like is compared with like
+const heavy = r => Object.entries(r.page || {}).reduce((a, [n, v]) => a + (/allocated_objects.*bucket_0(229376|262144|327680)$/.test(n) ? v : 0), 0) > 33;
+for (const r of RUNS) partner[r.variant] = r.against || "as it is";
+const partners = new Set(Object.values(partner)), rows = Object.keys(partner).filter(v => !partners.has(v)).map(v => {
+  const away = [false, true].flatMap(kind => {
+    const base = RUNS.filter(r => r.variant === partner[v] && heavy(r) === kind).map(total);
+    return base.length ? RUNS.filter(r => r.variant === v && heavy(r) === kind).map(r => total(r) - median(base)) : [];
+  });
+  return { v, n: away.length, mid: away.length && median(away), lo: Math.min(...away), hi: Math.max(...away) };
+}).filter(r => r.n).sort((a, b) => a.mid - b.mid);
 if (rows.length) {
-  const lo = Math.min(0, ...rows.map(r => r.lo)), hi = Math.max(0, ...rows.map(r => r.hi)), x = v => (v - lo) / (hi - lo) * 96 + 2 + "%", base = starts["as it is"] || [];
+  const lo = Math.min(0, ...rows.map(r => r.lo)), hi = Math.max(0, ...rows.map(r => r.hi)), x = v => (v - lo) / (hi - lo) * 96 + 2 + "%", base = RUNS.filter(r => r.variant === "as it is");
   $("lab").hidden = false;
-  if (base.length) $("labnote").textContent = `As it is: ${base.length} starts, ${Math.round(Math.min(...base))} to ${Math.round(Math.max(...base))} MB, lighter ones about ${Math.round(light(base))} MB. CPU is not compared: it differs more from start to start than from switch to switch.`;
+  if (base.length) $("labnote").textContent = `As it is: ${base.length} starts, ${[false, true].map(k => base.filter(r => heavy(r) === k).map(total)).filter(l => l.length).map(l => `${l.length} with about ${Math.round(median(l))} MB`).join(", ")}. CPU is not compared: it differs more from start to start than from switch to switch.`;
   $("labrows").replaceChildren(...rows.map(r => {
     const row = make("div", "lab"), axis = make("div", "axis"), text = make("span"), put = (cls, css) => { const i = make("i", cls); Object.assign(i.style, css); axis.append(i); };
     put("zero", { left: x(0) }); put("span", { left: x(r.lo), width: (r.hi - r.lo) / (hi - lo) * 96 + "%" }); put("dot", { left: x(r.mid) });
