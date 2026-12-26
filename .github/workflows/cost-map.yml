@@ -1,0 +1,42 @@
+name: cost-map
+# Where Frame Cord's RAM and CPU go, on a real ARM64 machine with Discord's login page: flame graphs for every process
+# (tools/cost-map.py) and what single switches change (tools/cost-lab.py). Measures the newest release, publishes nothing.
+on:
+  pull_request:
+    paths: ["tools/cost-map.*", "tools/cost-lab.py", ".github/workflows/cost-map.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: record
+            args: --rounds 3 --record --only "without lean mode,Lite profile"
+          - name: processes
+            args: --rounds 4 --only "network inside the main process,GPU work inside the main process"
+          - name: javascript
+            args: --rounds 4 --only "small young heap (2 MB),small young heap (4 MB),V8 optimizes for size"
+          - name: graphics
+            args: --rounds 4 --only "low-end device mode,one raster thread,graphics driver in use (software)"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgl1-mesa-dri libgtk-3-0t64 libnss3 libasound2t64
+      - name: The newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'frame-cord-*-arm64.tar.gz*' --dir dl
+          (cd dl && sha256sum -c ./*.sha256)
+          mkdir app-under-test && tar -xzf dl/*.tar.gz -C app-under-test --strip-components=1
+      - run: python3 -I tools/cost-lab.py app-under-test "out/${{ matrix.name }}" ${{ matrix.args }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cost-map-${{ matrix.name }}
+          path: out

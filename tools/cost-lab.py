@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Compares switches: starts a built Frame Cord again and again, each time with one thing changed, and measures it.
+
+  cost-lab.py APPDIR OUTDIR [--rounds 3] [--settle 35] [--only NAME,NAME] [--record]
+
+For the build server (.github/workflows/cost-map.yml) and a PC, never for the headset: it uses a throwaway HOME, a virtual
+screen and Discord's login page. The variants take turns, so that slow changes of the machine hit all of them alike.
+--record also takes flame graphs of the app as it is (tools/cost-map.py). Needs xvfb and an internet connection.
+"""
+import argparse, importlib.util, json, os, shutil, signal, socket, statistics, subprocess, sys, time
+
+here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("cost_map", os.path.join(here, "cost-map.py"))
+cm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cm)
+
+# name: (switches, environment)
+VARIANTS = {
+    "as it is": ([], {}),
+    "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
+    "Lite profile": ([], {"FRAME_CORD_PROFILE": "lite"}),
+    "network inside the main process": (["--enable-features=NetworkServiceInProcess2"], {}),
+    "GPU work inside the main process": (["--in-process-gpu"], {}),
+    "small young heap (2 MB)": (["--js-flags=--max-semi-space-size=2"], {}),
+    "small young heap (4 MB)": (["--js-flags=--max-semi-space-size=4"], {}),
+    "V8 optimizes for size": (["--js-flags=--optimize-for-size"], {}),
+    "low-end device mode": (["--enable-low-end-device-mode"], {}),
+    "one raster thread": (["--num-raster-threads=1"], {}),
+    "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
+}
+
+
+class App:
+    def __init__(self, exe, home, variant):
+        switches, env = VARIANTS[variant]
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        os.makedirs(home + "/sysfs", exist_ok=True)
+        self.log = open(home + "/lab.log", "w")
+        self.p = subprocess.Popen(["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", exe, "--no-sandbox", "--ozone-platform=x11",
+                                   *(["--disable-gpu", *switches] if switches is not None else []), f"--remote-debugging-port={self.port}"],
+                                  env={**os.environ, "HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_CURRENT_DESKTOP": "gamescope",
+                                       "FRAME_CORD_SYSFS": home + "/sysfs", **env}, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def ready(self, limit=90):
+        """Waits until Discord's page has drawn something and Vencord is there."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if self.p.poll() is not None:
+                raise RuntimeError("Frame Cord ended")
+            try:
+                dt = cm.DevTools(self.port)
+                session = cm.attach(dt)
+                if session and dt("Runtime.evaluate", session, expression="typeof Vencord !== 'undefined' && !!document.querySelector('#app-mount *')", returnByValue=True)["result"].get("value"):
+                    return dt
+            except (OSError, RuntimeError):
+                pass
+            time.sleep(1)
+        raise RuntimeError("Discord's page did not come")
+
+    def stop(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(self.p.pid, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(2)
+        self.p.wait()
+        self.log.close()
+
+
+def measure(dt, secs):
+    main = next(p["id"] for p in dt("SystemInfo.getProcessInfo")["processInfo"] if p["type"] == "browser")
+    pids = cm.family(main)
+    a, t = {p: cm.threads(p) for p in pids}, time.monotonic()
+    time.sleep(secs)
+    b, secs = {p: cm.threads(p) for p in pids}, time.monotonic() - t
+    out = {}
+    for p, (kind, _) in pids.items():
+        m = cm.memory(p)
+        cpu = sum(v[1] - a[p].get(i, (0, 0))[1] for i, v in b[p].items()) / 1e9
+        o = out.setdefault(kind, {"pss": 0, "uss": 0, "droppable": 0, "cpu": 0, "since_start": 0, "n": 0})
+        for k, v in (("pss", m["pss"] / 1024), ("uss", m["uss"] / 1024), ("droppable", m["droppable"] / 1024), ("cpu", cpu / secs * 100), ("since_start", sum(v[1] for v in b[p].values()) / 1e9), ("n", 1)):
+            o[k] += v
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("app")
+    p.add_argument("out")
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--settle", type=float, default=35)
+    p.add_argument("--secs", type=float, default=10)
+    p.add_argument("--only", default="")
+    p.add_argument("--record", action="store_true")
+    o = p.parse_args()
+    exe, out = os.path.join(os.path.abspath(o.app), "frame-cord"), os.path.abspath(o.out)
+    work = os.path.join(out, "work")
+    os.makedirs(work, exist_ok=True)
+    names = [n for n in VARIANTS if n == "as it is" or n in o.only.split(",")]
+    unknown = [n for n in o.only.split(",") if n and n not in VARIANTS]
+    if unknown:
+        sys.exit("unknown variant: " + ", ".join(unknown))
+    # A used installation: Vencord and Discord's files are there already
+    warm = work + "/warm"
+    os.makedirs(warm + "/.config/frame-cord")
+    with open(warm + "/.config/frame-cord/state.json", "w") as f:
+        f.write('{"firstLaunch": false}')
+    app = App(exe, warm, "as it is")
+    try:
+        app.ready()
+        time.sleep(15)
+    finally:
+        app.stop()
+    runs, failed = [], 0
+    for r in range(o.rounds):
+        for name in names if r % 2 == 0 else names[::-1]:
+            home = work + "/run"
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.copytree(warm, home, symlinks=True, ignore=shutil.ignore_patterns("Singleton*", "*.sock"))
+            app = App(exe, home, name)
+            try:
+                dt = app.ready()
+                time.sleep(o.settle)
+                m = measure(dt, o.secs)
+                runs.append({"variant": name, "round": r + 1, "processes": m})
+                s = lambda k: sum(v[k] for v in m.values())
+                print(f"{r + 1} {name:36} {s('pss'):6.0f} MB in {s('n')} processes, own {s('uss'):6.0f} MB, {s('cpu'):6.2f} % of a core, {s('since_start'):5.1f} s of CPU so far", flush=True)
+                if o.record and name == "as it is" and r == 0:
+                    for scene, args in (("login page, idle", ["--secs", "15"]), ("login page, loading", ["--secs", "15", "--load"]), ("login page, which script holds the memory", ["--secs", "5", "--heap"])):
+                        f = os.path.join(out, scene.replace(",", "").replace(" ", "-") + ".json")
+                        subprocess.run([sys.executable, "-I", os.path.join(here, "cost-map.py"), "record", "--port", str(app.port), "--scene", scene, "-o", f, *args], check=True, timeout=300)
+                        time.sleep(10)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                failed += 1
+                print(f"{r + 1} {name:36} FAILED: {e}", flush=True)
+                shutil.copy(home + "/lab.log", os.path.join(out, f"failed-{r + 1}-{name.replace(' ', '-')}.log"))
+            finally:
+                app.stop()
+    with open(os.path.join(out, "lab.json"), "w") as f:
+        json.dump({"runs": runs}, f)
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"\n{'median of ' + str(o.rounds):38}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
+    base = None
+    for name in names:
+        t = {k: [sum(v[k] for v in r["processes"].values()) for r in runs if r["variant"] == name] for k in ("pss", "uss", "cpu", "since_start")}
+        if not t["pss"]:
+            continue
+        m = {k: statistics.median(v) for k, v in t.items()}
+        base = base or m
+        print(f"{name:38}{m['pss']:8.0f}{m['pss'] - base['pss']:+8.0f}{m['uss']:8.0f}{m['uss'] - base['uss']:+8.0f}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
