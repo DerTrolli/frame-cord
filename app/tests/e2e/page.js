@@ -63,6 +63,11 @@ function fakeEncoder() {
             const au = units[fe.i++ % units.length];
             fe.sent++;
             fe.onUnit?.(au.data.slice(), au.key, take);
+            // the main process puts a fresh encoder in the place of one that has lost the camera
+            if (fe.lostAfter && fe.sent === fe.lostAfter) {
+                clearInterval(fe.timer);
+                fe.timer = setTimeout(() => fe.play(o, take), 400);
+            }
         }, 1000 / 30);
     };
     fe.end = (code, err) => { clearInterval(fe.timer); fe.onEnded(code, err); };
@@ -86,11 +91,12 @@ function look(video) {
 }
 const nonBlack = l => l.w > 0 && l.mean > 40 && l.spread > 30;
 
-async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {}, units } = {}) {
+async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {}, units, lostAfter } = {}) {
     gumCalls.length = 0; logs.length = 0;
     const S = { msgs: [], cleanup: [] };
     S.fe = fakeEncoder();
     S.fe.units = units;
+    S.fe.lostAfter = lostAfter;
     window.VesktopNative = { frameEncoder: S.fe.api };
     const devs = await navigator.mediaDevices.enumerateDevices();
     S.camId = devs.find(d => d.kind === "videoinput").deviceId;
@@ -233,6 +239,18 @@ test("encoder ends mid-stream: falls back to the camera, receiver leaves the inj
         assert(b.frames - a.frames >= 10, `frames flowing ${a.frames} -> ${b.frames}`);
         assert(S.fe.stops >= 1, "encoder stop requested");
         assert(logs.some(l => l.includes("encoder stopped (exit 1)")), "reason logged");
+    } finally { S.close(); }
+});
+test("the encoder loses the camera after 2 pictures and a fresh one goes on: hardware all the same, and no notice", async () => {
+    const S = await setup({ lostAfter: 2 });
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "the encoder's picture at the viewer");
+        await sleep(1500);
+        const a = look(S.hwVideo()); await sleep(1000); const b = look(S.hwVideo());
+        assert(b.frames - a.frames >= 10, `pictures flowing ${a.frames} -> ${b.frames}`);
+        eq([S.fallbackGum().length, S.fe.stops, S.fe.starts.length], [0, 0, 1], "camera opened, encoder stopped, starts asked");
+        assert(!logs.some(l => l.includes("falling back")), "no fallback: " + logs.join("|"));
     } finally { S.close(); }
 });
 test("no encryption worker registered: times out and falls back to the camera", async () => {

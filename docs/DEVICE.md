@@ -117,7 +117,7 @@ Still open from 0.27.0, only if there is time:
 Afterwards, before the app is started twice more:
 
 ```bash
-grep -E 'menu tab|aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
+grep -E 'menu tab|aim:|laser|held by|let go|the stick|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
 ```
 
 And once, for the two entries on 0.27.0, before the app has been started five more times (the launcher keeps five runs):
@@ -253,4 +253,5 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 - The perf script's redaction once turned the word "frame" into "<host>". Read logs with that in mind.
 - The hardware encoder through ffmpeg sheared frames for a camera width of 1056, which is not a multiple of 128. 1280x720 works. The default 480p stream is 854x480, which is not aligned either and **has no recorded headset test**: see [STATUS](STATUS.md#known-bugs-and-risks). Do not pad or resize without reading [PERFORMANCE.md](PERFORMANCE.md#encoder-findings).
 - `fc-input-probe` run headless (hands not connected) could not read finger curls (IVRInput error 13). It has to be run while the headset is worn and hands are tracked before a gesture design is chosen.
+- **Two readers of `/dev/video99` get in each other's way.** On Dec 26 (0.28.0) the first Go Live lost the hardware encoder after 2 pictures: `ioctl(VIDIOC_DQBUF): Invalid argument`, exit 0. The dialog's preview was still closing. Reproduced here with Electron 45.8.2, a real ffmpeg and a stand-in for the driver ([why](ARCHITECTURE.md#hardware-encoder-path)). Which version of v4l2loopback the headset has was not read; ffmpeg's `does not permit changing the time per frame` says that it is older than 0.14.0 or changed by Valve. `modinfo v4l2loopback` would tell.
 - A CI release only happens if the whole `app` build passes. CI's `shellcheck` can be stricter than a local one; watch both the `app` and `ci` workflows.

@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:01:12 +0000
+Subject: [PATCH] Frame Cord: Go Live waits until its own preview has let go of
+ the camera
+
+---
+ src/main/frameCameraCore.ts  | 36 +++++++++++------------
+ src/main/frameEncoder.ts     | 56 ++++++++++++++++++++++++++++++++----
+ src/main/frameEncoderCore.ts |  8 +++++-
+ 3 files changed, 74 insertions(+), 26 deletions(-)
+
+diff --git a/src/main/frameCameraCore.ts b/src/main/frameCameraCore.ts
+index ffa4ebf..ee57405 100644
+--- a/src/main/frameCameraCore.ts
++++ b/src/main/frameCameraCore.ts
+@@ -246,6 +246,22 @@ export class CameraOnDemand {
+     }
+ }
+ 
++/** Whether one process has `dev` open. No for one that is not ours to look into, or already gone. */
++export function hasOpen(dev: string, pid: number | string, procRoot = "/proc") {
++    const dir = join(procRoot, String(pid), "fd");
++    try {
++        return readdirSync(dir).some(fd => {
++            try {
++                return readlinkSync(join(dir, fd)) === dev;
++            } catch {
++                return false; // closed meanwhile
++            }
++        });
++    } catch {
++        return false;
++    }
++}
++
+ /**
+  * Pids with `dev` open, found through /proc/<pid>/fd, apart from ourselves. Processes whose command
+  * line contains "v4l2cam" are the camera producer itself and are listed on their own.
+@@ -260,25 +276,7 @@ export function findDeviceHolders(dev: string, procRoot = "/proc", self = proces
+         return { users, producers };
+     }
+     for (const pid of pids) {
+-        if (Number(pid) === self) continue;
+-        let fds: string[];
+-        try {
+-            fds = readdirSync(join(procRoot, pid, "fd"));
+-        } catch {
+-            continue; // not ours or already gone
+-        }
+-        let uses = false;
+-        for (const fd of fds) {
+-            try {
+-                if (readlinkSync(join(procRoot, pid, "fd", fd)) === dev) {
+-                    uses = true;
+-                    break;
+-                }
+-            } catch {
+-                // fd closed meanwhile
+-            }
+-        }
+-        if (!uses) continue;
++        if (Number(pid) === self || !hasOpen(dev, pid, procRoot)) continue;
+         let list = users;
+         try {
+             if (PRODUCER.test(readFileSync(join(procRoot, pid, "cmdline"), "utf8"))) list = producers;
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index adc1c72..4dc8f80 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -16,10 +16,12 @@ import { app, WebContents } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { ensureCamera, releaseCamera } from "./frameCamera";
++import { DEFAULT_DEVICE, hasOpen } from "./frameCameraCore";
+ import {
+     AnnexBSplitter,
+     buildFfmpegArgs,
+     cameraFormat,
++    cameraLost,
+     cameraProbeArgs,
+     colourCheckArgs,
+     colourCheckFault,
+@@ -121,6 +123,32 @@ function askCamera(device: string, answer: (delivers: boolean) => void) {
+     }));
+ }
+ 
++const cameraDevice = () => findHeadsetCameraDevice() ?? DEFAULT_DEVICE;
++
++/** Chromium looks whether to stop after every picture, or after 1 s without one. */
++const letGoMs = () => Number(process.env.FRAME_CORD_CAMERA_LET_GO_MS) || 1500;
++
++/**
++ * Waits until our own page has let go of the camera. Chromium gives its buffers back only some time
++ * after the page has stopped the preview. The driver then forgets that anybody has buffers, and every
++ * other reader gets EINVAL for its next picture (v4l2loopback up to 0.13.2, by its source): an ffmpeg
++ * that has started meanwhile stops after a picture or two.
++ */
++async function cameraLetGo() {
++    const device = cameraDevice();
++    const ours = app.getAppMetrics().map(p => p.pid);
++    const since = Date.now();
++    const waited = () => Date.now() - since;
++    let held = false;
++    while (ours.some(pid => hasOpen(device, pid))) {
++        held = true;
++        if (waited() >= letGoMs())
++            return console.log(`[FrameCord] hw-encode the page still has the camera open after ${waited()} ms`);
++        await new Promise(r => setTimeout(r, 20));
++    }
++    if (held) console.log(`[FrameCord] hw-encode waited ${waited()} ms for the page to let go of the camera`);
++}
++
+ /** How long the GPU gets for one picture, its start included. */
+ const colourCheckMs = () => Number(process.env.FRAME_CORD_HWENC_CHECK_MS) || 3000;
+ const CHECK_SIZE = { width: 1280, height: 720 };
+@@ -177,6 +205,8 @@ export const encoderFigures = () => ({ running: !!current, ...delivered });
+ /** How the latest encoder was started, the scaler it ended up with included. */
+ let lastOptions: HwEncodeOptions | null = null;
+ let holdsCamera = false;
++/** Counts the start requests and stops: one that still waits for something sees that it is out of date. */
++let startToken = 0;
+ /** The stream (id and page) the latest start request belongs to, also while it is still starting. */
+ let currentId: string | undefined;
+ let owner: WebContents | null = null;
+@@ -202,6 +232,7 @@ function stopProcess(signal: NodeJS.Signals = "SIGTERM") {
+ }
+ 
+ export function stop() {
++    startToken++;
+     currentId = undefined;
+     owner = null;
+     stopUsageLog();
+@@ -220,7 +251,7 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     stopProcess();
+     o = { scaler: (process.env.FRAME_CORD_HWENC_SCALER as "cpu" | "vulkan") || "vulkan", ...o };
+     lastOptions = o;
+-    const device = findHeadsetCameraDevice() ?? "/dev/video99";
++    const device = cameraDevice();
+     const args = buildFfmpegArgs(device, o);
+     console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
+     console.log(`[FrameCord] hw-encode camera ${device} delivers ${cameraFormat(device) ?? "an unknown format"}`);
+@@ -335,6 +366,23 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         clearInterval(stallCheck);
+         splitter.flush();
+         console.log(`[FrameCord] hw-encode stopped (exit ${code}, ${units} frames) ${errTail.trim()}`);
++        // One fresh try, like for a stall, before the page has to go on without the hardware encoder. A
++        // scaler that has not given a picture yet keeps its own retry.
++        const lost = current === me && cameraLost(errTail);
++        if (lost) console.log(`[FrameCord] hw-encode the encoder lost the camera${spent ? " again" : ""}`);
++        if (lost && !spent) {
++            current = null;
++            const token = startToken;
++            const worked = units > 0;
++            const again = { restarted: o.restarted || worked, proven: o.proven || worked, spent: true };
++            // whoever took it may still have it; and the stream may be stopped or changed meanwhile
++            cameraLetGo().then(() => {
++                if (token !== startToken) return;
++                console.log("[FrameCord] hw-encode starting the encoder afresh");
++                start(target, { ...o, ...again });
++            });
++            return;
++        }
+         // GPU scaling didn't work on this system: try again with CPU scaling
+         if (current === me && units === 0 && o.scaler === "vulkan" && !o.restarted) {
+             current = null;
+@@ -350,13 +398,10 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+     });
+ }
+ 
+-let startToken = 0;
+-
+ /** The page that owns the encoder is gone (closed, crashed, reloaded): nothing may keep running for it. */
+ function senderGone(sender: WebContents) {
+     if (owner !== sender) return;
+     console.log("[FrameCord] hw-encode: the page is gone, stopping");
+-    startToken++;
+     stop();
+ }
+ 
+@@ -399,7 +444,7 @@ export function registerFrameEncoder() {
+             }
+             holdsCamera = true;
+         }
+-        const gpu = take ? true : await gpuMayScale();
++        const [gpu] = await Promise.all([take ? true : gpuMayScale(), cameraLetGo()]);
+         if (token !== startToken) return false;
+         const size = { width: o.width, height: o.height, fps: o.fps };
+         const run: HwEncodeOptions = {
+@@ -419,7 +464,6 @@ export function registerFrameEncoder() {
+     handle(IpcEvents.FRAME_HWENC_STOP, (_e, id?: string) => {
+         // a late stop from an older stream must not end the one that replaced it
+         if (id !== undefined && id !== currentId) return;
+-        startToken++;
+         stop();
+     });
+ }
+diff --git a/src/main/frameEncoderCore.ts b/src/main/frameEncoderCore.ts
+index 6168838..c271048 100644
+--- a/src/main/frameEncoderCore.ts
++++ b/src/main/frameEncoderCore.ts
+@@ -35,7 +35,7 @@ export interface HwEncodeOptions extends Size {
+     proven?: boolean;
+     /** this process replaces an earlier one of the same stream (frameEncoder.ts) */
+     restarted?: boolean;
+-    /** the one restart for a stalled encoder has been used */
++    /** the one restart, for an encoder that stalled or lost the camera, has been used */
+     spent?: boolean;
+ }
+ 
+@@ -87,6 +87,12 @@ export function cameraProbeArgs(device: string, env = process.env): string[] {
+     return ["-hide_banner", "-loglevel", "error", ...input, "-an", "-frames:v", "10", "-f", "null", "-"];
+ }
+ 
++/**
++ * Whether ffmpeg stopped because it could not read the camera any more. It takes that for the end of
++ * the input: it finishes the stream and exits with 0. The encoder is not to blame.
++ */
++export const cameraLost = (stderr: string) => /ioctl\(VIDIOC_DQBUF\)|Error during demuxing/.test(stderr);
++
+ /**
+  * Command line for starting ffmpeg so that it dies with us: under `setpriv --pdeathsig KILL`
+  * the kernel kills it when the app dies for any reason (even SIGKILL), instead of leaving it

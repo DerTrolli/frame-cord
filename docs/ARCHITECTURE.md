@@ -70,7 +70,7 @@ The app shows what the background update otherwise does unseen, and can do it on
 - **Restart now** runs the launcher, the same way as the overlay's Restart button (`frameRestart.ts`).
 - The page (`src/renderer/frame/updateStore.ts`, `update.tsx`, `components/settings/FrameUpdate.tsx`) gets the state and may ask for a check, an update or a restart, nothing else; only the main window's top frame is answered. The page decides about the restart, because it knows about calls: after an update it restarts only if the click allowed it.
 - The notice uses Vencord's Notices API (`Vencord.Api.Notices`). If that changes, there is no notice and the settings card still works. If the question during a call cannot be shown, nothing restarts.
-- The settings card takes the place of Vesktop's "outdated" card. Vencord's updater tab is still told that Vesktop is never outdated.
+- The settings card takes the place of Vesktop's "outdated" card. Vencord's updater page is hidden on the Frame, and Vencord updates itself without a notice (see [below](#frame-cords-own-screens)). It is still told that Vesktop is never outdated.
 
 ### Rollback
 
@@ -128,7 +128,7 @@ Any of these switches Go Live to the normal software path (the placeholder is th
 - ffmpeg or the codec is missing, there is no SteamVR camera, or `FRAME_CORD_HWENC=0` (checked by the probe).
 - Discord is not sending H.264 (the worker reports the codec).
 - The SSRC is not found, or the worker never swaps a frame, within 8 s.
-- ffmpeg stops while streaming, or stops delivering pictures twice while the camera delivers (below).
+- ffmpeg stops while streaming (when it lost the camera: only the second time), or stops delivering pictures twice while the camera delivers (below).
 
 On the Frame, a headset stream that runs in software says so once: "Streaming without the hardware encoder. Games may stutter."
 
@@ -136,6 +136,8 @@ Inside the encoder start there are more safeguards:
 
 - Before the first stream the GPU has to give one picture with known colours back with the right ones (`gpuMayScale` in `frameEncoder.ts`, `colourCheck...` in `frameEncoderCore.ts`). It is asked while the Go Live dialog is open, together with the probe. If a colour is wrong the CPU scales until the app restarts; if no picture comes within 3 s (`FRAME_CORD_HWENC_CHECK_MS`), the CPU scales this stream. A change during a stream keeps the scaler that the stream has. ffmpeg does not notice wrong colours by itself ([why](PERFORMANCE.md#red-pictures-up-to-0270)).
 - If the GPU scaling path gives no output within 6 s (`FRAME_CORD_HWENC_WATCHDOG_MS`), ffmpeg is killed. If it ends with zero frames, it is started again with CPU scaling.
+- **One reader of the camera at a time.** The driver, v4l2loopback, forgets who holds buffers as soon as any reader asks for some or gives them back (`VIDIOC_REQBUFS` in 0.12.7 and 0.13.2), and every other reader gets `EINVAL` for its next picture. ffmpeg takes that for the end of the input and exits with 0. Chromium gives its buffers back only some time after the page has stopped the preview: with the next picture, or after 1 s without one. So the main process waits before it starts ffmpeg until none of the app's own processes has the camera open (`cameraLetGo`, at most 1.5 s; `hw-encode waited ... ms` in the log, nothing when it did not have to).
+- An encoder that loses the camera all the same (`cameraLost`, by ffmpeg's message) is started afresh once, with the same settings and the same wait. It is the one restart that a stall has as well (below), and the page notices nothing. `hw-encode the encoder lost the camera` in the log, with `again` when the stream then goes to software.
 - ffmpeg can stop delivering without exiting, and viewers would keep a frozen picture. After 4 s without a frame (`FRAME_CORD_HWENC_STALL_MS`) the camera is asked, as a second reader, for ten frames (`cameraProbeArgs`). No answer within 3 s means the camera itself is silent (for example while nobody wears the headset; not verified on a device): ffmpeg is left running. When pictures can be had again, a fresh ffmpeg is started, because the old one's `fps` filter would repeat the last picture for the whole pause; this does not count as the restart. If the camera delivers, or cannot be asked, and ffmpeg gives nothing, it is killed and started once more; when that one stops or gives nothing too, the stream counts as ended and the page takes the camera. After 30 s of healthy output a later stall gets a restart again.
 - ffmpeg runs in its own process group, under `setpriv --pdeathsig KILL` when that works, and is killed when the app quits. Nothing outlives the app.
 
@@ -143,6 +145,10 @@ Inside the encoder start there are more safeguards:
 
 - **Launch screen** (`static/views/splash.html`, `src/main/splash.ts`): in gamescope as large as the Discord window, and it stays until Discord has something to show (`revealWhen` in `frameRevealCore.ts`, 12 s at most). After 30 s, or when the start failed, it has a Quit button.
 - **Settings page** (`src/renderer/frame/settingsPage.tsx`): on the Frame only what does something in gamescope; the file's head lists what is left out and why. Stored values are kept. Its About group carries the licence and the Frame Cord, Vesktop and Vencord source links, because gamescope has no menu or tray to open the About window from. Elsewhere it is Vesktop's page.
+- **Settings section** (`src/renderer/frame/settingsSection.ts`), on the Frame only: Vencord's Settings plugin builds one section in Discord's settings. We wrap its `buildLayout` and `getInfoRows`, no patch of its code: the section is called "Frame Cord Settings" and holds Frame Cord, Plugins, Themes, and Vencord's own page last (notifications, custom CSS, Block Discord Analytics, its donation link). A page that Vencord renames or adds shows; if it builds the section in another way, the section stays as Vencord made it and `app.log` says so.
+  - **Updater** is left out. Vencord loads its newest release after each start for the next one, from its own code (`Vencord.ts`), with or without that page. `keepVencordCurrent` switches that on for every start and its notice off, because the switches were on that page. The notice goes off only after Vencord's start: off from the beginning means a check every 30 minutes, which loads a new release again each time until the restart (9 MB, measured with Vencord's real updater against a stand-in for GitHub).
+  - **Backup & Restore** is a group on our page (`renderer/frame/backup.ts`, `main/frameBackup.ts`): Vencord's file format plus `frameCord`, our settings. Files from Vencord or Vesktop on a PC can be restored and ours there. It writes to and lists the Downloads folder instead of opening file dialogs. The page can only name files of that pattern.
+  - **Cloud** shows only while it is on. It keeps Vencord's settings on Vencord's server and asks for access to the Discord account.
 - **About** (`static/views/about.html`): version, licences and source links. Vesktop and Vencord stay credited there.
 - Type and colours are in `static/views/frame.css`. Inter is embedded, cut down to the characters these screens use (`app/tools/subset-font.py`; a new character in a static screen needs a new cut).
 
@@ -231,7 +237,7 @@ Protocol additions (JSON lines). Electron to helper: `kbd` (`show` 0/1, `multi`,
 
 Discord as a window in the room, also during a game, with Pin, Block input and X under it, a mark at the corner that resizes it, and Mute and Full mute on the left wrist during a call. What it does, why, the lines between helper and app, and what is not verified yet are in [OVERLAY-WINDOW](OVERLAY-WINDOW.md). In short:
 
-- Four more overlays, made after the ones above: `framecord.window`, `framecord.windowbar`, `framecord.corner`, `framecord.wrist`. The window shows the same Vulkan image as the tab.
+- Five more overlays, made after the ones above: `framecord.window`, `framecord.windowbar`, `framecord.corner`, `framecord.wrist`, and `framecord.frame`, by which tracked hands move the window. The window shows the same Vulkan image as the tab.
 - The laser takes the controllers from the game, so the helper computes itself where each hand points, and switches the laser on only while a hand rests on the window or on the wrist buttons.
 - The double press and the grab button are read from SteamVR's local web socket, or as SteamVR actions, whichever works.
 - The app keeps the window's state for a helper that has to be started again. Size, distance and the button are in `~/.config/frame-cord/overlay-window.conf`.

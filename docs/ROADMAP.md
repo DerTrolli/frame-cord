@@ -32,6 +32,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 19 | **What the first test of 0.27.0 found:** red stream, a preview nobody wants, two Frame Cords in SteamVR's bar, wrist buttons that move ([results](STATUS.md#0270-on-the-headset)) | 18 | | **In 0.27.1** (Dec 25). To confirm on the headset: colours by somebody who watches, one entry in the bar |
 | 20 | **Flame graphs: where RAM and CPU go, for every process** ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). Asked for by the owner on Dec 26 | | One recording on the headset, logged in: owner's go-ahead | Tools and page built, measured on ARM64 at the login page. The savings to build are chosen after the recording, which now comes from 21 |
 | 21 | **Detailed logging**: a switch that writes down what everything uses while the owner tests in a real call ([DETAILED-LOG](DETAILED-LOG.md)). Asked for by the owner on Dec 26 | | The owner: the [test round](DEVICE.md#test-round-for-0280) | **In 0.28.0** (Dec 26, patch 0053), tested here only. After the test: read the recording, answer to-do 11 to 16 in [PERFORMANCE](PERFORMANCE.md#ranked-to-do-list), then choose what to build |
+| 22 | **Moving the window with tracked hands**: a pinch on a frame around it. Asked for by the owner on Dec 26 | | Headset, worn, with hand tracking | Built, tested against the mock only. In Touch mode the window cannot be used before 16 |
 | 16 | Touch and Gaze select know the window and leave a locked one alone ([step 3](OVERLAY-WINDOW.md#step-3-touch-and-gaze-select-in-frame-hand-tests)) | 12 | The hand-tracking project | To do |
 | 12 | Window on the headset (steps 9 and 10 of the test round), then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 6 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
@@ -67,7 +68,8 @@ The owner decided on Dec 24: everything in one update, tested on the headset aft
 | 8 | When may sessions A and B run? | After the test round, from a session on the owner's PC. A first, nobody wears the headset. B needs one song |
 | 9 | Which Discord plan is the 1080p test for? | Today Nitro and Nitro Classic. Nitro Basic is left out: sources disagree whether it may stream 1080p |
 | 10 | Holding the window with a controller and pushing the hand away moves it 3 times as far as the hand, besides the stick. The owner decided on the stick only; the push is from us (found Dec 24) | Ask whether it bothers. For tracked hands it has to stay, they have no stick |
-| 11 | The window takes the laser, and with it the controllers from the game, also when it is outside the view, up to 8 m away (found Dec 24, from the code) | Only when it is in view. Try the window during a game first |
+| 11 | The window took the laser, and with it the controllers from the game, also when it is outside the view (found Dec 24, from the code) | **Done for games on Dec 26:** only calm hands, and only while the head looks there ([rule](OVERLAY-WINDOW.md#a-game-that-is-being-played)). Without a game it is as before |
+| 12 | May a locked window without Block input be clicked while a game runs? | Yes, by the strict rule, as decided on Dec 23. Never would be one constant (`LOCKED_IN_GAME`); then locking would be enough to be safe in every game, and Block input would only matter without one |
 
 ## Speed and load: research results
 

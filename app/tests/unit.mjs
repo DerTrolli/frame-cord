@@ -18,7 +18,7 @@ const req = createRequire(import.meta.url);
 function load(env = {}) {
     const keys = ["FRAME_CORD_FFMPEG", "FRAME_CORD_HWENC_INPUT", "FRAME_CORD_HWENC_CODEC", "FRAME_CORD_HWENC_SCALER",
         "FRAME_CORD_HWENC_WATCHDOG_MS", "FRAME_CORD_HWENC_STALL_MS", "FRAME_CORD_HWENC_HEALTHY_MS",
-        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_HWENC_CHECK_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
+        "FRAME_CORD_CAMERA_PROBE_MS", "FRAME_CORD_CAMERA_LET_GO_MS", "FRAME_CORD_HWENC_CHECK_MS", "FRAME_CORD_HWENC_VF", "FRAME_CORD_HWENC_EXTRA", "FRAME_CORD_HWENC", "FRAME_CORD_SETPRIV"];
     for (const k of keys) delete process.env[k];
     Object.assign(process.env, env);
     delete req.cache[bundlePath];
@@ -525,6 +525,196 @@ test("stall: the question to the camera gets none of Steam's library paths eithe
         if (before === undefined) delete process.env.LD_LIBRARY_PATH; else process.env.LD_LIBRARY_PATH = before;
     }
 });
+
+// ---- the camera is taken from the encoder -----------------------------------------------------
+/** What ffmpeg said on the headset when Chromium gave the camera back (Dec 26, 0.28.0); it exits with 0 then. */
+const LOST = `[video4linux2,v4l2 @ 0xb637be9631a0] The driver does not permit changing the time per frame
+[video4linux2,v4l2 @ 0xb637be9631a0] ioctl(VIDIOC_DQBUF): Invalid argument
+[in#0/video4linux2,v4l2 @ 0xb637bec08eb0] Error during demuxing: Invalid argument`;
+/**
+ * Go Live through the IPC handlers with an ffmpeg that loses the camera. plan says what each spawn does: "lost" (two
+ * pictures, then the message above), "early" (the message before any picture), "late" (the same after 1 s of pictures),
+ * "broken" (two pictures, then another error), "silent" (nothing at all), "ok" (pictures for good). t.preview(true): a
+ * process of ours has the camera open, and an ffmpeg that starts meanwhile loses the camera whatever the plan says.
+ */
+async function lostScenario(plan, script, env = {}) {
+    const dir = tmpdir(), sender = fakeSender(51), f = path.join(dir, "ffmpeg.sh"), preview = path.join(dir, "preview");
+    fs.writeFileSync(path.join(dir, "lost"), LOST + "\n");
+    fs.writeFileSync(path.join(dir, "right"), stripes(1280, 720));
+    fs.writeFileSync(f, `#!/bin/bash
+case "$*" in
+  *"-i pipe:0"*) cat > /dev/null; exec cat "${dir}/right";;  # the colour check
+  *"-f null"*) exit 0;;                                      # the camera delivers
+esac
+date +%s%3N >> "${dir}/times.log"
+echo "$*" >> "${dir}/spawns.log"
+plan=(${plan.join(" ")})
+mode=\${plan[$(($(wc -l < "${dir}/spawns.log") - 1))]:-ok}
+[ -e "${preview}" ] && mode=lost
+picture() { printf '\\x00\\x00\\x00\\x01\\x09\\xf0\\x00\\x00\\x00\\x01\\x65\\x88\\x84'; sleep 0.03; }
+case "$mode" in
+  lost) picture; picture;;
+  late) for i in {1..35}; do picture; done;;
+  broken) picture; picture; echo "Conversion failed!" >&2; exit 1;;
+  silent) exec sleep 60;;
+  ok) while true; do picture; done;;
+esac
+cat "${dir}/lost" >&2; exit 0
+`, { mode: 0o755 });
+    const c = load({ FRAME_CORD_FFMPEG: f, XDG_CURRENT_DESKTOP: "", FRAME_CORD_HWENC_WATCHDOG_MS: "1500",
+        FRAME_CORD_HWENC_STALL_MS: "1200", ...env });
+    c.enc.registerFrameEncoder();
+    // the preview's process, as /proc shows it
+    const mods = req("fs"), { readdirSync, readlinkSync } = mods;
+    const fds = "/proc/4999999/fd";
+    c.ownPids.push(4999999);
+    mods.readdirSync = (p, ...a) => (p === fds ? (fs.existsSync(preview) ? ["0", "31"] : ["0"]) : readdirSync(p, ...a));
+    mods.readlinkSync = (p, ...a) => (p === fds + "/0" ? "/dev/null" : p === fds + "/31" ? "/dev/video99" : readlinkSync(p, ...a));
+    const said = [], log = console.log;
+    console.log = (...a) => void said.push(a.join(" "));
+    const lines = name => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), "utf8").trim().split("\n") : []);
+    const of = (ch, take = 0) => sender.sent.filter(m => m.ch === ch && (ch !== IPC.AU || m.a[3] === take));
+    const t = {
+        c, sender, preview: on => (on ? fs.writeFileSync(preview, "") : fs.rmSync(preview, { force: true })),
+        start: (o = {}) => c.handlers.get(IPC.START)({ sender }, { width: 1280, height: 720, fps: 30, streamId: "s", ...o }),
+        stop: () => c.handlers.get(IPC.STOP)({ sender }, "s"),
+        spawns: () => lines("spawns.log"), times: () => lines("times.log").map(Number), ended: () => of(IPC.ENDED),
+        scalers: () => lines("spawns.log").map(l => (l.includes("scale_vulkan") ? "gpu" : "cpu")).join(),
+        said: what => said.filter(l => l.includes(what)).length,
+        flowing: async (what, take) => {
+            const before = of(IPC.AU, take).length;
+            await until(() => of(IPC.AU, take).length > before + 10, 8000, what);
+        }
+    };
+    try { await script(t); } finally {
+        c.enc.stop();
+        console.log = log;
+        Object.assign(mods, { readdirSync, readlinkSync });
+    }
+}
+test("lost camera: the first encoder stops with exit 0 after 2 pictures: a fresh one goes on at once, the page hears nothing", () =>
+    lostScenario(["lost", "ok"], async t => {
+        eq(await t.start(), true, "started");
+        await until(() => t.spawns().length === 2, 3000, "the fresh encoder");
+        await t.flowing("its pictures");
+        const [first, second] = t.times();
+        assert(second - first < 700, "no visible delay: " + (second - first) + " ms from start to start");
+        eq(t.spawns()[1], t.spawns()[0], "the same command again, the GPU keeps scaling");
+        await sleep(2500); // past the watchdog and a stall
+        eq([t.spawns().length, t.ended().length], [2, 0], "and it stays");
+        eq([t.said("the encoder lost the camera"), t.said("starting the encoder afresh")], [1, 1], "the log says so");
+    }));
+test("lost camera: one fresh try, then the page is told and takes the camera", () =>
+    lostScenario(["lost", "lost", "ok"], async t => {
+        await t.start();
+        await until(() => t.ended().length, 5000, "ENDED");
+        await sleep(800);
+        eq([t.spawns().length, t.ended().length], [2, 1], "two encoders, ended once");
+        eq(t.ended()[0].a[0], 0, "exit code");
+        assert(t.ended()[0].a[1].includes("VIDIOC_DQBUF"), "with ffmpeg's reason: " + t.ended()[0].a[1]);
+        eq(t.said("the encoder lost the camera again"), 1, "the log says that it was the second time");
+    }));
+test("lost camera: before the first picture too, and the GPU is not blamed for it", () =>
+    lostScenario(["early", "ok"], async t => {
+        await t.start();
+        await t.flowing("pictures");
+        eq([t.scalers(), t.ended().length], ["gpu,gpu", 0], "scalers");
+    }));
+test("lost camera: a GPU that gives no picture afterwards still makes way for the CPU, and it ends there", async () => {
+    await lostScenario(["early", "silent", "ok"], async t => {
+        await t.start();
+        await t.flowing("pictures");
+        eq([t.scalers(), t.ended().length], ["gpu,gpu,cpu", 0], "scalers");
+    });
+    await lostScenario(["early", "early", "early", "ok"], async t => {
+        await t.start();
+        await until(() => t.ended().length, 8000, "ENDED");
+        await sleep(500);
+        eq([t.scalers(), t.ended().length], ["gpu,gpu,cpu", 1], "no endless loop");
+    });
+});
+test("lost camera: after a while of healthy pictures it gets a fresh try again", () =>
+    lostScenario(["lost", "late", "ok"], async t => {
+        await t.start();
+        await until(() => t.spawns().length === 3, 8000, "the second fresh try");
+        await t.flowing("pictures");
+        eq(t.ended().length, 0, "not ended");
+    }, { FRAME_CORD_HWENC_HEALTHY_MS: "300" }));
+test("lost camera: an encoder that stops for another reason goes straight to the page, as before", () =>
+    lostScenario(["broken", "ok"], async t => {
+        await t.start();
+        await until(() => t.ended().length, 5000, "ENDED");
+        await sleep(500);
+        eq([t.spawns().length, t.ended()[0].a[0]], [1, 1], "no fresh try, its own exit code");
+    }));
+test("lost camera: while the quality changes, the new setting gets the fresh try and is not called failed", () =>
+    lostScenario(["ok", "early", "ok"], async t => {
+        await t.start();
+        await t.flowing("first setting");
+        eq(await t.start({ width: 640, height: 360, take: 1 }), true, "change");
+        await t.flowing("the new setting's pictures", 1);
+        const [, second, third] = t.spawns();
+        eq([third, t.ended().length], [second, 0], "the new setting twice, nothing reported");
+    }));
+test("preview: Go Live waits until our own page has let go of the camera, and no longer", () =>
+    lostScenario(["ok"], async t => {
+        t.preview(true);
+        const starting = t.start();
+        await sleep(400);
+        eq(t.spawns().length, 0, "no ffmpeg while the preview has the camera");
+        t.preview(false);
+        const at = Date.now();
+        eq(await starting, true, "started");
+        await until(() => t.spawns().length, 3000, "ffmpeg");
+        assert(t.times()[0] - at < 300, "right after it: " + (t.times()[0] - at) + " ms");
+        await t.flowing("pictures");
+        eq([t.spawns().length, t.ended().length], [1, 0], "one encoder is enough");
+        eq(t.said("for the page to let go of the camera"), 1, "the log says that it waited");
+        await t.start({ streamId: "t" });
+        eq(t.said("for the page to let go of the camera"), 1, "and nothing when it did not have to");
+    }));
+test("preview: a page that keeps the camera does not hold Go Live up for ever", () =>
+    lostScenario(["ok"], async t => {
+        t.preview(true);
+        const at = Date.now();
+        const starting = t.start();
+        await until(() => t.spawns().length, 3000, "ffmpeg all the same");
+        assert(Date.now() - at >= 500, "after the wait");
+        eq([await starting, t.said("the page still has the camera open")], [true, 1], "started, and the log says why");
+    }, { FRAME_CORD_CAMERA_LET_GO_MS: "500" }));
+test("preview: the fresh try waits for it too; a stop meanwhile, or a change, leaves nothing to start late", async () => {
+    const opened = async t => { // the preview opens while the stream runs, which ends the encoder
+        await t.start();
+        t.preview(true);
+        await until(() => t.said("the encoder lost the camera"), 3000, "lost");
+        await sleep(200);
+        eq(t.spawns().length, 1, "it waits");
+    };
+    await lostScenario(["lost", "ok"], async t => {
+        await opened(t);
+        t.preview(false);
+        await t.flowing("pictures");
+        eq([t.spawns().length, t.ended().length], [2, 0], "one fresh encoder");
+    });
+    await lostScenario(["lost", "ok"], async t => {
+        await opened(t);
+        await t.stop();
+        t.preview(false);
+        await sleep(400);
+        eq(t.spawns().length, 1, "stopped: nothing new");
+    });
+    await lostScenario(["lost", "ok"], async t => {
+        await opened(t);
+        const changing = t.start({ width: 640, height: 360, take: 1 });
+        t.preview(false);
+        eq(await changing, true, "changed");
+        await t.flowing("pictures of the change", 1);
+        await sleep(300);
+        eq(t.spawns().length, 2, "one encoder, the change's");
+        assert(t.spawns()[1].includes("w=640:h=360"), t.spawns()[1]);
+    });
+});
+
 test("the Vesktop version we show is the one we are built on", () => {
     const upstream = fs.readFileSync(new URL("../UPSTREAM", import.meta.url), "utf8");
     const shown = fs.readFileSync(path.join(src, "src/shared/vesktopVersion.ts"), "utf8");
@@ -1877,6 +2067,42 @@ test("worker: a placeholder is never sent to viewers, whether or not the swap is
     w.msg({ frameCordAu: AU(true, 1), key: true, id: "s" });
     const out = await w.run([sized(5, 288, 162), sized(5, 288, 162)]);
     eq(out.map(tagOf), [1], "swapped, and nothing when no unit is waiting");
+});
+
+// ---- backups of the settings (Downloads folder) --------------------------------------------
+test("backup: saved under a name of its day and minute, listed newest first, read back; nothing else can be read", async () => {
+    const c = load(), home = tmpdir(), folder = path.join(home, "Downloads"); // the folder is missing at first
+    Object.assign(c.paths, { home, downloads: home }); // Electron's answer without a user-dirs.dirs
+    c.registerFrameBackup(e => e.ok);
+    const ask = (what, arg, e = { ok: true }) => Promise.resolve().then(() => c.handlers.get("FC_BACKUP_" + what)(e, arg));
+    const refused = p => p.then(() => false, () => true);
+    eq(await ask("LIST"), [], "no folder");
+    const name = await ask("SAVE", '{"a":"\u00e4"}');
+    assert(/^frame-cord-backup-\d{4}-\d\d-\d\d-\d{4}\.json$/.test(name), "name: " + name);
+    eq(fs.readFileSync(path.join(folder, name), "utf8"), '{"a":"\u00e4"}', "written");
+    // what a browser or a person makes of a second file, one from a PC, and things that are no backup
+    const add = (n, seconds, text = "{}") => { fs.writeFileSync(path.join(folder, n), text); fs.utimesSync(path.join(folder, n), seconds, seconds); };
+    add("vencord-settings-backup-2026-11-02.json", 2000);
+    add("vencord-settings-backup-2026-11-02 (1).json", 3000);
+    add("holiday.json", 9000);
+    add("frame-cord-backup-2026.json.part", 9000);
+    add("frame-cord-backup-huge.json", 9000, Buffer.alloc(10 * 2 ** 20 + 1));
+    fs.mkdirSync(path.join(folder, "frame-cord-backup-folder.json"));
+    const list = await ask("LIST");
+    eq(list.map(f => f.name), [name, "vencord-settings-backup-2026-11-02 (1).json", "vencord-settings-backup-2026-11-02.json"], "list");
+    eq(list[1].time, 3000_000, "time in ms");
+    eq(await ask("READ", name), '{"a":"\u00e4"}', "read");
+    fs.writeFileSync(path.join(home, "secret.json"), "secret");
+    for (const bad of ["holiday.json", "../secret.json", "frame-cord-backup-/../../secret.json", "/etc/passwd", "", undefined, {}, [name]]) {
+        assert(await refused(ask("READ", bad)), "refused: " + JSON.stringify(bad));
+    }
+    for (const bad of [undefined, 3, {}, "x".repeat(10 * 2 ** 20 + 1)]) assert(await refused(ask("SAVE", bad)), "not saved: " + String(bad).slice(0, 20));
+    for (const what of ["SAVE", "LIST", "READ"]) assert(await refused(ask(what, name, { ok: false })), what + " only for the main window");
+    // a system with its own name for the folder
+    const other = load();
+    Object.assign(other.paths, { home, downloads: path.join(home, "T\u00e9l\u00e9chargements") });
+    other.registerFrameBackup(() => true);
+    eq(fs.existsSync(path.join(other.paths.downloads, await other.handlers.get("FC_BACKUP_SAVE")({}, "{}"))), true, "the system's own folder");
 });
 
 // ---- run ---------------------------------------------------------------------------------

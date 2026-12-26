@@ -95,6 +95,17 @@ What was found, and what 0.27.1 does about it:
 - **Two entries: likely** the helper's tab again. The app left it out only when it could tell that Steam had started it. After Restart now from 0.26.0 it could not, because the older launcher had not passed that on. 0.26.0 always had the tab and showed exactly two entries, so without it one should be left. Now there is never a tab while there is a flat window (patch 0051). The log of the run with two entries would prove it (`menu tab: on`). If it says `off`, the second entry has another cause and 0.27.1 does not remove it.
 - **Wrist buttons: fixed to the hand.** Nothing moves them. A place saved by 0.27.0 is ignored. Of the same kind, found in the code: until the grab button had been used once, holding the trigger near the window's edge carried the window away. Gone too.
 
+### 0.28.0 on the headset: the window during a game
+
+What the owner reported on Dec 26, playing Beat Saber.
+
+| What | Result | Cause |
+| --- | --- | --- |
+| Window open | The game pauses when a hand comes near the window and the corner mark appears | **From the code:** the mark only shows while our laser is on, and that takes the controllers from the game. 0.15 s of rest was enough for it. That the game pauses because of it is likely |
+| Window pinned, then locked, maybe with Block input | The game pauses now and then, and hits do not vibrate while the hand points at the window. No laser to be seen | **Likely:** the same laser, and SteamVR's own, because our panels took the mouse all the time. With Block input on neither explains it: **not known** |
+
+Changed after 0.28.0, tested with recorded play and against the mock, **not tried on a headset**: hands that play never get the laser, and without it nothing of ours takes the mouse ([rule and numbers](OVERLAY-WINDOW.md#a-game-that-is-being-played)). The recording can tell more: a pause or a hit without vibration while no `laser on` line is open, or while the last `window:` line says `locked, input blocked`, is not our laser.
+
 ### frame.25 on the headset
 
 What the owner reported on Dec 24:
@@ -129,6 +140,7 @@ The owner's wishes from it: 30 fps for everybody (a stored 60 stays today), reso
 | Rollback (`install.sh --rollback`) | Not verified on the device | Covered by installer tests. |
 | Welcome screen, installer with `--check`, `--version`, `--yes` | **Not seen on the headset** | Built and tested offline. [What to check](TESTING.md#what-only-the-device-can-check). |
 | SteamVR window and wrist buttons | **Used (Dec 24, 0.26.0 and 0.27.0), with faults** | Off until switched on in the settings. [Results](#0270-on-the-headset). During a game: not reported. |
+| Moving that window with tracked hands | **The owner found no gesture for it** (Dec 26, 0.28.0) | A fist was meant to do it, but nothing said so. Now a pinch on a frame around the window does it too ([how](OVERLAY-WINDOW.md#2-what-it-should-look-like)). Tested against the mock only. |
 | Fist-to-face mute, controller menu | Not built | `fc-input-probe` ships to decide the design. |
 | Quit fix of frame.24 | Not tried on the device | |
 
@@ -152,6 +164,8 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 11. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.
 12. **Up to 0.26.0, changing the quality of a running hardware stream does nothing** (from the code; the log of Dec 24 fits). 0.27.0 restarts the encoder. The owner changed the quality on 0.27.0, but it was not reported whether during a stream. To confirm.
 13. 1080p30: an unpadded 1080p hung ffmpeg on Dec 14. The padded one streamed on 0.27.0 (Dec 24, the owner: "smooth"). If it gives no picture on another headset, the stream starts at 720p after 10 s and says so.
-14. The SteamVR window: 0.26.0 had a laser that comes and goes and wrist buttons at the thumb ([details](#0260-on-the-headset)); 0.27.0 put the buttons in the right place, its laser was not reported on. The second Frame Cord in the bar was still there in 0.27.0, 0.27.1 should end it. Whether the laser gives the controllers back to a game, also after a crash of the helper, is tested against a mock only. Hence off by default and the start check.
+14. The SteamVR window: 0.26.0 had a laser that comes and goes and wrist buttons at the thumb ([details](#0260-on-the-headset)); 0.27.0 put the buttons in the right place, its laser was not reported on. The second Frame Cord in the bar was still there in 0.27.0, 0.27.1 should end it. In 0.28.0 the window took the controllers from Beat Saber ([details](#0280-on-the-headset-the-window-during-a-game)), changed since. Whether the laser gives the controllers back to a game, also after a crash of the helper, is tested against a mock only. Hence off by default and the start check.
 15. The keyboard of the tab in the SteamVR menu may type nothing up to 0.26.0 (from the comments in `openvr.h`, [details](ARCHITECTURE.md#phase-2-keyboard-call-bar-restart-same-opt-in)). Changed in 0.27.0, to confirm on the headset.
-16. Vencord's own Updater tab still tells people to install Vesktop. That text is Vencord's.
+16. **One settings section instead of Vencord's.** Up to 0.28.0 Discord's settings had a section "Vencord Settings" with Vencord's own Updater (which tells people to install Vesktop), Cloud and Backup & Restore, and Frame Cord last. The owner asked for one place on Dec 26. Changed in the version after 0.28.0 ([how](ARCHITECTURE.md#frame-cords-own-screens)), tested with Vencord's real files and a stand-in for Discord. **Not seen in the real Discord or on the headset.**
+17. Vencord updates itself only after Discord has loaded and logged in, from its own code in the page. If Discord changes so much that Vencord no longer gets there, a fixed Vencord does not arrive by itself; `~/.local/bin/frame-cord --repair` loads it again. From the code, never seen.
+18. "Relaunch Discord" on Vencord's page and the restart that Vencord offers after a plugin was switched do not go through our launcher (`src/main/utils/relaunch.ts`). The launcher sees a normal exit and ends, so a later crash is not caught. From the code, not tried on the headset. Our own Restart buttons go through the launcher.

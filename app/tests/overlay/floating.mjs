@@ -19,7 +19,7 @@ const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new
 const near = (a, b, d, m) => assert(Math.abs(a - b) <= d, `${m}: expected ${b} (+-${d}), got ${a}`);
 
 // The order in which the helper makes them, after the tab (4096), its thumbnail and the call bar (4098)
-const DASH = 4096, WIN = 4099, WBAR = 4100, CORNER = 4101, CHIP = 4102;
+const DASH = 4096, WIN = 4099, WBAR = 4100, CORNER = 4101, CHIP = 4102, FRAME = 4103;
 const LASER = /^LASER (on|off) (\S+)$/gm;
 
 // Nothing is left running when a test fails while it starts, or when this script is stopped
@@ -74,6 +74,18 @@ async function world(o = {}) {
     s.point = (hand, x, y) => s.aim(hand, s.at(WIN, x, y));
     s.rest = hand => s.event(`hand ${hand} ${s.hands[hand].join(" ")} ${s.hands[hand][0]} 0 -0.1`);
     s.button = (hand, x, w = 512) => s.aim(hand, s.at(WBAR, (x - w / 2) * 0.075 / 96, 0));  // x: pixels in the window's bar
+    /**
+     * Pushes the stick of a hand by y for ms, as the real one shows up: the web socket sends the change, SteamVR's laser
+     * (when it is that hand's, and on an overlay) a scroll event in every frame. every: ms between those, 0 for none.
+     */
+    s.stick = async (hand, y, ms, { said = true, every = 11 } = {}) => {
+        if (web && said) web.send(`${hand} /input/thumbstick/y ${y}`);
+        const t0 = performance.now();
+        for (let n = 0, t; (t = performance.now() - t0) < ms; await sleep(4))
+            for (; every && n * every <= t; n++) s.event(`stick 0 ${y / 5} ${hand}`);
+        if (web && said) web.send(`${hand} /input/thumbstick/y 0`);
+        await sleep(250);  // it comes to rest
+    };
     s.lit = async (on = true, key, ms = 2500) => waitFor(() => s.on(key) === on, ms, `laser ${on ? "on" : "off"} ${key ?? ""}\n` + s.out.slice(-1500));
     /** A click with the laser: rests there first, as people do. */
     s.click = async (hand = "right") => { s.event(`trigger ${hand} 1`); await sleep(80); s.event(`trigger ${hand} 0`); await sleep(80); };
@@ -104,7 +116,7 @@ test("start: its own overlays after the others, all plain mouse overlays, no las
     const s = await world();
     try {
         const m = s.mocklog();
-        for (const [h, key] of [[WIN, "window"], [WBAR, "windowbar"], [CORNER, "corner"], [CHIP, "wrist"]]) {
+        for (const [h, key] of [[WIN, "window"], [WBAR, "windowbar"], [CORNER, "corner"], [CHIP, "wrist"], [FRAME, "frame"]]) {
             assert(new RegExp(`^CreateOverlay key=framecord\\.${key} .* handle=${h}$`, "m").test(m), key + " created");
             assert(m.includes(`SetOverlayInputMethod handle=${h} method=1`), key + " takes the mouse");
             assert(m.includes(`SetOverlayFlag handle=${h} flag=32768 on=1`), key + " can be used with the menu open");
@@ -117,7 +129,7 @@ test("start: its own overlays after the others, all plain mouse overlays, no las
         eq(s.width(WIN), 1, "width");
         await waitFor(() => texCount(s.mocklog(), WIN) >= 1, 1000, "texture");
         assert(m.includes(`TEX handle=${WIN} n=1 1280x800`), "the page's image");
-        assert(s.shown(WBAR) && !s.shown(CORNER) && !s.shown(CHIP), "bar, but no corner and no wrist buttons");
+        assert(s.shown(WBAR) && !s.shown(CORNER) && !s.shown(CHIP) && !s.shown(FRAME), "bar, but no corner, no frame and no wrist buttons");
         const hello = s.msgs.find(x => x.t === "hello");
         eq([hello.v, hello.window, hello.wrist, hello.bar], [2, 1, 1, 1], "hello");
         await s.msg(x => x.t === "visible" && x.v === 1, "the app paints for the window");
@@ -342,6 +354,100 @@ test("grab and stick: forward pushes the window away, and the page does not scro
         s.event("menu 0"); s.point("right", 0, 0); await sleep(300);
         s.event("btn right grab 1"); await sleep(250); s.point("right", 0.6, 0); await sleep(400); s.event("btn right grab 0");
         assert(s.pose(WIN).p[0] - p[0] > 0.2, "with the menu elsewhere it can be moved");
+    } finally { await s.close(); }
+});
+
+// Ways in which SteamVR's laser, and with it the scroll events, stay away from a window that is held (Dec 26: "sometimes
+// doesn't work"). The grab button comes from the web socket in all of them, so the grab itself works.
+const HELD = {
+    "the laser is on it": async () => {},
+    "the laser is the other hand's": async (s, pull) => pull("right"),
+    "taken just beside its edge": async s => { s.point("left", 0.55, 0); await sleep(100); },
+    "another overlay is in front of it": async (s, pull, grip) => { grip(1); await sleep(250); s.event("menu 1"); }
+};
+for (const [name, before] of Object.entries(HELD))
+    test("the stick moves a held window, both ways and at the same speed: " + name, async () => {
+        const s = await world({ web: true });
+        const far = () => -s.pose(WIN).p[2];
+        try {
+            const grip = v => s.web.send(`left /input/grip/click ${v}`);
+            const pull = async hand => { for (const v of [1, 0]) { s.event(`trigger ${hand} ${v}`); await sleep(60); } };
+            s.point("left", 0.2, 0); await s.lit();
+            await pull("left");  // SteamVR's one laser goes to the hand that pulls the trigger
+            await before(s, pull, grip);
+            grip(1);
+            await waitFor(() => s.out.includes("held by the left hand (grab button, from the web socket)"), 2000, "held\n" + s.out);
+            await sleep(300);
+            const d0 = far();
+            await s.stick("left", 1, 500);
+            const d1 = far();
+            await s.stick("left", -1, 500);
+            const d2 = far();
+            grip(0); s.event("menu 0");
+            // e^(1.2 * 0.5 s) = 1.8 times as far along the laser, once, whatever comes by both ways
+            assert(d1 / d0 > 1.5 && d1 / d0 < 2.1, `away: ${d0} -> ${d1}`);
+            near(d2, d0, 0.25, "and back");
+            eq(s.msgs.filter(m => m.t === "scroll"), [], "the page does not scroll");
+            await waitFor(() => /window: the stick \(from the web socket\) was pushed for 1\.\d s: \d\.\d\d m away, \d\.\d\d m closer; /.test(s.out), 1000, "said\n" + s.out);
+            assert(/; (no|\d+) scroll events? came/.exec(s.out)[1] === "no" === (name !== "the laser is on it"), "how many scroll events\n" + s.out);
+        } finally { await s.close(); }
+    });
+
+test("the stick from scroll events alone: with a web socket that is deaf for it, and without one; as fast with few events as with many", async () => {
+    for (const [web, every] of [[true, 11], [false, 11], [false, 50]]) {
+        const s = await world({ web });
+        const far = () => -s.pose(WIN).p[2], how = `web ${web}, every ${every} ms`;
+        try {
+            const grip = v => web ? s.web.send(`left /input/grip/click ${v}`) : s.event(`btn left grab ${v}`);
+            if (web) s.web.send("left /input/thumbstick/y 0"), await sleep(1200);  // it has said something about it once
+            s.point("left", 0, 0); await s.lit();
+            for (const v of [1, 0]) { s.event(`trigger left ${v}`); await sleep(60); }
+            grip(1); await sleep(300);
+            const d0 = far();
+            await s.stick("left", 1, web ? 800 : 500, { said: false, every });
+            const d1 = far();
+            grip(0);
+            assert(d1 / d0 > 1.5 && d1 / d0 < 2.1, `${how}: ${d0} -> ${d1}`);
+            await waitFor(() => /window: the stick \(from SteamVR's scroll events\) was pushed for 0\.\d s: \d\.\d\d m away, 0\.00 m closer; \d+ scroll events came/.test(s.out), 1000, how + "\n" + s.out);
+        } finally { await s.close(); }
+    }
+});
+
+test("the stick at the end of the way: held there for longer than SteamVR needs to say nothing new, the log says that it is a limit", async () => {
+    const s = await world({ web: true });
+    try {
+        s.web.send("left /input/thumbstick/y 0");
+        s.point("left", 0, 0); await s.lit();
+        s.web.send("left /input/grip/click 1"); await sleep(300);
+        s.web.send("left /input/thumbstick/y 0.2");  // a small push: three tenths of the way, and nothing more is said
+        await waitFor(() => Math.hypot(...s.pose(WIN).p.map((v, i) => v - s.hands.left[i])) > 2.2, 6000, "it goes on\n" + s.out);
+        s.web.send("left /input/thumbstick/y 1"); await sleep(1500);
+        near(Math.hypot(...s.pose(WIN).p.map((v, i) => v - s.hands.left[i])), 4, 0.02, "4 m from the hand");
+        s.web.send("left /input/grip/click 0");
+        await waitFor(() => /window: the stick \(from the web socket\) was pushed for \d\.\d s: 2\.\d\d m away, 0\.00 m closer, \d\.\d s of it at a limit, 4\.0 m from the hand, still pushed at the end; no scroll events came/.test(s.out), 1000, "said\n" + s.out);
+        // and a grab without the stick says so, too
+        s.web.send("left /input/thumbstick/y 0"); await sleep(100);
+        s.web.send("left /input/grip/click 1"); await sleep(300); s.web.send("left /input/grip/click 0");
+        await waitFor(() => /window: the stick was not pushed; no scroll events came/.test(s.out), 1000, "not pushed\n" + s.out);
+    } finally { await s.close(); }
+});
+
+test("a controller that falls silent while its stick is pushed does not keep the window going", async () => {
+    const s = await world({ web: true });
+    const far = () => -s.pose(WIN).p[2];
+    try {
+        s.web.send("left /input/thumbstick/y 0");
+        s.point("left", 0, 0); await s.lit();
+        for (const v of [1, 0]) { s.event(`trigger left ${v}`); await sleep(60); }
+        s.web.send("left /input/grip/click 1"); await sleep(300);
+        s.web.send("left /input/thumbstick/y 0.2"); await sleep(100);
+        s.web.send("mute"); await sleep(1900);
+        const d = far();
+        assert(d > 1.5 && d < 2.5, "it went on for a moment: " + d);
+        await sleep(400);
+        near(far(), d, 0.001, "and stopped");
+        await s.stick("left", -1, 400);
+        assert(far() < d * 0.75, `scroll events count then: ${d} -> ${far()}`);
     } finally { await s.close(); }
 });
 
@@ -824,6 +930,119 @@ test("tracked hands: ring finger pinch twice for the window, a fist to move it",
         const b = JSON.parse(fs.readFileSync(path.join(s.dir, "frame-cord-overlay/bindings_fht_hand.json"), "utf8")).bindings["/actions/framecord"];
         assert(b.sources.some(q => q.path === "/user/hand/left/input/ring_pinch" && q.inputs.click.output === "/actions/framecord/in/show_left"), "default binding");
     } finally { await s.close(); }
+});
+
+// The owner, Dec 26: "in hand tracking mode there's no gesture for me to grab it". SteamVR sends a pinch of any hand to
+// the overlay under its laser, so this needs no name of a type or a button. silent, model 0: as with hands on the Frame
+test("tracked hands: a pinch on the frame around the window moves it, whatever type the hand is", async () => {
+    for (const type of ["fht_hand", "ft_pointer", "hand_of_tomorrow"]) {
+        const s = await world({ before: ["model 0", "silent 1", `type right ${type}`] });
+        try {
+            await sleep(100);
+            const before = s.pose(WIN).p;
+            s.point("right", -0.54, 0.05); await s.lit();  // straight there, 4 cm beside the picture
+            await waitFor(() => s.shown(FRAME), 1000, "the frame");
+            await waitFor(() => texCount(s.mocklog(), FRAME) === 2, 1000, "lit under the laser");
+            near(s.width(FRAME), 1.16, 0.001, "around the window");
+            s.pose(FRAME).p.forEach((v, i) => near(v, before[i] - s.pose(WIN).z[i] * 0.008, 0.001, "behind it"));
+            await s.click();
+            eq(s.pose(WIN).p, before, "a short pinch does not nudge it");
+            s.event("trigger right 1"); await sleep(250);
+            s.aim("right", s.at(WIN, 0.1, 0.25)); await sleep(900);
+            assert(s.on() && s.shown(FRAME) && !s.shown(CORNER), "laser and frame stay while it is held, the corner mark does not");
+            s.event("trigger right 0"); await sleep(150);
+            const p = s.pose(WIN).p;
+            assert(p[0] - before[0] > 0.4 && p[1] - before[1] > 0.1, `${type}: moved: ${before} -> ${p}\n` + s.out);
+            assert(/window: held by the right hand \(pinch on the frame\)/.test(s.out) && /window: let go after \d+\.\d s: the trigger was let go/.test(s.out), "in the log\n" + s.out);
+            s.point("right", -0.2, 0); await sleep(400);
+            eq(s.pose(WIN).p, p, "stays where it was put");
+            eq(s.msgs.filter(m => m.k === "down" || m.k === "up"), [], "no click for the page");
+            s.rest("right"); await s.lit(false);
+            assert(!s.shown(FRAME), "the frame goes with the laser");
+        } finally { await s.close(); }
+    }
+});
+
+test("tracked hands: a pinch in the picture never moves the window, also at its edge; a corner still resizes, a fist still moves; no frame when locked", async () => {
+    const s = await world({ before: ["type right fht_hand"] });
+    try {
+        const p = s.pose(WIN).p;
+        s.point("right", 0.49, 0); await s.lit(); await sleep(150);
+        s.event("trigger right 1"); await sleep(400);
+        s.aim("right", s.at(WIN, 0.56, 0.1)); await sleep(500);  // pulled out onto the frame
+        s.event("trigger right 0");
+        await s.msg(m => m.k === "up", "its release");
+        eq(s.pose(WIN).p, p, "the window stays");
+        eq(s.msgs.filter(m => m.k === "down" || m.k === "up").length, 2, "one press, one release, both for the page");
+        s.point("right", 0.515, -0.327); await sleep(200);
+        s.event("trigger right 1"); await sleep(150); s.aim("right", s.at(WIN, 0.7, -0.44)); await sleep(400); s.event("trigger right 0"); await sleep(100);
+        assert(s.width(WIN) > 1.1, "resized: " + s.width(WIN));
+        near(s.width(FRAME), s.width(WIN) * 1.16, 0.02, "the frame goes with it");
+        const x = s.pose(WIN).p[0];
+        s.point("right", 0, 0); await sleep(200);
+        s.event("btn right grab 1"); await sleep(250);
+        assert(!s.shown(FRAME), "a fist holds it: no frame");
+        s.aim("right", s.at(WIN, 0.4, 0)); await sleep(600); s.event("btn right grab 0"); await sleep(150);
+        assert(s.pose(WIN).p[0] - x > 0.25, "fist");
+        s.rest("right"); await s.lit(false);
+        await s.clickBar(PIN); await s.look("open, pinned");
+        await s.show(); await s.look("locked");
+        s.point("right", 0, 0); await s.lit();
+        const q = s.pose(WIN).p;
+        s.point("right", -s.width(WIN) / 2 - 0.05, 0); await sleep(200);
+        s.event("trigger right 1"); await sleep(250); s.point("right", 0.3, 0); await sleep(400); s.event("trigger right 0");
+        assert(!s.shown(FRAME), "locked: no frame");
+        eq(s.pose(WIN).p, q, "locked: it stays");
+    } finally { await s.close(); }
+});
+
+test("a controller gets no frame: beside the window there is no laser for it, and its trigger moves nothing", async () => {
+    const s = await world();
+    try {
+        const p = s.pose(WIN).p;
+        s.point("right", -0.55, 0); await sleep(700);
+        eq(s.laser(), [], "no laser beside the picture");
+        s.point("right", -0.45, 0); await s.lit(); await sleep(150);
+        s.point("right", -0.55, 0); await sleep(150);
+        assert(s.on(), "it stays on this near");
+        s.event("trigger right 1"); await sleep(250); s.point("right", 0.2, 0); await sleep(400); s.event("trigger right 0"); await sleep(100);
+        eq(s.pose(WIN).p, p, "not moved");
+        assert(!s.mocklog().includes(`ShowOverlay handle=${FRAME}`), "the frame was never there");
+    } finally { await s.close(); }
+});
+
+test("a pinch on the frame whose release gets lost: the web socket ends it, or the next pinch, or the hand going away", async () => {
+    const take = async s => {
+        s.point("right", 0.54, 0); await s.lit(); await sleep(150);
+        s.event("trigger right 1"); await sleep(300);
+        assert(/held by the right hand \(pinch on the frame\)/.test(s.out), "held\n" + s.out);
+    };
+    const free = async (s, what) => {
+        const x = s.pose(WIN).p[0];
+        s.point("right", 0.2, 0); await sleep(500);
+        near(s.pose(WIN).p[0], x, 0.001, what);
+    };
+    const s = await world({ web: true, before: ["type right fht_hand"] });
+    try {
+        s.point("right", 0.54, 0); await s.lit();
+        s.web.send("right /input/index_pinch/click 1"); await take(s);
+        s.web.send("right /input/index_pinch/click 0");
+        await waitFor(() => /let go after \d+\.\d s: the release got lost/.test(s.out), 2000, "web socket\n" + s.out);
+        await free(s, "web socket");
+    } finally { await s.close(); }
+    const n = await world({ before: ["type right hand_of_tomorrow"] });
+    try {
+        await take(n);
+        n.event("trigger right 1"); await sleep(80); n.event("trigger right 0");
+        await waitFor(() => /let go after \d+\.\d s: the trigger was let go/.test(n.out), 1000, "next pinch\n" + n.out);
+        await free(n, "next pinch");
+        n.event("trigger right 1"); await sleep(50); n.event("trigger right 0");
+        n.rest("right"); await n.lit(false);
+        await take(n);
+        n.event("hand right lost");
+        await waitFor(() => /let go after \d+\.\d s: the hand was lost/.test(n.out), 2500, "hand lost\n" + n.out);
+        await n.lit(false);
+    } finally { await n.close(); }
 });
 
 test("settings: size, distance and the button come from the file; another button works", async () => {
@@ -1486,6 +1705,152 @@ test("--no-tab with the window closed at the start: it has a picture and shows w
         s.send({ t: "window", do: "show" });
         await waitFor(() => s.shown(win), 2000, "shown\n" + s.out);
         assert(!/SetOverlayTexture failed/.test(s.out), s.out);
+    } finally { await s.close(); }
+});
+
+// ---- while a game runs: it keeps the controllers for as long as it is played --------------------------------------
+
+const OURS = [WIN, WBAR, CORNER, CHIP];
+/** Which of our overlays take the mouse, as SteamVR was told last. */
+const takers = s => OURS.filter(h => [...s.mocklog().matchAll(new RegExp(`^SetOverlayInputMethod handle=${h} method=(\\d)$`, "gm"))].at(-1)[1] === "1");
+/** The same all the time from a place in the log on: whether one was shown and took the mouse with no laser of ours on. */
+const exposed = (s, from) => {
+    const shown = new Set(), mouse = new Set(), lit = new Set();
+    const set = (to, h, on) => (on ? to.add(h) : to.delete(h));
+    let at = 0;
+    for (const l of s.mocklog().split("\n")) {
+        let m;
+        if ((m = /^(Show|Hide)Overlay handle=(\d+)$/.exec(l))) set(shown, +m[2], m[1] === "Show");
+        else if ((m = /^SetOverlayInputMethod handle=(\d+) method=(\d)$/.exec(l))) set(mouse, +m[1], m[2] === "1");
+        else if ((m = /^LASER (on|off) (\S+)$/.exec(l))) set(lit, m[2], m[1] === "on");
+        at += l.length + 1;
+        const h = at > from && !lit.size && OURS.find(o => shown.has(o) && mouse.has(o));
+        if (h) return `${h} takes the mouse after "${l}"`;
+    }
+    return null;
+};
+const game = async (s, on) => {
+    s.event("scene " + (on ? 1234 : 0));
+    await waitFor(() => s.out.includes("game: running") && [...s.out.matchAll(/game: (\w+)$/gm)].at(-1)[1] === (on ? "running" : "none"), 2000, "game " + on + "\n" + s.out);
+    await waitFor(() => takers(s).length === (on ? 0 : 4), 1000, "the mouse, game " + on);
+};
+/** Both sabres (or one) up and down, about 900 degrees per second in the middle of a swing. */
+const swing = async (s, ms, hands = ["left", "right"]) => {
+    for (const t0 = Date.now(); Date.now() - t0 < ms; await sleep(12)) {
+        const a = 1.2 * Math.sin((Date.now() - t0) / 77);
+        for (const h of hands) s.aim(h, [s.hands[h][0], s.hands[h][1] + Math.sin(a), s.hands[h][2] - Math.cos(a)]);
+    }
+};
+/** Where a hand points that hangs down: not behind itself like rest(), or the way up from there would turn it over. */
+const down = (s, hand) => [s.hands[hand][0], 0, -0.5];
+/** A hand that turns there in no hurry, from where it hangs or from a place before. */
+const reach = async (s, hand, to, from = down(s, hand)) => {
+    for (let i = 1; i <= 50; i++) { s.aim(hand, to.map((v, k) => from[k] + (v - from[k]) * i / 50)); await sleep(16); }
+};
+const calm = async s => { s.aim("left", down(s, "left")), s.aim("right", down(s, "right")); await sleep(4300); };
+
+test("a game that is played keeps the controllers: no laser for sabres that swing and stop at the window, and nothing of ours takes the mouse", async () => {
+    const s = await world();
+    try {
+        await game(s, true);
+        const from = s.mocklog().length;
+        for (const [x, y, hands] of [[0, 0, ["left", "right"]], [0.2, 0.1, ["right"]], [0.52, 0.33, ["left"]]]) {
+            await swing(s, 700, hands);
+            s.point("right", x, y), s.point("left", -x, y);
+            await sleep(1500);
+        }
+        eq(s.laser(), [], "no laser\n" + s.out);
+        eq(exposed(s, from), null, "seen by SteamVR");
+        assert(/no laser: the \w+ hand points at the window, but a game runs and the hands moved fast a moment ago/.test(s.out), "the log says why\n" + s.out);
+        // the wearer wants the window: calm hands, and one of them rests on the picture. What lies around it is not enough.
+        await calm(s);
+        await reach(s, "right", s.at(WIN, 0.52, 0.33));
+        await sleep(1000);
+        eq(s.laser(), [], "a corner alone");
+        await reach(s, "right", s.at(WIN, 0.1, 0.05), s.at(WIN, 0.52, 0.33));
+        await s.lit();
+        eq(takers(s), OURS, "takes the mouse with the laser on");
+        assert(s.mocklog().lastIndexOf(`SetOverlayInputMethod handle=${WIN} method=1`) < s.mocklog().lastIndexOf("LASER on"), "before the laser");
+        await sleep(80);
+        await s.click();
+        assert(s.msgs.some(m => m.k === "down") && s.msgs.some(m => m.k === "up"), "clicks reach the page");
+        s.button("right", PIN); await sleep(150);  // now the bar can be reached
+        await s.click();
+        await s.look("open, pinned");
+        s.point("right", 0, 0); await sleep(200);
+        assert(s.on(), "still on");
+        // it goes on: the controllers are the game's again at once, although a hand still points at the window
+        await swing(s, 500, ["left"]);
+        eq(s.laser(), ["on", "off"], "off");
+        assert(/laser off after \d+\.\d s: a game runs and the hands move fast/.test(s.out), "why\n" + s.out);
+        await sleep(600);
+        eq(s.laser(), ["on", "off"], "and stays off");
+        eq(exposed(s, from), null, "seen by SteamVR, to the end");
+        await game(s, false);
+        await s.lit();
+    } finally { await s.close(); }
+});
+
+test("a game and the Steam menu, and a locked window: with the menu open it is used as always; locked it waits for calm hands, with Block input it never takes any", async () => {
+    const s = await world();
+    try {
+        await s.clickBar(PIN);
+        await s.look("open, pinned");
+        s.rest("right"); await s.lit(false);
+        await s.show();
+        await s.look("locked");
+        await game(s, true);
+        const from = s.mocklog().length;
+        await swing(s, 600);
+        s.point("right", 0, 0); await sleep(900);
+        eq(s.laser(), ["on", "off"], "locked, right after a swing");
+        eq(exposed(s, from), null, "seen by SteamVR");
+        s.event("shown");
+        await s.lit();
+        eq(takers(s), OURS, "with the menu open");
+        assert(/game: running, the Steam menu is open/.test(s.out), "logged\n" + s.out);
+        s.event("hidden");
+        await s.lit(false);
+        await waitFor(() => takers(s).length === 0, 1000, "the menu closed: the game's again");
+        await calm(s);
+        await reach(s, "right", s.at(WIN, 0, 0));
+        await s.lit();
+        s.rest("right"); await s.lit(false);
+        await s.show(); await s.look("open, pinned", "unlocked");
+        await calm(s);
+        await reach(s, "right", s.at(WIN, 0, 0)); await s.lit();
+        s.button("right", BLOCK); await sleep(150); await s.click();
+        await s.look("open, pinned, will block input");
+        await s.show(); await s.look("locked, input blocked");
+        await s.lit(false);
+        const n = s.laser().length;
+        await calm(s);
+        await reach(s, "right", s.at(WIN, 0, 0)); await sleep(1200);
+        s.event("shown"); await sleep(400);
+        eq([s.laser().length, takers(s).includes(WIN)], [n, false], "Block input: nothing, also with the menu open");
+    } finally { await s.close(); }
+});
+
+test("wrist buttons in a game: no laser and no mouse while it is played; calm hands can press them", async () => {
+    const s = await world({ call: true, args: ["--window-hidden"], closed: true });
+    try {
+        await game(s, true);
+        const from = s.mocklog().length;
+        s.event("wrist left -0.05 1.5 -0.4");
+        await waitFor(() => s.shown(CHIP), 2000, "shown\n" + s.out);
+        await swing(s, 600, ["right"]);
+        const mute = () => { const p = s.pose(CHIP); return p.p.map((v, i) => v + p.x[i] * -0.025); };
+        s.aim("right", mute()); await sleep(1500);
+        eq(s.laser("framecord.wrist"), [], "after a swing\n" + s.out);
+        eq(exposed(s, from), null, "seen by SteamVR");
+        s.aim("right", down(s, "right")); await sleep(4300);
+        await reach(s, "right", mute());
+        await s.lit(true, "framecord.wrist");
+        await sleep(80); await s.click();
+        await s.msg(x => x.t === "bar_click" && x.id === "mute", "mute\n" + s.out);
+        s.rest("right"); await s.lit(false, "framecord.wrist");
+        await sleep(60);
+        eq(takers(s), [], "nothing takes the mouse afterwards");
     } finally { await s.close(); }
 });
 

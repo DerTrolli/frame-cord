@@ -4,8 +4,11 @@
 // SteamVR's local web socket (websocket.hpp) and SteamVR actions. Button takes whichever answers, web socket first.
 // Why: docs/OVERLAY-WINDOW.md, findings B, C and G.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace btn {
@@ -13,22 +16,22 @@ namespace btn {
 enum { SHOW, GRAB, TRIGGER, COUNT };
 inline const char *const SIDE[2] = {"left", "right"};
 
-// SteamVR's names per controller type; empty: not there. "show" is on the left hand only. The first four are the same
-// as MAPS in app/vr-probe/src/game-probe.cpp and INPUTS in tools/game-probe.py. ft_pointer is the pointer of our Touch
-// and Gaze select: it aims, but its buttons are not known here, so it gets none.
+// SteamVR's names per controller type; empty: not there. "show" is on the left hand only. The buttons of the first four
+// are the same as MAPS in app/vr-probe/src/game-probe.cpp and INPUTS in tools/game-probe.py. ft_pointer is the 3D mouse
+// of the Frametop desktop: it aims and clicks, but has no button for the first two. A tracked hand has no stick.
 struct Map {
-    const char *type, *show_left, *grab, *trigger;
+    const char *type, *show_left, *grab, *trigger, *stick;
 };
 inline const Map MAPS[] = {
-    {"frame_controller", "dpad_down", "grip", "trigger"},
-    {"fht_hand", "ring_pinch", "grip", "index_pinch"},
-    {"knuckles", "a", "grip", "trigger"},
-    {"oculus_touch", "x", "grip", "trigger"},
-    {"ft_pointer", "", "", ""},
+    {"frame_controller", "dpad_down", "grip", "trigger", "thumbstick"},
+    {"fht_hand", "ring_pinch", "grip", "index_pinch", ""},
+    {"knuckles", "a", "grip", "trigger", "thumbstick"},
+    {"oculus_touch", "x", "grip", "trigger", "joystick"},
+    {"ft_pointer", "", "", "", ""},
 };
-// A controller is one rigid thing: where it points follows from where it is. The "tip" of a tracked hand or of the Touch
-// and Gaze pointer is moved by gaze or touch.
-inline bool rigid(const std::string &type) { return type != "fht_hand" && type != "ft_pointer"; }
+// A controller is one rigid thing: where it points follows from where it is. The "tip" of a tracked hand moves with its
+// fingers, or with gaze and touch. A type that is not known here counts as a hand: the Frame's controllers are known.
+inline bool rigid(const std::string &type) { return type == "frame_controller" || type == "knuckles" || type == "oculus_touch"; }
 
 // SteamVR's name of button b on that hand. show: what the owner chose for the Frame's own controller.
 inline std::string input_name(const std::string &type, int side, int b, const std::string &show) {
@@ -37,6 +40,13 @@ inline std::string input_name(const std::string &type, int side, int b, const st
             if (b == SHOW) return side ? "" : type == "frame_controller" ? show : m.show_left;
             return b == GRAB ? m.grab : m.trigger;
         }
+    return "";
+}
+
+// SteamVR's name of the stick, or "": its place along "forward" is the component /input/NAME/y, from -1 (back) to 1.
+inline std::string stick_name(const std::string &type) {
+    for (const Map &m : MAPS)
+        if (type == m.type) return m.stick;
     return "";
 }
 
@@ -68,6 +78,41 @@ struct Button {
         if (from == WEB) from = NONE;
     }
     bool down() const { return from == ACTION ? act : web; }
+};
+
+// The stick of the hand that holds the window, from two sources as well. SteamVR's laser turns a stick into scroll events
+// for the overlay it is on. There is one laser for both hands, and it can be beside the window or on something in front of
+// it: then they stay away, and the stick did nothing. The web socket knows the stick all the time, so it comes first. Only
+// one of them counts at a time: both together would move the window twice as fast.
+struct Stick {
+    static constexpr float REST = 0.15f;   // a stick at rest is never exactly 0
+    static constexpr float LEAST = 0.3f;   // however little it is pushed, it moves the window this fast (1: all the way)
+    static constexpr float STEPS = 10;     // SteamVR's scroll steps to deflection; not measured
+    static constexpr double LATE = 0.3;    // scroll events for this long and not a word from the web socket: it is deaf for the stick
+    static constexpr double GAP = 0.06;    // a scroll event stands for the time since the last one, up to this
+    struct Web {
+        float y = 0;
+        double at = -1;  // when the web socket last said something about it, forward or sideways; below 0: it does not know it
+    };
+    enum From { NONE, WEB, SCROLL };
+    From from = NONE;      // what the last push came from
+    int events = 0;        // scroll events so far
+    float steps = 0;       // the ones since the last loop
+    double first = -1, last = -1;
+    void scroll(float dy) { steps += dy, events++; }
+    // Once per loop. How far it is pushed, 0 at rest. dt: the time since the last loop; becomes the time this push stands for.
+    float update(const Web &web, float &dt, double t) {
+        const float s = std::exchange(steps, 0.0f);
+        const double before = last;
+        if (s != 0) first = first < 0 ? t : first, last = t;
+        const bool pushed = web.at >= 0 && std::fabs(web.y) > REST;
+        const bool deaf = !pushed && first >= 0 && web.at < first - LATE && t - first > LATE;
+        if (web.at >= 0 && !deaf) return pushed ? from = WEB, how_far(web.y) : 0;
+        if (s == 0) return 0;
+        if (before >= 0) dt = (float)std::min(t - before, GAP);
+        return from = SCROLL, how_far(s * STEPS);
+    }
+    static float how_far(float y) { return std::copysign(std::clamp(std::fabs(y), LEAST, 1.0f), y); }
 };
 
 inline bool write_file(const std::string &path, const std::string &text) {

@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:01:12 +0000
+Subject: [PATCH] Frame Cord: the settings say how a tracked hand moves the
+ window
+
+---
+ src/renderer/components/settings/FrameWindow.tsx | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/renderer/components/settings/FrameWindow.tsx b/src/renderer/components/settings/FrameWindow.tsx
+index 9b96dbc..4a468cc 100644
+--- a/src/renderer/components/settings/FrameWindow.tsx
++++ b/src/renderer/components/settings/FrameWindow.tsx
+@@ -59,8 +59,11 @@ export const FrameWindowSection: SettingsComponent = ({ settings }) => {
+                 Point at it: the trigger clicks, holding grab moves it, pulling a corner with the trigger resizes it.
+             </Text>
+             <Text size="sm">
+-                Left D-pad down twice hides or shows it. When it is pinned, the same locks and unlocks it. With tracked
+-                hands, touch left thumb and ring finger twice.
++                Left D-pad down twice hides or shows it. When it is pinned, the same locks and unlocks it.
++            </Text>
++            <Text size="sm">
++                With tracked hands, pinch to click. To move it, hold a pinch on the frame around it, or a fist. For the
++                D-pad, touch left thumb and ring finger twice.
+             </Text>
+             {status?.running && !status.trouble && (
+                 <>
