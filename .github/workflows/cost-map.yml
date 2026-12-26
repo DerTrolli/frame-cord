@@ -20,6 +20,8 @@ jobs:
             args: --rounds 4 --only "network inside the main process,GPU work inside the main process"
           - name: javascript
             args: --rounds 4 --only "small young heap (2 MB),small young heap (4 MB),V8 optimizes for size"
+          - name: text
+            args: --rounds 4 --only "script text packed,loaded files not kept,script text packed and loaded files not kept"
           - name: clean-up
             args: --rounds 4 --only "60 s later,60 s after a clean-up signal"
           - name: graphics

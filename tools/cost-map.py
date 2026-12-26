@@ -670,7 +670,7 @@ def record(o):
             continue
         out.append({"kind": kind, "title": title, "threads": len(end[p]), "woken": woken, "gpu": gpu[p],
                     **{k: m[k] for k in ("pss", "uss", "rss", "swap", "droppable", "anon")}, "named": named,
-                    "areas": {n: [round(v / 1024) for v in x] for n, x in (d or {}).items() if x[0] >= MB and re.fullmatch(r"\w+(/allocated_objects|/partitions(/\w+)?)?", n)},
+                    "areas": {n: [round(v / 1024) for v in x] for n, x in (d or {}).items() if x[0] >= MB and re.fullmatch(r"\w+(/allocated_objects|/partitions(/\w+)?)?|web_cache/.*", n)},
                     "ram": mt.out(title, max(48, mt.total() / 700)), "cpu": ct.out(title, max(0.02, ct.total() / 700))})
     heap = heap_by_script(dt, 30) if o.heap else None
     mem = {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+) kB", read("/proc/meminfo"), re.M)}

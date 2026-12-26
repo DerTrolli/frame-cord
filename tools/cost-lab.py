@@ -27,6 +27,11 @@ VARIANTS = {
     "V8 optimizes for size": (["--js-flags=--optimize-for-size"], {}),
     "low-end device mode": (["--enable-low-end-device-mode"], {}),
     "one raster thread": (["--num-raster-threads=1"], {}),
+    # Chromium packs the text of scripts only while a page is in the background, which ours never is (blink features.cc)
+    "script text packed": (["--disable-features=LessAggressiveParkableString"], {}),
+    # Up to 15 MB of loaded files are kept for five minutes, for a next page that Discord hardly ever loads
+    "loaded files not kept": (["--disable-features=MemoryCacheStrongReference"], {}),
+    "script text packed and loaded files not kept": (["--disable-features=LessAggressiveParkableString,MemoryCacheStrongReference"], {}),
     "60 s later": ([], {}, None, 60),  # RAM falls by itself after a start, so the signal needs runs that wait as long
     "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60, "60 s later"),
     "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
