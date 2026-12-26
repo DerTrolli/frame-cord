@@ -15,7 +15,11 @@ cm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cm)
 
 CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
-# name: (switches, environment, a message to Chromium after --settle or None, seconds to wait after it, the variant to count against)
+# The script elements of the page have done their work, but each one keeps its file and V8's code cache for it in memory
+LET_GO = "document.querySelectorAll('script[src]').forEach(s => s.remove())"
+PACKED = ["--disable-features=LessAggressiveParkableString"]
+# name: (switches, environment, after --settle: a message to Chromium, JavaScript for the page or None, seconds to wait after it,
+# the variant to count against)
 VARIANTS = {
     "as it is": ([], {}),
     "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
@@ -29,7 +33,9 @@ VARIANTS = {
     "one raster thread": (["--num-raster-threads=1"], {}),
     "60 s later": ([], {}, None, 60),  # RAM falls by itself after a start, so what needs a minute has a partner that waits as long
     # Chromium packs the text of scripts, but only in a page in the background, which ours never is, and 60 s after its start
-    "script text packed": (["--disable-features=LessAggressiveParkableString"], {}, None, 60, "60 s later"),
+    "script text packed": (PACKED, {}, None, 60, "60 s later"),
+    "used script files let go": ([], {}, LET_GO, 60, "60 s later"),
+    "script text packed and used files let go": (PACKED, {}, LET_GO, 60, "60 s later"),
     # Up to 15 MB of loaded files are kept for five minutes, for a next page that Discord hardly ever loads
     "loaded files not kept": (["--disable-features=MemoryCacheStrongReference"], {}, None, 60, "60 s later"),
     "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60, "60 s later"),
@@ -141,7 +147,9 @@ def lab(o, exe, out, work, names):
                 dt = app.ready()
                 time.sleep(o.settle)
                 message, wait, against = (*VARIANTS[name][2:], None, 0, None)[:3] if len(VARIANTS[name]) > 2 else (None, 0, None)
-                if message:
+                if isinstance(message, str):
+                    dt("Runtime.evaluate", cm.attach(dt), expression=message)
+                elif message:
                     dt(message[0], **message[1])
                 time.sleep(wait)
                 m = measure(dt, o.secs)
