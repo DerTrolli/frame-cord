@@ -17,6 +17,7 @@ cost_map = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cost_map)
 
 SETTLE = 20  # seconds after a change that count for neither side, at the usual speed
+LONGEST = 60  # seconds: a closer look that took longer was waiting for an answer that never came
 TITLES = {"main": "Main process", "page": "Renderer", "window": "Another page", "gpu": "GPU process", "network": "Network service", "audio": "Audio service",
           "capture": "Video capture service", "zygote": "Zygote", "launcher": "Launcher (bash)", "ffmpeg": "ffmpeg (Go Live)", "helper": "SteamVR helper (fc-overlay)",
           "camera": "SteamVR's camera feed", "tracing": "Chromium's memory list (started by this recording)"}
@@ -51,7 +52,16 @@ def lines(run):
             out.append(json.loads(l))
         except ValueError:
             pass  # the last line of an app that was killed
-    return sorted(out, key=lambda r: r["t"])
+    return ended(sorted(out, key=lambda r: r["t"]))
+
+
+def ended(log):
+    """In 0.28.0 the last part of a closer look never got its answer on Discord's real page, so the look "ended" with the
+    app, minutes later. It was over when it wrote its last file: what came after counts like everything else."""
+    for r in [r for r in log if r["k"] == "event" and r.get("what") == "look ends" and r.get("ms", 0) > LONGEST * 1000]:
+        begun = r["t"] - r["ms"] / 1000
+        r["t"] = max((x["t"] for x in log if x["k"] == "look" and begun < x["t"] < r["t"]), default=r["t"])
+    return sorted(log, key=lambda r: r["t"])
 
 
 def settle(log):
@@ -62,6 +72,7 @@ def situations(log):
     """[(from, to, name)]: what went on; "hidden" is Discord's page out of sight. The time around a change and that of a
     closer look are left out."""
     now, since, spans, looking = {"call": False, "stream": False, "window": False, "hidden": False}, 0.0, [], None
+    sent = encoded = False  # a stream in software shows in the call's figures, one with the hardware encoder in the encoder's
     after = settle(log)
     name = lambda: "+".join(k for k, v in now.items() if v) or "quiet"
 
@@ -75,12 +86,13 @@ def situations(log):
         if r["k"] == "event" and r.get("what") == "call":
             new["call"] = bool(r.get("inCall"))
         elif r["k"] == "rtc":
-            new["stream"] = bool(r.get("sending"))
+            # 0.28.0 said no while nobody watched
+            sent = bool(r.get("sending")) or any(s.get("way") == "out" and s.get("kind") == "video" and (s.get("fps") or 0) > 0 for s in r.get("streams", []))
         elif r["k"] == "page":
             new["hidden"] = not r.get("visible", True)
         elif r["k"] == "main":
             new["window"] = bool((r.get("window") or {}).get("visible"))
-            new["stream"] = new["stream"] or bool((r.get("encoder") or {}).get("running"))
+            encoded = bool((r.get("encoder") or {}).get("running"))
         elif r["k"] == "event" and r.get("what") == "look begins":
             cut(r["t"], 0)
             looking = r["t"]
@@ -88,6 +100,7 @@ def situations(log):
             cut(r["t"] - r["seconds"], r["seconds"] + after)
         elif r["k"] == "event" and r.get("what") == "look ends" and looking is not None:
             since, looking = max(since, r["t"] + after / 10), None
+        new["stream"] = sent or encoded
         if new != now:
             if looking is None:
                 cut(r["t"], after)
