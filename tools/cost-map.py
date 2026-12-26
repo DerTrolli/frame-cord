@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Where does Frame Cord's RAM and CPU go? Records one flame graph per process, for both.
 
-  cost-map.py record [--port 9333] [--secs 15] [--scene "in a call"] [--load] [--heap] [-o FILE.json]
+  cost-map.py record [--port 9333] [--secs 15] [--scene "in a call"] [--load] [--heap] [--beside-a-game] [-o FILE.json]
         Looks at a Frame Cord that runs with --remote-debugging-port=9333. --load loads Discord again while it looks, to
         see what a start costs. --heap loads it again as well and notes which script holds the memory (about 40 s).
-        Both end a call.
-  cost-map.py page FILE.json [FILE.json ...] [-o cost-map.html]
-        One page with the flame graphs of these recordings. Works without a network.
+        Both end a call. --beside-a-game only reads what Linux counts: no recording inside Chromium, so no names inside
+        the processes, but nothing that a game could feel either.
+  cost-map.py page FILE.json [FILE.json ...] [--lab LAB.json ...] [-o cost-map.html]
+        One page with the flame graphs of these recordings and the comparisons of cost-lab.py. Works without a network.
 
 The sizes come from Linux: PSS, so memory that processes share is counted once, and the CPU time of every thread, taken
 before anything is recorded. Chromium's own tracing then says what is inside: memory by allocator, CPU by task and by
@@ -21,7 +22,7 @@ import argparse, base64, bisect, collections, datetime, glob, json, os, platform
 
 MB = 1 << 20
 CPU_CATEGORIES = ["toplevel", "base", "sequence_manager", "mojom", "v8", "devtools.timeline", "disabled-by-default-v8.cpu_profiler",
-                  "blink", "cc", "gpu", "viz", "audio", "media", "webrtc", "net"]
+                  "blink", "cc", "gpu", "viz", "audio", "media", "webrtc"]
 
 
 # ---- DevTools ---------------------------------------------------------------------------------------------------------
@@ -30,7 +31,10 @@ class DevTools:
 
     def __init__(self, port):
         web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        self.version = json.load(web.open(f"http://127.0.0.1:{port}/json/version", timeout=10))
+        try:
+            self.version = json.load(web.open(f"http://127.0.0.1:{port}/json/version", timeout=10))
+        except OSError:
+            raise ConnectionError(f"no Frame Cord answers on port {port}. Start it with --remote-debugging-port={port}") from None
         path = urllib.parse.urlparse(self.version["webSocketDebuggerUrl"]).path
         self.s = socket.create_connection(("127.0.0.1", port), timeout=90)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -169,7 +173,7 @@ def describe(pid, main):
         return {"NetworkService": ("network", "Network service"), "AudioService": ("audio", "Audio service"),
                 "VideoCaptureService": ("capture", "Video capture service")}.get(name, ("utility", name or "Utility"))
     if kind:
-        return {"renderer": ("renderer", "Renderer"), "gpu-process": ("gpu", "GPU process"), "zygote": ("zygote", "Zygote")}.get(
+        return {"renderer": ("renderer", "Renderer"), "gpu-process": ("gpu", "GPU process"), "zygote": ("zygote", "Zygote"), "broker": ("broker", "Sandbox helper")}.get(
             kind.group(1), (kind.group(1), kind.group(1)))
     if comm in ("Xvfb", "xvfb-run", "sh"):
         return None
@@ -570,6 +574,23 @@ def heap_by_script(dt, secs):
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------
+def look_inside(dt, o):
+    """Memory by allocator and CPU by task and function: (dumps, thread names, trees)."""
+    try:
+        dumps = dump_values(dt.trace(["disabled-by-default-memory-infra"], lambda: dt("Tracing.requestMemoryDump", levelOfDetail="detailed"),
+                                     memoryDumpConfig={"triggers": []}))
+    except RuntimeError as e:
+        print("no memory by allocator:", e, file=sys.stderr)
+        dumps = {}
+
+    def watch():
+        if o.load:
+            load_again(dt)
+        time.sleep(o.secs if o.load else min(o.secs, 10))
+    names, traced = cpu_trees(dt.trace(CPU_CATEGORIES, watch, recordMode="recordAsMuchAsPossible"))
+    return dumps, names, traced
+
+
 def record(o):
     dt = DevTools(o.port)
     info = dt("SystemInfo.getProcessInfo")["processInfo"]
@@ -586,18 +607,9 @@ def record(o):
     gpu = {p: gpu_memory(p) for p in pids}
     inner = {p: inner_id(read(f"/proc/{p}/status")) or p for p in pids}
     # 2. what is inside, from Chromium
-    try:
-        dumps = dump_values(dt.trace(["disabled-by-default-memory-infra"], lambda: dt("Tracing.requestMemoryDump", levelOfDetail="detailed"),
-                                     memoryDumpConfig={"triggers": []}))
-    except RuntimeError as e:
-        print("no memory by allocator:", e, file=sys.stderr)
-        dumps = {}
-
-    def watch():
-        if o.load:
-            load_again(dt)
-        time.sleep(o.secs if o.load else min(o.secs, 10))
-    names, traced = cpu_trees(dt.trace(CPU_CATEGORIES, watch, recordMode="recordAsMuchAsPossible"))
+    dumps, names, traced = {}, {}, {}
+    if not o.beside_a_game:
+        dumps, names, traced = look_inside(dt, o)
     out = []
     for p, (kind, title) in sorted(pids.items()):
         d = dumps.get(p) or dumps.get(inner[p])
@@ -632,11 +644,10 @@ def say(r):
 
 
 def page(o):
-    data = [json.load(open(f)) for f in o.files]
+    pack = lambda files: json.dumps([json.load(open(f)) for f in files], separators=(",", ":")).replace("</", "<\\/")
     template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cost-map.html")).read()
-    text = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     with open(o.out, "w") as f:
-        f.write(template.replace("/*RECORDINGS*/[]", text))
+        f.write(template.replace("/*RECORDINGS*/[]", pack(o.files)).replace("/*LAB*/[]", pack(o.lab)))
     print("written:", o.out)
 
 
@@ -649,12 +660,17 @@ def main():
     r.add_argument("--scene", default="Frame Cord")
     r.add_argument("--load", action="store_true")
     r.add_argument("--heap", action="store_true")
+    r.add_argument("--beside-a-game", action="store_true")
     r.add_argument("-o", "--out", default="cost-map.json")
     g = s.add_parser("page")
     g.add_argument("files", nargs="+")
+    g.add_argument("--lab", nargs="*", default=[])
     g.add_argument("-o", "--out", default="cost-map.html")
     o = p.parse_args()
-    (record if o.do == "record" else page)(o)
+    try:
+        (record if o.do == "record" else page)(o)
+    except ConnectionError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

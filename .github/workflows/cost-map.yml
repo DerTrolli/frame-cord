@@ -20,6 +20,8 @@ jobs:
             args: --rounds 4 --only "network inside the main process,GPU work inside the main process"
           - name: javascript
             args: --rounds 4 --only "small young heap (2 MB),small young heap (4 MB),V8 optimizes for size"
+          - name: clean-up
+            args: --rounds 4 --only "10 s after a clean-up signal,60 s after a clean-up signal"
           - name: graphics
             args: --rounds 4 --only "low-end device mode,one raster thread,graphics driver in use (software)"
     steps:
@@ -35,6 +37,9 @@ jobs:
           (cd dl && sha256sum -c ./*.sha256)
           mkdir app-under-test && tar -xzf dl/*.tar.gz -C app-under-test --strip-components=1
       - run: python3 -I tools/cost-lab.py app-under-test "out/${{ matrix.name }}" ${{ matrix.args }}
+      - name: The results as text, for whoever can read the log but not download files
+        if: always()
+        run: tar -czf - -C out . | base64 -w 180
       - if: always()
         uses: actions/upload-artifact@v4
         with:

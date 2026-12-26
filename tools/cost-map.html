@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame Cord cost map</title>
+<meta name="claude:search" content="Flame graphs of Frame Cord, a Discord app: where its memory (RAM) and processor time (CPU) go, for the whole app and for every process. Tap a box to look inside. Also shows which process relies on which. Dark page with blue, orange and green boxes. Also known as: performance profile, memory map, icicle chart.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap">
+<!-- Filled by tools/cost-map.py: "page" puts the recordings in. Colours are Frame Cord's own (static/views/frame.css). -->
+<style>
+:root{color-scheme:dark;--bg:#16181e;--panel:#1c1f27;--card:#2e323c;--line:#464b58;--text:#f2f3f6;--dim:#a9aebb;--accent:#ff9933;
+--discord:#338ced;--ours:#e76624;--chromium:#00a888;--linux:#868c9b;--ink:#101217}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+section,header{padding:clamp(28px,4vw,56px) max(4vw,16px)}
+section>*,header>*{max-width:1240px;margin-inline:auto}
+section:nth-of-type(even){background:var(--panel)}
+h1{font-size:clamp(32px,5vw,50px);line-height:1.06;font-weight:700;letter-spacing:-.02em;margin-block:0 14px;text-wrap:balance}
+h2{font-size:clamp(25px,3.2vw,34px);line-height:1.12;font-weight:700;letter-spacing:-.015em;margin-block:0 10px;text-wrap:balance}
+h3{font-size:20px;line-height:1.25;margin:0}
+p{max-width:68ch;margin-block:0 14px}section>p,header>p{max-width:1240px}section>p>span{display:block;max-width:68ch}
+small,.dim{color:var(--dim)}small{font-size:14px}
+a{color:var(--accent)}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-block:18px 14px}
+.bar button,select{font:600 16px Inter,system-ui,sans-serif;min-height:44px;padding:0 18px;border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:10px;cursor:pointer}
+.bar button[aria-pressed=true]{background:var(--text);color:var(--ink);border-color:var(--text)}
+select{max-width:100%}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.flame{position:relative;background:var(--panel);border-radius:10px;overflow:hidden}
+section:nth-of-type(even) .flame{background:var(--bg)}
+.flame button{position:absolute;height:calc(var(--row) - 2px);border:0;padding:0 7px;border-radius:4px;font:600 13px/calc(var(--row) - 2px) Inter,system-ui,sans-serif;color:var(--ink);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.flame button:hover,.flame button:focus-visible{outline:2px solid var(--text);outline-offset:-2px;z-index:2}
+.flame button.up{opacity:.55}
+.discord{background:var(--discord)}.ours{background:var(--ours)}.chromium{background:var(--chromium)}.linux{background:var(--linux)}
+.read{min-height:78px;padding:10px 2px 0;font-size:15px;margin:0 auto;max-width:1240px}.read b{font-weight:600;overflow-wrap:anywhere}
+.keys{display:flex;flex-wrap:wrap;gap:6px 22px;margin-block:4px 0;padding:0;list-style:none;font-size:15px}
+.keys i{display:inline-block;width:13px;height:13px;border-radius:3px;margin-right:8px;vertical-align:-1px}
+.proc{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:18px 36px;padding-block:30px;border-top:1px solid var(--line)}
+.proc p{font-size:15px;margin:8px 0 0}
+.num{display:flex;gap:26px;margin-top:12px}.num b{display:block;font-size:28px;line-height:1.1;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.proc h4{font-size:14px;font-weight:600;margin:0 0 6px;color:var(--dim)}.proc .read{min-height:52px;font-size:14px;margin:0 0 12px;padding-top:6px}
+.map{position:relative;display:grid;gap:34px;margin-top:22px}
+.map svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.map div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,136px),1fr));gap:12px}
+.map button{position:relative;font:600 15px/1.25 Inter,system-ui,sans-serif;color:var(--text);background:var(--card);border:2px solid transparent;border-radius:10px;padding:12px;min-height:62px;text-align:left;cursor:pointer}
+.map button small{display:block;font-weight:400;font-size:13px;margin-top:3px}
+.map button.off{opacity:.38}.map button.on{background:var(--text);color:var(--ink)}.map button.on small{color:#4b505c}
+.map button.needs{border-color:var(--accent)}.map button.used{border-color:var(--discord)}
+#mapread{min-height:104px;margin-top:20px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}td,th{text-align:left;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--dim);font-weight:600}td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+code{overflow-wrap:anywhere;font-size:.92em}
+.lab{display:grid;grid-template-columns:minmax(0,270px) minmax(0,1fr) minmax(0,250px);gap:4px 24px;align-items:center;padding-block:12px;border-top:1px solid var(--line)}
+.lab b{font-weight:600}.lab span:last-child{font-size:14px;color:var(--dim)}.lab span b{display:block;font-size:18px;color:var(--text)}
+.axis{position:relative;height:26px}.axis i{position:absolute;display:block}.axis .zero{top:0;bottom:0;width:1px;background:var(--dim)}.axis .span{top:12px;height:2px;background:var(--discord)}.axis .dot{top:7px;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:var(--discord);box-shadow:0 0 0 2px var(--bg)}
+@media(max-width:820px){.proc,.lab{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.map{gap:26px}.map div{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header>
+<h1 id="title">Where Frame Cord's RAM and CPU go</h1>
+<p id="lead"></p>
+<div class="bar"><button id="ram" aria-pressed="true">RAM</button><button id="cpu" aria-pressed="false">CPU</button><select id="scene" aria-label="Recording"></select></div>
+<div id="all"></div>
+<ul class="keys" id="keys"></ul>
+</header>
+<!--FINDINGS-->
+<section>
+<h2>Every process on its own</h2>
+<p><span>Tap a box to look inside it, tap the top box to go back. A wider box costs more. What is below a box is inside it.</span></p>
+<div id="procs"></div>
+</section>
+<section>
+<h2>What relies on what</h2>
+<p><span>Tap a part. Orange is what it needs, blue is what needs it.</span></p>
+<div class="map" id="map"></div>
+<p id="mapread" aria-live="polite"></p>
+</section>
+<section id="lab" hidden>
+<h2>What single switches change</h2>
+<p><span>The same app, started again and again with one thing changed. Dot: the middle result. Line: lowest to highest round. Left of zero is less RAM.</span></p>
+<div id="labrows"></div>
+<p class="dim" id="labnote"></p>
+</section>
+<!--NOTES-->
+<script>
+{
+const DATA = /*RECORDINGS*/[];
+const LAB = /*LAB*/[];
+const $ = id => document.getElementById(id), make = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const WHO = { discord: "Discord's page", ours: "Frame Cord, Vesktop, Vencord", chromium: "Chromium (Electron)", linux: "Linux libraries and drivers" };
+const PROC = {
+  main: ["Main process", "The boss: Electron, Vesktop and Frame Cord's own program. Opens the windows and starts every other process."],
+  renderer: ["Discord's page", "The Discord website itself with Vencord and our part in it. All of Discord's code, messages and pictures live here."],
+  gpu: ["GPU process", "Draws the windows. It talks to the graphics driver for all pages."],
+  network: ["Network service", "Loads everything from the internet and keeps Discord's connection."],
+  audio: ["Audio service", "Microphone and sound. Starts with the first sound."],
+  zygote: ["Zygote", "A template: Chromium copies it to start new processes quickly. It sleeps the rest of the time."],
+  broker: ["Sandbox helper", "Opens files for the GPU process, which may not do that itself."],
+  launcher: ["Launcher", "The start script. It waits until the app ends."],
+  ffmpeg: ["ffmpeg", "Turns the headset's picture into the Go Live video. Runs only while you stream."],
+  overlay: ["SteamVR helper", "The floating window and the wrist buttons."],
+  camera: ["SteamVR's camera feed", "Hands the headset's picture to ffmpeg. Runs only while you stream."],
+  capture: ["Video capture service", "Reads cameras."],
+};
+const TELLS = [
+  [/^Program \(Chromium\)$/, "Electron's program file, 200 MB on disk. Every process shows its share of the parts in use."],
+  [/can be read again/, "Linux may throw this out when RAM gets short, because it can be read from disk again."],
+  [/changed at the start/, "Addresses that had to be adjusted at the start. Each process keeps its own copy."],
+  [/^JavaScript \(V8\)$/, "Everything that JavaScript holds: code, messages, lists, settings."],
+  [/objects that stay/, "Data that is in use for a long time: Discord's modules, its stores, its messages."],
+  [/^young JavaScript/, "Room for new, short-lived objects. V8 lets it grow while there is much to do."],
+  [/bytecode/, "Discord's code, translated for V8."],
+  [/^compiled code/, "The parts of Discord's code that run often, translated for the processor."],
+  [/^Page elements/, "The page's elements with their styles and positions."],
+  [/^C\+\+ objects/, "Chromium's own working memory."],
+  [/free, kept/, "Empty, but not given back to Linux yet."],
+  [/^Page data/, "Strings, buffers and files that the page works with."],
+  [/^Pictures, files/, "Pictures ready to draw, loaded files and databases."],
+  [/^Shared with/, "Memory that two processes use together, mostly pictures on their way to the screen."],
+  [/^Desktop libraries/, "GTK and X11, which Electron needs for windows on Linux."],
+  [/^Graphics driver/, "The driver for the graphics chip."],
+  [/^Not named/, "Memory that Chromium does not explain in its own report."],
+  [/^Other libraries/, "Linux libraries that Electron needs."],
+  [/^CrRendererMain/, "The page's main thread. Almost all of Discord's code runs here, one thing at a time."],
+  [/^CrBrowserMain/, "The main thread of the main process. Our own program runs here too."],
+  [/^Compositor/, "Puts the drawn parts of the page together."],
+  [/^ThreadPool/, "Helpers for work on the side, such as cleaning up memory."],
+  [/^DedicatedWorker/, "A second JavaScript thread that Discord starts for heavy work."],
+  [/GC|garbage|Marking|Sweep/, "Cleaning up: V8 looks for JavaScript objects that nobody needs any more."],
+  [/IOThread/, "Passes messages between the processes."],
+  [/^VizCompositor/, "Puts the final picture together for the screen."],
+  [/BeginMainFrame|Animat/, "Work for a new picture on the screen."],
+  [/ParseHTML|EvaluateScript|v8\.compile|Compile/, "Reading and preparing the page's code."],
+  [/Layout|StyleTree|UpdateLayoutTree|Recalc/, "Working out how the page looks and where everything goes."],
+  [/small ones$/, "Many small things put together."],
+];
+const tell = n => (TELLS.find(([r]) => r.test(n)) || [])[1] || "";
+const mb = kb => kb >= 102400 ? Math.round(kb / 1024) + " MB" : kb >= 1024 ? (kb / 1024).toFixed(1) + " MB" : Math.round(kb) + " KB";
+const core = v => (v / 10 >= 10 ? (v / 10).toFixed(0) : (v / 10).toFixed(v / 10 >= 1 ? 1 : 2)) + " % of a core";
+const say = { ram: mb, cpu: core, heap: mb };
+
+function who(kind, what, name, up) {
+  if (what === "heap") return /vencord/i.test(name) ? "ours" : up || "discord";
+  if (["overlay", "ffmpeg", "launcher"].includes(kind)) return "ours";
+  if (kind === "camera" || kind === "other") return "linux";
+  if (/ · /.test(name)) return kind === "main" || /vencord|frame-cord|vesktop/i.test(name) ? "ours" : "discord";
+  if (what === "ram" && up == null) return "chromium";
+  if (/^(Desktop lib|Other lib|Graphics driver|Sound and video|Fonts|Other files|Stacks)/.test(name)) return "linux";
+  if (kind === "renderer" && /^(JavaScript|Page |Pictures, files|garbage collection)/.test(name)) return "discord";
+  if (kind === "main" && /^JavaScript/.test(name)) return "ours";
+  return up || "chromium";
+}
+/** Adds the owner to every box and joins boxes that only hold one other box. */
+function ready(n, kind, what, up) {
+  let names = [n.n], c = n.c || [];
+  const own = who(kind, what, n.n, up);
+  while (up != null && what === "cpu" && c.length === 1 && c[0].v >= n.v * .97 && who(kind, what, c[0].n, own) === own) { names.push(c[0].n); c = c[0].c || []; }
+  if (up == null && PROC[kind] && what !== "heap") names = [PROC[kind][0]];
+  return { names, v: n.v, own, kind, c: c.map(k => ready(k, kind, what, own)) };
+}
+function shares(n, sum = {}) {
+  sum[n.own] = (sum[n.own] || 0) + n.v - n.c.reduce((a, k) => a + k.v, 0);
+  n.c.forEach(k => shares(k, sum));
+  return sum;
+}
+const sizes = new ResizeObserver(list => list.forEach(e => e.target.draw?.()));
+
+function flame(root, what, rows, label, high = 28) {
+  const box = make("div"), pic = make("div", "flame"), read = make("p", "read");
+  let way = [root], keep = null;
+  pic.setAttribute("role", "group"); pic.setAttribute("aria-label", label); pic.style.setProperty("--row", high + "px");
+  const show = n => {
+    read.replaceChildren(make("b", "", n.names.length > 3 ? n.names[0] + " › … › " + n.names.at(-1) : n.names.join(" › ")), ` ${say[what](n.v)}`, make("span", "dim", n === root ? "" : `, ${(n.v / root.v * 100).toFixed(1)} % of this graph`));
+    const t = n.tell || tell(n.names[0]) || tell(n.names.at(-1));
+    if (t) read.append(make("br"), make("span", "dim", t));
+  };
+  pic.draw = () => {
+    const w = pic.clientWidth, top = way.length - 1, at = way[top];
+    if (!w || (pic.w === w && pic.at === at)) return;
+    pic.w = w; pic.at = at; pic.replaceChildren();
+    let deepest = 0;
+    const put = (n, x, width, row, up) => {
+      if (width < 2.5 || row >= rows + top) return;
+      deepest = Math.max(deepest, row);
+      const b = make("button", n.own + (up ? " up" : ""), width > 34 ? n.names.at(-1) : "");
+      b.style.cssText = `left:${x}px;width:${Math.max(1.5, width - 2)}px;top:${row * high}px`;
+      if (width <= 34) b.style.padding = 0;
+      b.setAttribute("aria-label", `${n.names.join(", ")}: ${say[what](n.v)}`);
+      b.tabIndex = n === at ? 0 : -1;
+      b.onpointerenter = b.onfocus = () => show(n);
+      b.onclick = () => { const i = way.indexOf(n); way = i < 0 ? [...way, ...path(at, n)] : n === at && i > 0 ? way.slice(0, i) : way.slice(0, i + 1); keep = way.at(-1); pic.draw(); show(keep); pic.querySelector("[tabindex='0']")?.focus({ preventScroll: true }); };
+      pic.append(b);
+      if (!up) { let l = x; for (const k of n.c) { const kw = width * k.v / n.v; put(k, l, kw, row + 1); l += kw; } }
+    };
+    way.slice(0, top).forEach((n, i) => put(n, 0, w, i, true));
+    put(at, 0, w, top);
+    pic.style.height = (deepest + 1) * high - 2 + "px";
+  };
+  const path = (from, to) => { for (const k of from.c) { if (k === to) return [k]; const p = path(k, to); if (p) return [k, ...p]; } return null; };
+  pic.onpointerleave = () => show(way.at(-1));
+  pic.onkeydown = e => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (e.key === "Escape" && way.length > 1) { way.pop(); pic.draw(); pic.querySelector("[tabindex='0']")?.focus(); }
+    if (!step) return;
+    e.preventDefault();
+    const all = [...pic.children]; all[(all.indexOf(document.activeElement) + step + all.length) % all.length]?.focus();
+  };
+  box.append(pic, read); show(root); sizes.observe(pic);
+  return box;
+}
+
+let what = "ram", now = DATA[0];
+const nameOf = p => (PROC[p.kind] || [p.title])[0];
+function whole(r, w) {
+  const seen = {};
+  const c = r.processes.map(p => { const t = ready(p[w], p.kind, w); const n = nameOf(p); seen[n] = (seen[n] || 0) + 1; t.names = [n + (seen[n] > 1 ? " " + seen[n] : "")]; t.tell = (PROC[p.kind] || [])[1]; return t; }).sort((a, b) => b.v - a.v);
+  return { names: ["Frame Cord, all processes"], v: c.reduce((a, k) => a + k.v, 0), own: "linux", c };
+}
+function draw() {
+  const all = whole(now, what), first = all.c[0], m = now.machine;
+  $("ram").setAttribute("aria-pressed", what === "ram"); $("cpu").setAttribute("aria-pressed", what === "cpu");
+  if (!$("title").dataset.fixed) $("title").textContent = `${first.names[0]} takes ${Math.round(first.v / all.v * 100)} % of Frame Cord's ${what === "ram" ? "RAM" : "CPU time"}`;
+  $("lead").textContent = `${say[what](all.v)} in ${now.processes.length} processes. Frame Cord ${now.app}, ${now.scene}. Measured ${now.made} on ${m.arch === "aarch64" ? "an ARM64" : "a " + m.arch} machine with ${m.cores} cores and ${Math.round(m.ram_mb / 1024)} GB.`;
+  $("all").replaceChildren(flame(all, what, 9, "All processes", 38));
+  const sum = {}; all.c.forEach(n => shares(n, sum));
+  $("keys").replaceChildren(...Object.keys(WHO).filter(k => sum[k] > 0).map(k => { const li = make("li"); li.append(make("i", k), `${WHO[k]}: ${say[what](sum[k])}`); return li; }));
+}
+function processes() {
+  $("procs").replaceChildren(...[...now.processes].sort((a, b) => b.pss - a.pss).map(p => {
+    const row = make("div", "proc"), left = make("div"), right = make("div"), num = make("div", "num");
+    left.append(make("h3", "", nameOf(p)), make("p", "", (PROC[p.kind] || [, ""])[1]));
+    for (const [v, t] of [[mb(p.pss), "RAM"], [(p.cpu.v / 10).toFixed(p.cpu.v >= 100 ? 0 : 2) + " %", "of a core"]]) { const d = make("div"); d.append(make("b", "", v), make("small", "", t)); num.append(d); }
+    left.append(num, make("p", "dim", `Only its own: ${mb(p.uss)}. Linux could throw out ${mb(p.droppable)}.${p.swap ? ` Swapped out: ${mb(p.swap)}.` : ""}${p.gpu ? ` Graphics memory: ${mb(p.gpu)}.` : ""} ${p.threads} threads, woken ${p.woken} times a second.`));
+    right.append(make("h4", "", "RAM"), flame(ready(p.ram, p.kind, "ram"), "ram", 6, nameOf(p) + ", RAM"));
+    if (p.cpu.v >= .3) right.append(make("h4", "", "CPU"), flame(ready(p.cpu, p.kind, "cpu"), "cpu", 9, nameOf(p) + ", CPU"));
+    else right.append(make("h4", "", "CPU: asleep almost all the time"));
+    const heap = p.kind === "renderer" && (now.heap || DATA.find(d => d.heap)?.heap);
+    if (heap) right.append(make("h4", "", "Which script holds the JavaScript memory"), flame(ready(heap.tree, p.kind, "heap"), "heap", 6, "JavaScript memory by script"));
+    row.append(left, right);
+    return row;
+  }));
+}
+
+// What relies on what: [id, name, when, needs, what happens without it]
+const MAP = [
+  [["renderer", "Discord's page", "always", ["zygote", "main", "gpu", "network", "audio"], "This is Discord. It cannot do anything alone: the network service brings its data, the GPU process draws it, the audio service gives it microphone and sound."],
+   ["overlay", "SteamVR helper", "floating window, wrist", ["main", "steamvr", "driver"], "Shows Discord's picture in SteamVR. Without it only the flat window is left."]],
+  [["gpu", "GPU process", "always", ["zygote", "driver", "main"], "Draws for every window. If it crashes, Chromium starts it again."],
+   ["network", "Network service", "always", ["main"], "Every byte from the internet passes through it."],
+   ["audio", "Audio service", "with sound", ["main", "sound"], "Go Live finds it by its name to keep the call out of the stream's sound."],
+   ["ffmpeg", "ffmpeg", "Go Live only", ["main", "camera", "driver"], "Scales the picture and hands it to the video chip. Its video goes through the main process to Discord's page."]],
+  [["zygote", "Zygotes", "always", ["main"], "Templates that new processes are copied from. Their RAM is mostly shared."],
+   ["main", "Main process", "always", ["launcher", "gamescope"], "If it ends, everything ends. Frame Cord's own program runs in here."],
+   ["launcher", "Launcher", "always", [], "Starts the app, looks for updates and starts it again after a crash."]],
+  [["driver", "Graphics driver", "SteamOS", [], "Mesa. Its memory shows up inside the processes that draw."],
+   ["gamescope", "gamescope", "SteamOS", ["driver"], "Shows the flat window."],
+   ["sound", "PipeWire", "SteamOS", [], "Microphone and speakers for all programs."],
+   ["camera", "SteamVR's camera feed", "Go Live only", ["steamvr"], "The headset's picture as a camera. Frame Cord starts it for a stream and stops it afterwards."],
+   ["steamvr", "SteamVR", "SteamOS", ["driver"], "The headset itself."]],
+];
+const PARTS = Object.fromEntries(MAP.flat().map(p => [p[0], p]));
+function pick(id) {
+  const p = PARTS[id], used = Object.values(PARTS).filter(q => q[3].includes(id)).map(q => q[0]), names = l => l.map(i => PARTS[i][1]).join(", ") || "nothing";
+  document.querySelectorAll("#map button").forEach(b => { const i = b.dataset.id; b.className = i === id ? "on" : p[3].includes(i) ? "needs" : used.includes(i) ? "used" : "off"; b.setAttribute("aria-pressed", i === id); });
+  $("mapread").replaceChildren(make("b", "", p[1]), ". " + p[4], make("br"), make("span", "dim", `Needs: ${names(p[3])}. Needed by: ${names(used)}.`));
+  lines.id = id; lines();
+}
+function lines() {
+  const map = $("map"), svg = map.querySelector("svg"), o = map.getBoundingClientRect(), id = lines.id, at = i => map.querySelector(`[data-id=${i}]`).getBoundingClientRect();
+  const line = (a, b, color) => {
+    let [p, q] = [at(a), at(b)]; if (p.top > q.top) [p, q] = [q, p];
+    const same = Math.abs(p.top - q.top) < 8, x1 = p.left + p.width / 2 - o.left, x2 = q.left + q.width / 2 - o.left, y1 = (same ? p.bottom : p.bottom) - o.top, y2 = (same ? q.bottom : q.top) - o.top, mid = same ? y1 + 24 : (y1 + y2) / 2;
+    const e = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    e.setAttribute("d", `M${x1} ${y1}C${x1} ${mid} ${x2} ${mid} ${x2} ${y2}`); e.setAttribute("fill", "none"); e.setAttribute("stroke", color); e.setAttribute("stroke-width", 2);
+    svg.append(e);
+  };
+  svg.replaceChildren();
+  for (const n of PARTS[id][3]) line(id, n, "var(--accent)");
+  for (const q of Object.values(PARTS)) if (q[3].includes(id)) line(q[0], id, "var(--discord)");
+}
+$("map").append(document.createElementNS("http://www.w3.org/2000/svg", "svg"), ...MAP.map(row => {
+  const d = make("div");
+  d.append(...row.map(([id, name, when]) => { const b = make("button", "", name); b.append(make("small", "dim", when)); b.dataset.id = id; b.onclick = () => pick(id); return b; }));
+  return d;
+}));
+pick("renderer");
+const mapSize = new ResizeObserver(lines); mapSize.observe($("map"));
+
+// Every lab run has its own "as it is": a change is counted against the one of the same round
+const middle = l => { l = [...l].sort((a, b) => a - b); const i = l.length >> 1; return l.length % 2 ? l[i] : (l[i - 1] + l[i]) / 2; };
+const total = (r, k) => Object.values(r.processes).reduce((a, p) => a + p[k], 0);
+const signed = (v, digits, unit) => (Math.abs(v) < .5 * 10 ** -digits ? "±0" : (v > 0 ? "+" : "−") + Math.abs(v).toFixed(digits)) + unit;
+const rows = LAB.flatMap(({ runs }) => [...new Set(runs.map(r => r.variant))].filter(v => v !== "as it is").map(v => {
+  const change = k => runs.filter(r => r.variant === v).flatMap(r => { const b = runs.find(q => q.round === r.round && q.variant === "as it is"); return b ? [total(r, k) - total(b, k)] : []; });
+  return { v, pss: change("pss"), cpu: change("cpu"), start: change("since_start") };
+})).filter(r => r.pss.length).sort((a, b) => middle(a.pss) - middle(b.pss));
+if (rows.length) {
+  const lo = Math.min(0, ...rows.flatMap(r => r.pss)), hi = Math.max(0, ...rows.flatMap(r => r.pss)), x = v => (v - lo) / (hi - lo) * 96 + 2 + "%", bases = LAB.flatMap(l => l.runs.filter(r => r.variant === "as it is").map(r => total(r, "pss")));
+  $("lab").hidden = false;
+  $("labnote").textContent = `As it is: ${Math.round(Math.min(...bases))} to ${Math.round(Math.max(...bases))} MB over ${bases.length} starts, middle ${Math.round(middle(bases))} MB.`;
+  $("labrows").replaceChildren(...rows.map(r => {
+    const row = make("div", "lab"), axis = make("div", "axis"), text = make("span"), put = (cls, css) => { const i = make("i", cls); Object.assign(i.style, css); axis.append(i); };
+    const a = Math.min(...r.pss), b = Math.max(...r.pss);
+    put("zero", { left: x(0) }); put("span", { left: x(a), width: (b - a) / (hi - lo) * 96 + "%" }); put("dot", { left: x(middle(r.pss)) });
+    text.append(make("b", "", signed(middle(r.pss), 0, " MB")), `${signed(a, 0, "")} to ${signed(b, 0, "")} MB. CPU at the start ${signed(middle(r.start), 1, " s")}, idle ${signed(middle(r.cpu), 1, " %")}`);
+    row.append(make("b", "", r.v[0].toUpperCase() + r.v.slice(1)), axis, text);
+    return row;
+  }));
+}
+
+if (now) {
+  $("scene").append(...DATA.map((r, i) => { const o = make("option", "", r.scene[0].toUpperCase() + r.scene.slice(1)); o.value = i; return o; }));
+  $("scene").hidden = DATA.length < 2;
+  $("scene").onchange = e => { now = DATA[e.target.value]; draw(); processes(); };
+  $("ram").onclick = () => { what = "ram"; draw(); };
+  $("cpu").onclick = () => { what = "cpu"; draw(); };
+  draw(); processes();
+} else $("lead").textContent = "No recording in this page. Make one with tools/cost-map.py.";
+}
+</script>
+</body>
+</html>

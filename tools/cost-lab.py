@@ -14,7 +14,8 @@ spec = importlib.util.spec_from_file_location("cost_map", os.path.join(here, "co
 cm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cm)
 
-# name: (switches, environment)
+CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
+# name: (switches, environment, a message to Chromium after --settle, seconds to wait after it)
 VARIANTS = {
     "as it is": ([], {}),
     "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
@@ -26,13 +27,15 @@ VARIANTS = {
     "V8 optimizes for size": (["--js-flags=--optimize-for-size"], {}),
     "low-end device mode": (["--enable-low-end-device-mode"], {}),
     "one raster thread": (["--num-raster-threads=1"], {}),
+    "10 s after a clean-up signal": ([], {}, CLEAN_UP, 10),
+    "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60),
     "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
 }
 
 
 class App:
     def __init__(self, exe, home, variant):
-        switches, env = VARIANTS[variant]
+        switches, env = VARIANTS[variant][:2]
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -124,6 +127,9 @@ def main():
             try:
                 dt = app.ready()
                 time.sleep(o.settle)
+                for (method, params), wait in [VARIANTS[name][2:]] if VARIANTS[name][2:] else []:
+                    dt(method, **params)
+                    time.sleep(wait)
                 m = measure(dt, o.secs)
                 runs.append({"variant": name, "round": r + 1, "processes": m})
                 s = lambda k: sum(v[k] for v in m.values())
