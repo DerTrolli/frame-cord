@@ -72,6 +72,7 @@ function preload({ frame, stored }) {
         settings: { get: () => ({ tray: true, arRPC: true, hardwareAcceleration: true, enableSplashScreen: true }), set: s => window.saved.push(JSON.parse(JSON.stringify(s))) },
         framePower: { get: async () => ({ profile: "lite", text: "On battery, 64 %. Lite is on." }), onChange: () => () => {} },
         frameWindow: { get: async () => ({ available: true, running: false, env: null, trouble: null, layout: "en" }), reset: async () => {} },
+        frameDetail: { get: async () => window.detail ?? null, onChange: () => () => {} },
         frameUpdate: { get: async () => ({ supported: true, running: "0.26.0", version: null, percent: null, error: null, checking: false, checkFailed: false, offer: true, phase: "current" }), onChange: () => () => {} },
         autostart: { isEnabled: () => false, enable() {}, disable() {} },
         arrpc: {}, fileManager: {}, debug: {}, capturer: {},
@@ -195,13 +196,13 @@ test("settings on the Frame: with the window running, buttons show and unlock it
     await page.done();
 });
 
-test("settings on the Frame: only what works there, in five groups", async () => {
+test("settings on the Frame: only what works there, in six groups", async () => {
     const page = await open({ height: 1100 });
     await page.evaluate(() => window.t.show("settings"));
     await page.waitForFunction(() => document.body.textContent.includes("Lite is on"));
     await picture(page, "settings-frame");
-    eq(await texts(page, ".vcd-settings-category-title"), ["SteamVR window (beta)", "Power", "While you play", "Advanced", "About"], "groups");
-    eq(await texts(page, ".vc-form-title"), ["SteamVR window", "Show what you play", "Launch screen", "Smooth scrolling", "Hardware acceleration", "Hardware video decoding"], "switches");
+    eq(await texts(page, ".vcd-settings-category-title"), ["SteamVR window (beta)", "Power", "While you play", "Logging", "Advanced", "About"], "groups");
+    eq(await texts(page, ".vc-form-title"), ["SteamVR window", "Show what you play", "Detailed logging", "Launch screen", "Smooth scrolling", "Hardware acceleration", "Hardware video decoding"], "switches");
     eq(await page.$eval("section > :first-child .vc-heading", e => e.textContent), "Frame Cord updates", "the update card is on top");
     const all = await page.evaluate(() => document.body.textContent);
     for (const gone of ["Tray", "Titlebar", "Menu Bar", "Notification", "Taskbar", "Splash theming", "Start With System", "Video Hardware Encoding"]) {
@@ -221,6 +222,32 @@ test("settings on the Frame: only what works there, in five groups", async () =>
     eq(await page.evaluate(() => window.t.Settings.store.tray), true, "hidden values are kept");
     await page.getByText("Smooth scrolling").click();
     eq(await page.evaluate(() => window.t.Settings.store.disableSmoothScroll), true, "switch stores the old key, inverted");
+    await page.done();
+});
+
+test("settings on the Frame: detailed logging is off, and says what it does and where it saves when on", async () => {
+    const page = await open({ height: 1100 });
+    await page.evaluate(() => window.t.show("settings"));
+    await page.getByText("Detailed logging").waitFor();
+    assert(!(await page.evaluate(() => document.body.textContent)).includes("Recording since"), "off: no status");
+    await page.evaluate(() => { window.detail = { recording: true, since: new Date(2026, 11, 26, 18, 3).getTime(), bytes: 3.25 * 2 ** 20, folder: "~/.local/share/frame-cord/detailed", trouble: null }; });
+    await page.getByText("Detailed logging").click();
+    eq(await page.evaluate(() => window.t.Settings.store.frameDetailedLog), true, "the switch is stored");
+    await page.evaluate(() => { window.t.show("settings"); });
+    for (const [status, text] of [[{}, /Recording since 0?6:03 PM|Recording since 18:03/], [{ trouble: "space", recording: false }, /less than 1 GB is free/], [{ trouble: "full", recording: false }, /This recording is full/], [{ trouble: "failed", recording: false }, /could not be written/]]) {
+        const again = await open({ height: 1100 });
+        await again.evaluate(more => {
+            window.detail = { recording: true, since: new Date(2026, 11, 26, 18, 3).getTime(), bytes: 3.25 * 2 ** 20, folder: "~/.local/share/frame-cord/detailed", trouble: null, ...more };
+            window.t.Settings.store.frameDetailedLog = true;
+            window.t.show("settings");
+        }, status);
+        await again.getByText(text).waitFor({ timeout: 5000 });
+        if (!status.trouble) {
+            assert((await again.evaluate(() => document.body.textContent)).includes("3.3 MB so far. It is saved in ~/.local/share/frame-cord/detailed."), "size and place");
+            await picture(again, "settings-detailed-log");
+        }
+        await again.done();
+    }
     await page.done();
 });
 

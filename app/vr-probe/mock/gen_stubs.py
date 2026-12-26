@@ -17,7 +17,7 @@ SKIP = {
                    "SetOverlayTransformTrackedDeviceRelative", "GetTransformForOverlayCoordinates", "ShowOverlay", "PollNextOverlayEvent",
                    "ShowKeyboardForOverlay", "ShowKeyboard", "HideKeyboard", "SetKeyboardTransformAbsolute", "FindOverlay", "HideOverlay", "IsOverlayVisible",
                    "IsDashboardVisible", "ComputeOverlayIntersection", "IsHoverTargetOverlay"},
-    "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired"},
+    "IVRCompositor": {"GetVulkanInstanceExtensionsRequired", "GetVulkanDeviceExtensionsRequired", "GetCumulativeStats"},
     "IVRInput": {"SetActionManifestPath", "GetActionSetHandle", "GetActionHandle", "UpdateActionState",
                  "GetSkeletalSummaryData", "GetSkeletalTrackingLevel", "GetDigitalActionData",
                  "GetPoseActionDataRelativeToNow"},

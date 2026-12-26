@@ -2,6 +2,13 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 0.28.0 (not released yet)
+Detailed logging for tests, and the tools that read it. Everything of 0.27.1 is in it. Tested here only. **Not tried on a Frame.**
+
+- **Detailed logging,** a switch in Frame Cord's settings under Logging, off until you switch it on. While it is on, Frame Cord writes down what every process, call, stream, the SteamVR window, the running game and the headset use: CPU, memory, waiting, clocks, heat, battery. No messages, no names of people or servers, no ids or addresses, and nothing is sent ([what is written](docs/DETAILED-LOG.md)). (Patch 0053.)
+- `tools/detail-log.py` turns a recording into tables and flame graphs.
+- `tools/cost-map.py` and `tools/cost-lab.py` show where RAM and CPU go for every process.
+
 ## 0.27.1 (Dec 25)
 Fixes for what the first test of 0.27.0 in the headset found. Tested with stand-ins for the headset only, the colours with ffmpeg 8.0.1, the headset's version, on a software GPU. **Not tried on a Frame yet.**
 

@@ -1,0 +1,2354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 14:30:54 +0000
+Subject: [PATCH] Frame Cord: detailed logging, a switch in the settings
+
+Off by default. While it is on, a recorder writes down what every process, call, stream, the SteamVR window, the
+running game and the headset use, so that one test by the owner answers many questions. The recorder is a thread of its
+own that reads /proc and writes the files; the page reports calls and slow moments every 10 s; Chromium's own recorders
+say now and then which functions run and what holds memory. No messages, names, ids or addresses: every line is cleaned
+as the last step before the file. What each line means: docs/DETAILED-LOG.md in the Frame Cord repository.
+
+The page's debugging connection exists once. The Lite profile and the recorder share it through frameDebugger.ts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YGkNtctgduSHSRBmX1YZzJ
+---
+ scripts/build/build.mts                       |   5 +
+ src/main/frameDebugger.ts                     |  34 +
+ src/main/frameDetail.ts                       | 432 +++++++++++
+ src/main/frameDetailCore.ts                   | 688 ++++++++++++++++++
+ src/main/frameDetailWorker.ts                 | 246 +++++++
+ src/main/frameEncoder.ts                      |   6 +
+ src/main/frameOverlay.ts                      |  24 +
+ src/main/frameOverlayCore.ts                  |   9 +
+ src/main/framePower.ts                        |  31 +-
+ src/main/framePowerCore.ts                    |  21 +-
+ src/main/frameWindow.ts                       |   7 +
+ src/main/main.ts                              |   2 +
+ src/preload/VesktopNative.ts                  |  12 +
+ .../components/settings/FrameDetail.tsx       |  55 ++
+ src/renderer/frame/detail.ts                  | 287 ++++++++
+ src/renderer/frame/settingsPage.tsx           |   5 +
+ src/renderer/index.ts                         |   1 +
+ src/shared/IpcEvents.ts                       |   3 +
+ src/shared/frameDetail.ts                     | 125 ++++
+ src/shared/settings.d.ts                      |   2 +
+ 20 files changed, 1967 insertions(+), 28 deletions(-)
+ create mode 100644 src/main/frameDebugger.ts
+ create mode 100644 src/main/frameDetail.ts
+ create mode 100644 src/main/frameDetailCore.ts
+ create mode 100644 src/main/frameDetailWorker.ts
+ create mode 100644 src/renderer/components/settings/FrameDetail.tsx
+ create mode 100644 src/renderer/frame/detail.ts
+ create mode 100644 src/shared/frameDetail.ts
+
+diff --git a/scripts/build/build.mts b/scripts/build/build.mts
+index 07b466c..bf2eaf1 100644
+--- a/scripts/build/build.mts
++++ b/scripts/build/build.mts
+@@ -145,6 +145,11 @@ await Promise.all([
+         plugins: [uiohookBinaryPlugin],
+         outfile: "dist/js/hookProcess.js"
+     }),
++    createContext({
++        ...NodeCommonOpts,
++        entryPoints: ["src/main/frameDetailWorker.ts"],
++        outfile: "dist/js/frameDetailWorker.js"
++    }),
+     createContext({
+         ...NodeCommonOpts,
+         entryPoints: ["src/preload/index.ts"],
+diff --git a/src/main/frameDebugger.ts b/src/main/frameDebugger.ts
+new file mode 100644
+index 0000000..0fd760e
+--- /dev/null
++++ b/src/main/frameDebugger.ts
+@@ -0,0 +1,34 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Chromium's DevTools connection to a page exists once per page. The Lite profile (reduced motion) and
++// detailed logging both use it: it stays open as long as one of them wants it. Never conflicts with
++// --remote-debugging-port.
++
++import type { WebContents } from "electron";
++
++const users = new WeakMap<WebContents, Set<string>>();
++
++/** Opens the connection, or shares the one there is. Throws when Electron refuses. */
++export function useDebugger(wc: WebContents, who: string) {
++    let set = users.get(wc);
++    if (!set) {
++        const mine = (set = new Set<string>());
++        users.set(wc, mine);
++        wc.debugger.on("detach", () => mine.clear());
++    }
++    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
++    set.add(who);
++}
++
++export const usesDebugger = (wc: WebContents, who: string) => !!users.get(wc)?.has(who);
++
++/** Closes it when nobody else wants it. */
++export function leaveDebugger(wc: WebContents, who: string) {
++    const set = users.get(wc);
++    if (!set?.delete(who) || set.size) return;
++    if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
++}
+diff --git a/src/main/frameDetail.ts b/src/main/frameDetail.ts
+new file mode 100644
+index 0000000..a081f4c
+--- /dev/null
++++ b/src/main/frameDetail.ts
+@@ -0,0 +1,432 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Detailed logging (Steam Frame only, off until switched on in the settings): writes down what
++// everything uses while the owner tests, to find out what can be better. docs/DETAILED-LOG.md says what
++// each line means.
++//
++// - The recorder (frameDetailWorker.ts) is a thread of its own. It reads Linux' counters every 2 s and
++//   writes all files. Here we only pass on what happens in the app, so that nothing waits for it.
++// - The page (renderer/frame/detail.ts) reports calls, streams and slow moments every 10 s.
++// - A closer look, once after each change of what goes on and then every ten minutes: which functions
++//   run for 10 s, what holds memory. It costs a moment itself, so it is marked in the log.
++//
++// No messages, no names of people, servers or channels: nothing of the kind is asked for. Every line
++// goes through clean() (shared/frameDetail.ts) before it is written; of a closer look only sizes, times
++// and names of functions, script files and Chromium's own areas are kept (frameDetailCore.ts).
++
++import { existsSync, readFileSync } from "fs";
++import { Session } from "inspector";
++import { cpus, homedir, release, totalmem } from "os";
++import { dirname, join } from "path";
++import { format } from "util";
++import { Worker } from "worker_threads";
++
++import { app, type BrowserWindow, type WebContents } from "electron";
++import { cleanText, type DetailRecord, type DetailStatus, viewOf } from "shared/frameDetail";
++import { IpcEvents } from "shared/IpcEvents";
++import { VESKTOP_VERSION } from "shared/vesktopVersion";
++
++import { IS_GAMESCOPE, LEAN } from "./frame";
++import { leaveDebugger, useDebugger } from "./frameDebugger";
++import { LookPlan, PageCounters } from "./frameDetailCore";
++import type { FromRecorder, RecorderOptions, ToRecorder } from "./frameDetailWorker";
++import { encoderFigures } from "./frameEncoder";
++import { defaultLogFile } from "./frameLogCore";
++import { onHelperFigures, windowFigures } from "./frameWindow";
++import { isMainWindowSender, mainWin } from "./mainWindow";
++import { Settings } from "./settings";
++import { handle } from "./utils/ipcWrappers";
++
++const FOLDER = join(dirname(defaultLogFile(process.env, homedir())), "detailed");
++const USUAL_MS = 2000;
++/** The tests make everything go faster. */
++const EVERY_MS = Number(process.env.FRAME_CORD_DETAIL_MS) || USUAL_MS;
++const REPORT_MS = 5 * EVERY_MS;
++const LOOK_MS = 5 * EVERY_MS;
++/** Samples per look: 1000 per second, so that watching does not slow down what is watched. */
++const SAMPLE_US = 1000;
++/** JavaScript memory is followed with one sample per this many bytes. */
++const HEAP_SAMPLE = 128 * 1024;
++const WHO = "detail";
++
++const wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms).unref());
++
++/** One recording, from switching it on until it is switched off or the app ends. */
++class Recording {
++    private worker: Worker;
++    private readonly stopped = new Int32Array(new SharedArrayBuffer(4));
++    private timers: ReturnType<typeof setInterval>[] = [];
++    private over = false;
++    private looking = false;
++    private late = 0;
++    private readonly counters = new PageCounters();
++    private readonly plan = new LookPlan(Date.now(), EVERY_MS / USUAL_MS);
++    private readonly now = { call: false, stream: false, window: false };
++    private followed: WebContents | null = null;
++    private readonly consoles: (() => void)[] = [];
++    status: FromRecorder = { recording: false, since: Date.now(), bytes: 0, trouble: null };
++
++    constructor(changed: () => void) {
++        const options: RecorderOptions = {
++            folder: FOLDER,
++            home: homedir(),
++            mainPid: process.pid,
++            about: about(),
++            everyMs: EVERY_MS,
++            stopped: this.stopped
++        };
++        // from its text and not from its path: that also works from inside the packed app
++        const code = readFileSync(join(__dirname, "frameDetailWorker.js"), "utf8");
++        this.worker = new Worker(code, { eval: true, name: "fc-detail", workerData: options, execArgv: [], env: {} });
++        this.worker.on("message", (s: FromRecorder) => {
++            const news = s.recording !== this.status.recording || s.trouble !== this.status.trouble;
++            this.status = s;
++            if (news && s.trouble) {
++                console.log(`[FrameCord] detailed log stopped: ${s.trouble}`);
++                this.end("trouble");
++            }
++            changed();
++        });
++        this.worker.on("error", e => {
++            console.error("[FrameCord] detailed log: the recorder failed", e);
++            this.status = { ...this.status, recording: false, trouble: "failed" };
++            this.end("failed");
++            changed();
++        });
++        this.worker.unref();
++
++        this.listenToConsole();
++        let expected = Date.now() + 1000;
++        this.every(1000, () => {
++            this.late = Math.max(this.late, Date.now() - expected);
++            expected = Date.now() + 1000;
++        });
++        this.every(REPORT_MS, () => void this.report());
++        this.every(REPORT_MS / 2, () => void this.lookIfDue());
++        const wc = page();
++        if (!wc) return;
++        this.follow(wc);
++        this.where(wc);
++    }
++
++    private every(ms: number, f: () => void) {
++        const t = setInterval(f, ms);
++        t.unref();
++        this.timers.push(t);
++    }
++
++    private post(m: ToRecorder) {
++        if (!this.over) this.worker.postMessage(m);
++    }
++
++    write(record: DetailRecord) {
++        this.post({ do: "write", at: Date.now(), record });
++    }
++
++    event(what: string, more: Record<string, unknown> = {}) {
++        this.write({ k: "event", what, ...more });
++    }
++
++    /** Our own log lines ("[FrameCord] ...") say what the encoder, the camera and the window did. */
++    private listenToConsole() {
++        for (const level of ["log", "info", "warn", "error"] as const) {
++            const before = console[level];
++            const mine = (...args: unknown[]) => {
++                before.apply(console, args);
++                if (typeof args[0] === "string" && args[0].startsWith("[FrameCord]")) this.say(format(...args));
++            };
++            console[level] = mine;
++            this.consoles.push(() => {
++                if (console[level] === mine) console[level] = before;
++            });
++        }
++    }
++
++    say(text: string) {
++        this.write({ k: "say", text: text.replace("[FrameCord] ", "") });
++    }
++
++    /** Opens Chromium's own counters of the page. Called again for every new page. */
++    follow(wc: WebContents) {
++        if (this.over) return; // nobody would close it again
++        try {
++            useDebugger(wc, WHO);
++            this.followed = wc;
++            this.now.call = this.now.stream = false; // a new page says by itself what goes on
++            const quietly = (method: string, params = {}) =>
++                void wc.debugger.sendCommand(method, params).catch(() => {}); // the page went away
++            quietly("Performance.enable");
++            quietly("HeapProfiler.startSampling", { samplingInterval: HEAP_SAMPLE });
++        } catch (e) {
++            this.write({ k: "error", what: "follow", text: String(e) });
++        }
++    }
++
++    /** Which process the page is in: a new address may bring a new one. */
++    where(wc: WebContents) {
++        this.post({ do: "page", at: Date.now(), pid: wc.getOSProcessId() });
++    }
++
++    fromPage(r: DetailRecord) {
++        if (r.k === "event" && r.what === "call") this.now.call = !!r.inCall;
++        if (r.k === "rtc") this.now.stream = !!r.sending;
++        this.write(r);
++    }
++
++    private async report() {
++        const at = Date.now();
++        const { late } = this;
++        this.late = 0;
++        const window = windowFigures();
++        const encoder = encoderFigures();
++        this.write({
++            k: "main",
++            late,
++            ...(window ? { window } : {}),
++            ...(encoder.pictures ? { encoder } : {})
++        });
++        this.now.window = !!window?.visible;
++        this.plan.is({ ...this.now, stream: this.now.stream || encoder.running }, at);
++        const wc = page();
++        if (!wc || wc !== this.followed || !wc.debugger.isAttached()) return;
++        try {
++            const { metrics } = await wc.debugger.sendCommand("Performance.getMetrics");
++            this.write({ k: "counters", ...this.counters.line(metrics, at) });
++        } catch {
++            // the page is changing
++        }
++    }
++
++    // ---- closer looks ------------------------------------------------------------------------
++
++    private async lookIfDue() {
++        const wc = page();
++        if (this.looking || this.over || !wc || wc !== this.followed || !wc.debugger.isAttached()) return;
++        const due = this.plan.due(Date.now());
++        if (!due) return;
++        this.looking = true;
++        const startedAt = Date.now();
++        this.event("look begins", due);
++        try {
++            await this.lookAtCpu(wc, due.situation);
++            // these two hold the page up for a moment, and the second one cleans up its memory first
++            if (due.first && !this.over) await this.lookAtMemory(wc, due.situation);
++        } catch (e) {
++            this.write({ k: "error", what: "look", text: String(e) });
++        }
++        this.event("look ends", { ms: Date.now() - startedAt });
++        this.looking = false;
++    }
++
++    private async lookAtCpu(wc: WebContents, situation: string) {
++        const send = (method: string, params = {}) => wc.debugger.sendCommand(method, params);
++        const session = new Session();
++        const ask = (method: string, params = {}) =>
++            new Promise<any>((resolve, reject) => session.post(method, params, (e, r) => (e ? reject(e) : resolve(r))));
++        session.connect();
++        try {
++            await send("Profiler.enable");
++            await send("Profiler.setSamplingInterval", { interval: SAMPLE_US });
++            await ask("Profiler.enable");
++            await ask("Profiler.setSamplingInterval", { interval: SAMPLE_US });
++            await send("Profiler.start");
++            await ask("Profiler.start");
++            await wait(LOOK_MS);
++            const main = await ask("Profiler.stop");
++            const { profile } = await send("Profiler.stop");
++            const at = Date.now();
++            this.post({ do: "look", at, what: "cpu", of: "main", situation, data: main.profile });
++            this.post({ do: "look", at, what: "cpu", of: "page", situation, data: profile });
++        } finally {
++            session.disconnect();
++            // without this V8 keeps notes on every function it compiles
++            await send("Profiler.disable").catch(() => {});
++        }
++    }
++
++    private async lookAtMemory(wc: WebContents, situation: string) {
++        const send = (method: string, params = {}) => wc.debugger.sendCommand(method, params);
++        const parts: Buffer[] = [];
++        let complete = (_stream?: string) => {};
++        const all = new Promise<string | undefined>(r => (complete = r));
++        const listen = (_e: unknown, method: string, params: any) => {
++            if (method === "Tracing.tracingComplete") complete(params.stream);
++        };
++        wc.debugger.on("message", listen);
++        try {
++            await send("Tracing.start", {
++                // packed: as objects these megabytes would hold up the main process, and a stream with it
++                transferMode: "ReturnAsStream",
++                streamCompression: "gzip",
++                traceConfig: {
++                    includedCategories: ["disabled-by-default-memory-infra"],
++                    excludedCategories: ["*"],
++                    memoryDumpConfig: { triggers: [] }
++                }
++            });
++            try {
++                await send("Tracing.requestMemoryDump", { levelOfDetail: "detailed" });
++            } finally {
++                await send("Tracing.end");
++            }
++            const handle = await Promise.race([all, wait(10_000)]);
++            for (let end = !handle; !end;) {
++                const r = await send("IO.read", { handle });
++                parts.push(Buffer.from(r.data, r.base64Encoded ? "base64" : "utf8"));
++                end = r.eof;
++            }
++            if (handle) await send("IO.close", { handle });
++        } finally {
++            wc.debugger.off("message", listen);
++        }
++        if (parts.length)
++            this.post({ do: "look", at: Date.now(), what: "memory", of: "all", situation, data: Buffer.concat(parts) });
++        const { profile } = await send("HeapProfiler.getSamplingProfile");
++        this.post({ do: "look", at: Date.now(), what: "heap", of: "page", situation, data: profile });
++    }
++
++    // ---- the end -----------------------------------------------------------------------------
++
++    end(why: string) {
++        if (this.over) return;
++        this.post({ do: "stop", at: Date.now(), why });
++        this.over = true;
++        this.timers.forEach(clearInterval);
++        this.consoles.forEach(undo => undo());
++        const wc = this.followed;
++        if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
++            void wc.debugger.sendCommand("HeapProfiler.stopSampling").catch(() => {});
++            void wc.debugger.sendCommand("Performance.disable").catch(() => {});
++            leaveDebugger(wc, WHO);
++        }
++        // what is on its way still has to reach the file, also when the app ends right after this
++        if (why === "quit") Atomics.wait(this.stopped, 0, 0, 500);
++        else setTimeout(() => void this.worker.terminate(), 5000).unref();
++    }
++}
++
++const page = () => (mainWin && !mainWin.isDestroyed() ? mainWin.webContents : null);
++
++let recording: Recording | null = null;
++let startFailed = false;
++
++/** What runs where, with which settings. */
++function about(): Record<string, unknown> {
++    const s = Settings.store;
++    const osRelease = existsSync("/etc/os-release") ? readFileSync("/etc/os-release", "utf8") : "";
++    const os = (name: string) => new RegExp(`^${name}="?([^"\n]*)`, "m").exec(osRelease)?.[1];
++    return {
++        version: app.getVersion(),
++        vesktop: VESKTOP_VERSION,
++        chrome: process.versions.chrome,
++        electron: process.versions.electron,
++        kernel: release(),
++        os: [os("NAME"), os("VERSION_ID"), os("BUILD_ID")].filter(Boolean).join(" "),
++        arch: process.arch,
++        cores: cpus().length,
++        memory: Math.round(totalmem() / 2 ** 20),
++        everyMs: EVERY_MS,
++        /** how long the app had been running when the recording began */
++        after: Math.round(Date.now() - (process.getCreationTime() ?? Date.now())),
++        switches: process.argv.filter(a => a.startsWith("--")).map(a => a.split("=")[0]),
++        environment: Object.keys(process.env).filter(k => k.startsWith("FRAME_CORD_")),
++        lean: LEAN,
++        settings: {
++            window: s.frameWindow === true,
++            wrist: s.frameWrist ?? "left",
++            keyboard: s.frameKeyboard ?? "steam",
++            profile: s.frameProfile ?? "auto",
++            showGames: !!s.arRPC,
++            hardwareAcceleration: !!s.hardwareAcceleration,
++            hardwareDecoding: !!s.hardwareVideoAcceleration,
++            hardwareEncoding: !!s.hardwareVideoEncoding,
++            smoothScroll: !s.disableSmoothScroll,
++            launchScreen: !!s.enableSplashScreen,
++            branch: s.discordBranch
++        }
++    };
++}
++
++function status(): DetailStatus {
++    const s = recording?.status;
++    return {
++        recording: !!s?.recording,
++        since: s?.recording ? s.since : null,
++        bytes: s?.bytes ?? 0,
++        folder: FOLDER.replace(homedir(), "~"),
++        trouble: s?.trouble ?? (startFailed ? "failed" : null),
++        everyMs: REPORT_MS
++    };
++}
++
++function tellPage() {
++    page()?.send(IpcEvents.FRAME_DETAIL_CHANGED, status());
++}
++
++function setRecording(on: boolean) {
++    try {
++        startFailed = false;
++        recording?.end("switched off");
++        recording = on ? new Recording(tellPage) : null;
++        console.log(`[FrameCord] detailed log ${on ? `on, in ${cleanText(FOLDER, homedir())}` : "off"}`);
++    } catch (e) {
++        recording = null;
++        startFailed = true;
++        console.error("[FrameCord] detailed log: could not start", e); // logging must never break the app
++    }
++    tellPage();
++}
++
++/** Loading, crashing, showing: with these a line can be placed in the life of the app. */
++function watchPage(wc: WebContents) {
++    const event = (what: string, more?: Record<string, unknown>) =>
++        recording?.event(what, { window: wc === page() ? "main" : "other", ...more });
++    wc.on("did-start-navigation", e => {
++        if (!e.isMainFrame || e.isSameDocument) return;
++        event("page starts", { view: viewOf(e.url) });
++        // from the very start, so that all of the page's memory is followed
++        if (recording && wc === page()) recording.follow(wc);
++    });
++    wc.on("did-navigate", () => {
++        if (wc === page()) recording?.where(wc);
++    });
++    wc.on("dom-ready", () => event("page is there"));
++    wc.on("did-finish-load", () => event("page has loaded"));
++    wc.on("render-process-gone", (_e, d) => event("page crashed", { reason: d.reason }));
++    wc.on("unresponsive", () => event("page hangs"));
++    wc.on("responsive", () => event("page answers again"));
++    wc.on("console-message", e => {
++        if (recording && wc === page() && e.message.startsWith("[FrameCord]")) recording.say(e.message);
++    });
++}
++
++function watchWindow(win: BrowserWindow) {
++    for (const what of ["show", "hide", "minimize", "restore", "focus", "blur"] as const)
++        win.on(what as "show", () =>
++            recording?.event(`window ${what}`, { window: win === mainWin ? "main" : "other" })
++        );
++}
++
++/** Call once this process is the one running instance, before the first window. */
++export function registerFrameDetail() {
++    if (!IS_GAMESCOPE) return;
++    handle(IpcEvents.FRAME_DETAIL_GET, () => status());
++    handle(IpcEvents.FRAME_DETAIL_PAGE, (e, r: unknown) => {
++        if (!recording || !isMainWindowSender(e) || !r || typeof r !== "object") return;
++        const { k } = r as DetailRecord;
++        if (k === "event" || k === "page" || k === "rtc" || k === "voice") recording.fromPage(r as DetailRecord);
++    });
++    app.on("web-contents-created", (_e, wc) => watchPage(wc));
++    app.on("browser-window-created", (_e, win) => watchWindow(win));
++    void app.whenReady().then(() => {
++        recording?.event("app is ready");
++    });
++    onHelperFigures(({ t: _t, ...figures }) => recording?.write({ k: "helper", ...figures }));
++    app.on("will-quit", () => recording?.end("quit"));
++    Settings.addChangeListener("frameDetailedLog", on => setRecording(on === true));
++    if (Settings.store.frameDetailedLog === true) setRecording(true);
++}
+diff --git a/src/main/frameDetailCore.ts b/src/main/frameDetailCore.ts
+new file mode 100644
+index 0000000..6aea195
+--- /dev/null
++++ b/src/main/frameDetailCore.ts
+@@ -0,0 +1,688 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Detailed logging: reading Linux' own counters and making small tables of the closer looks. Nothing
++// here knows Electron or the file system, so that it can be tested (see frameDetailWorker.ts).
++//
++// All CPU numbers are percent of ONE core over the time since the previous sample, memory is in MB.
++
++import { functionName, scriptName } from "shared/frameDetail";
++
++import { ownBatteries } from "./framePowerCore";
++
++export interface Files {
++    /** The text of a file, or null when it cannot be read. */
++    read(file: string): string | null;
++    list(dir: string): string[];
++}
++
++export const round = (n: number, digits = 1) => {
++    const f = 10 ** digits;
++    return Math.round(n * f) / f;
++};
++const mb = (kb: number) => round(kb / 1024);
++/** Linux counts CPU time in steps of 10 ms for a process (USER_HZ, 100 on every machine). */
++const TICK_MS = 10;
++
++// ---- one file each --------------------------------------------------------------------------
++
++export interface Stat {
++    name: string;
++    parent: number;
++    /** CPU time in ms. */
++    cpu: number;
++    /** Resident memory in KB, shared pages counted in full. */
++    rss: number;
++}
++
++/** /proc/PID/stat. The name is in brackets and may itself have spaces and brackets. */
++export function parseStat(text: string | null): Stat | null {
++    const end = text?.lastIndexOf(")") ?? -1;
++    if (!text || end < 0) return null;
++    const f = text.slice(end + 2).split(" ");
++    const cpu = (Number(f[11]) + Number(f[12])) * TICK_MS;
++    if (!Number.isFinite(cpu)) return null;
++    return { name: text.slice(text.indexOf("(") + 1, end), parent: Number(f[1]), cpu, rss: Number(f[21]) * 4 };
++}
++
++/** "Name:   123 kB" lines as {Name: 123}. */
++export function parseTable(text: string | null): Record<string, number> {
++    const out: Record<string, number> = {};
++    for (const m of (text ?? "").matchAll(/^([\w()]+):\s+(\d+)(?: kB)?$/gm)) out[m[1]] = Number(m[2]);
++    return out;
++}
++
++/** The total microseconds that something had to wait, from /proc/pressure/*: {some, full}. */
++export function parsePressure(text: string | null): { some: number; full: number } | null {
++    const of = (word: string) => Number(new RegExp(`^${word} .*total=(\\d+)`, "m").exec(text ?? "")?.[1] ?? NaN);
++    const some = of("some");
++    const full = of("full");
++    return Number.isFinite(some) ? { some, full: Number.isFinite(full) ? full : 0 } : null;
++}
++
++/** What the graphics driver says about one open file (drm fdinfo). */
++export function parseFdinfo(text: string | null): { client: string; kb: number; busyNs: number } | null {
++    const client = /^drm-client-id:\s*(\S+)/m.exec(text ?? "")?.[1];
++    if (!text || !client) return null;
++    const kb: Record<string, number> = { resident: NaN, total: 0 };
++    for (const m of text.matchAll(/^drm-(resident|total)-\w+:\s*(\d+)\s*(KiB|MiB|)\s*$/gm))
++        kb[m[1]] = (kb[m[1]] || 0) + Number(m[2]) * (m[3] === "MiB" ? 1024 : m[3] === "KiB" ? 1 : 1 / 1024);
++    let busyNs = 0;
++    for (const m of text.matchAll(/^drm-engine-(?!capacity)[\w-]+:\s*(\d+) ns/gm)) busyNs += Number(m[1]);
++    return { client, kb: Number.isNaN(kb.resident) ? kb.total : kb.resident, busyNs };
++}
++
++/** What a process is to us, from its command line (Electron writes it as one string). */
++export function kindOf(cmdline: string, name: string): string {
++    const type = /--type=([\w-]+)/.exec(cmdline)?.[1];
++    if (type === "utility") {
++        const sub = /--utility-sub-type=[\w.]*?(\w+)(?:\s|\0|$)/.exec(cmdline)?.[1] ?? "";
++        const known: Record<string, string> = {
++            NetworkService: "network",
++            AudioService: "audio",
++            VideoCaptureService: "capture",
++            TracingService: "tracing",
++            NodeService: "node"
++        };
++        return known[sub] ?? "utility";
++    }
++    if (type) return { renderer: "window", "gpu-process": "gpu", zygote: "zygote" }[type] ?? type;
++    if (name === "fc-overlay") return "helper";
++    return name;
++}
++
++// ---- the sampler ----------------------------------------------------------------------------
++
++interface Process {
++    pid: number;
++    /** What it is called in the log; a second one of a kind gets "#2". */
++    label: string;
++    kind: string;
++}
++
++const CAMERA_FEED = /v4l2cam/i;
++/** These may hold graphics memory; looking through the open files of all of them would cost too much. */
++const MAY_DRAW = /^(gpu|helper|ffmpeg|camera|main|page|window)/;
++const OTHERS = 10;
++
++/**
++ * Reads /proc and /sys. It has no clock: every method gets the time and says what happened since the
++ * method ran last.
++ */
++export class Sampler {
++    private family: Process[] = [];
++    private labels = new Map<number, string>();
++    private used = new Set<string>();
++    private last: Record<string, { at: number; values: Map<string, number> }> = {};
++    private threadNames = new Map<string, string>();
++    private zones: [string, string][] | null = null;
++    /** The process that Discord's page runs in; the launch screen and the like have processes of their own. */
++    page = 0;
++
++    constructor(
++        private readonly fs: Files,
++        private readonly main: number,
++        private readonly proc = "/proc",
++        private readonly sys = "/sys"
++    ) {}
++
++    /** Differences to the sample before, per second of time that passed. Values that are new or went back are left out. */
++    private rates(group: string, at: number, values: Map<string, number>): Map<string, number> {
++        const before = this.last[group];
++        this.last[group] = { at, values };
++        const out = new Map<string, number>();
++        const seconds = before ? (at - before.at) / 1000 : 0;
++        if (!before || seconds <= 0) return out;
++        for (const [k, v] of values) {
++            const was = before.values.get(k);
++            if (was !== undefined && v >= was) out.set(k, (v - was) / seconds);
++        }
++        return out;
++    }
++
++    private name(pid: number, kind: string) {
++        const known = this.labels.get(pid);
++        if (known) return known;
++        let label = kind;
++        for (let n = 2; this.used.has(label); n++) label = `${kind}#${n}`;
++        this.used.add(label);
++        this.labels.set(pid, label);
++        return label;
++    }
++
++    /**
++     * Who belongs to us: the main process, all below it, its launcher and SteamVR's camera feed. And who
++     * else is busy: a game, SteamVR, Steam. Reads every process once, so it is not done at every sample.
++     */
++    look(at: number) {
++        const all = new Map<number, Stat>();
++        for (const d of this.fs.list(this.proc)) {
++            if (!/^\d+$/.test(d)) continue;
++            const s = parseStat(this.fs.read(`${this.proc}/${d}/stat`));
++            if (s) all.set(Number(d), s);
++        }
++        const ours = new Set([this.main]);
++        for (let grew = true; grew;) {
++            grew = false;
++            for (const [pid, s] of all) if (!ours.has(pid) && ours.has(s.parent)) (ours.add(pid), (grew = true));
++        }
++        const kinds = new Map<number, string>();
++        const cmdline = (pid: number) => this.fs.read(`${this.proc}/${pid}/cmdline`) ?? "";
++        for (const pid of ours) {
++            const s = all.get(pid);
++            if (!s) continue;
++            const kind = pid === this.main ? "main" : kindOf(cmdline(pid), s.name);
++            kinds.set(pid, kind === "window" && pid === this.page ? "page" : kind);
++        }
++        const up = all.get(this.main)?.parent;
++        if (up && all.has(up) && cmdline(up).includes("frame-cord")) kinds.set(up, "launcher");
++        for (const [pid, s] of all) if (CAMERA_FEED.test(s.name)) kinds.set(pid, "camera");
++        // a number that is free again may come back as somebody else
++        for (const [pid, label] of this.labels) {
++            if (kinds.get(pid) === label.split("#")[0]) continue;
++            this.labels.delete(pid);
++            this.used.delete(label);
++        }
++        this.family = [...kinds].map(([pid, kind]) => ({ pid, kind, label: this.name(pid, kind) }));
++
++        const others = [...all].filter(([pid]) => !kinds.has(pid));
++        const cpu = this.rates("others", at, new Map(others.map(([pid, s]) => [`${pid} ${s.name}`, s.cpu])));
++        const list = others
++            .map(([pid, s]) => ({ name: s.name, cpu: round((cpu.get(`${pid} ${s.name}`) ?? 0) / 10), rss: s.rss }))
++            .sort((a, b) => b.cpu - a.cpu || b.rss - a.rss);
++        return {
++            top: list.slice(0, OTHERS).map(o => [o.name, o.cpu, Math.round(o.rss / 1024)]),
++            cpu: round(list.reduce((n, o) => n + o.cpu, 0)),
++            count: list.length
++        };
++    }
++
++    /** The processes there are, with the numbers they have inside Chromium's sandbox: a memory dump uses those. */
++    processes() {
++        return this.family.map(p => {
++            const inner = /^NSpid:.*?(\d+)\s*$/m.exec(this.fs.read(`${this.proc}/${p.pid}/status`) ?? "")?.[1];
++            return { pid: p.pid, inner: Number(inner ?? p.pid), name: p.label };
++        });
++    }
++
++    /** CPU of each of our processes. */
++    cpu(at: number) {
++        const values = new Map<string, number>();
++        for (const p of this.family) {
++            const s = parseStat(this.fs.read(`${this.proc}/${p.pid}/stat`));
++            if (s) values.set(p.label, s.cpu);
++        }
++        const out: Record<string, number> = {};
++        for (const [k, v] of this.rates("cpu", at, values)) out[k] = round(v / 10);
++        return out;
++    }
++
++    /**
++     * Threads of our processes by name: [name, CPU, waiting for a core, times it ran per second]. "Waiting"
++     * is time it could have worked but another program (the game) had the core.
++     */
++    threads(at: number) {
++        const values = new Map<string, number>();
++        const names = new Map<string, string>();
++        for (const p of this.family) {
++            for (const tid of this.fs.list(`${this.proc}/${p.pid}/task`)) {
++                const dir = `${this.proc}/${p.pid}/task/${tid}`;
++                const f = (this.fs.read(`${dir}/schedstat`) ?? "").trim().split(" ").map(Number);
++                if (f.length < 3 || f.some(n => !Number.isFinite(n))) continue;
++                const key = `${p.pid}/${tid}`;
++                const name = this.threadNames.get(key) ?? (this.fs.read(`${dir}/comm`) ?? "?").trim();
++                names.set(key, name);
++                values.set(`${key} cpu`, f[0] / 1e6);
++                values.set(`${key} wait`, f[1] / 1e6);
++                values.set(`${key} runs`, f[2]);
++            }
++        }
++        this.threadNames = names;
++        const rates = this.rates("threads", at, values);
++        const out: Record<string, [string, number, number, number][]> = {};
++        for (const p of this.family) {
++            const sum = new Map<string, [number, number, number]>();
++            for (const [key, name] of names) {
++                if (!key.startsWith(`${p.pid}/`)) continue;
++                // "ThreadPoolForeg" and the like: one line for all of a name
++                const s = sum.get(name) ?? [0, 0, 0];
++                s[0] += rates.get(`${key} cpu`) ?? 0;
++                s[1] += rates.get(`${key} wait`) ?? 0;
++                s[2] += rates.get(`${key} runs`) ?? 0;
++                sum.set(name, s);
++            }
++            const list = [...sum]
++                .map(([n, s]): [string, number, number, number] => [
++                    n,
++                    round(s[0] / 10, 2),
++                    round(s[1] / 10, 2),
++                    round(s[2])
++                ])
++                .filter(t => t[1] >= 0.05 || t[2] >= 0.05 || t[3] >= 1)
++                .sort((a, b) => b[1] - a[1]);
++            if (list.length) out[p.label] = list;
++        }
++        return out;
++    }
++
++    /** What each process has in memory: its own (anon), files (file), shared (shm), swapped out (swap). */
++    memory() {
++        const out: Record<string, Record<string, number>> = {};
++        for (const p of this.family) {
++            const s = parseTable(this.fs.read(`${this.proc}/${p.pid}/status`));
++            if (!s.VmRSS) continue;
++            out[p.label] = {
++                anon: mb(s.RssAnon ?? 0),
++                file: mb(s.RssFile ?? 0),
++                shm: mb(s.RssShmem ?? 0),
++                swap: mb(s.VmSwap ?? 0),
++                threads: s.Threads ?? 0
++            };
++        }
++        return out;
++    }
++
++    /** PSS: what processes share is split between them, so these can be added up. The kernel has to walk all pages for it. */
++    pss() {
++        const out: Record<string, Record<string, number>> = {};
++        for (const p of this.family) {
++            const s = parseTable(this.fs.read(`${this.proc}/${p.pid}/smaps_rollup`));
++            if (s.Pss === undefined) continue;
++            out[p.label] = {
++                pss: mb(s.Pss),
++                own: mb((s.Private_Clean ?? 0) + (s.Private_Dirty ?? 0)),
++                anon: mb(s.Pss_Anon ?? 0),
++                file: mb(s.Pss_File ?? 0),
++                shm: mb(s.Pss_Shmem ?? 0),
++                swap: mb(s.SwapPss ?? 0)
++            };
++        }
++        return out;
++    }
++
++    /** Graphics memory (MB) and how long the graphics chip worked (percent of the time) for each of our processes. */
++    graphics(at: number) {
++        const memory: Record<string, number> = {};
++        const busy = new Map<string, number>();
++        for (const p of this.family) {
++            if (!MAY_DRAW.test(p.label)) continue;
++            const seen = new Set<string>();
++            for (const fd of this.fs.list(`${this.proc}/${p.pid}/fdinfo`)) {
++                const i = parseFdinfo(this.fs.read(`${this.proc}/${p.pid}/fdinfo/${fd}`));
++                if (!i || seen.has(i.client)) continue;
++                seen.add(i.client);
++                memory[p.label] = (memory[p.label] ?? 0) + i.kb;
++                busy.set(p.label, (busy.get(p.label) ?? 0) + i.busyNs / 1e6);
++            }
++        }
++        const out: Record<string, { mb: number; busy?: number }> = {};
++        const rates = this.rates("graphics", at, busy);
++        for (const [k, kb] of Object.entries(memory)) {
++            const r = rates.get(k);
++            out[k] = { mb: mb(kb), ...(r === undefined ? {} : { busy: round(r / 10, 2) }) };
++        }
++        return out;
++    }
++
++    /** The whole machine: cores, memory, waiting, clocks, temperatures, battery. What is not there is left out. */
++    system(at: number) {
++        const out: Record<string, unknown> = {};
++        const values = new Map<string, number>();
++        for (const m of (this.fs.read(`${this.proc}/stat`) ?? "").matchAll(/^cpu(\d+) (.+)$/gm)) {
++            const f = m[2].trim().split(" ").map(Number);
++            values.set(`core ${m[1]}`, (f[0] + f[1] + f[2] + (f[5] ?? 0) + (f[6] ?? 0)) * TICK_MS);
++        }
++        for (const what of ["cpu", "memory", "io"]) {
++            const p = parsePressure(this.fs.read(`${this.proc}/pressure/${what}`));
++            if (!p) continue;
++            values.set(`${what} some`, p.some / 1000);
++            values.set(`${what} full`, p.full / 1000);
++        }
++        const rates = this.rates("system", at, values);
++        const cores = [...rates].filter(([k]) => k.startsWith("core ")).map(([, v]) => Math.round(v / 10));
++        if (cores.length) out.cores = cores;
++        const waiting: Record<string, number> = {};
++        for (const [k, v] of rates) if (!k.startsWith("core ") && v > 0) waiting[k] = round(v / 10, 2);
++        if (rates.has("cpu some")) out.waiting = waiting;
++
++        const m = parseTable(this.fs.read(`${this.proc}/meminfo`));
++        if (m.MemTotal)
++            out.mem = {
++                total: Math.round(m.MemTotal / 1024),
++                available: Math.round((m.MemAvailable ?? 0) / 1024),
++                free: Math.round((m.MemFree ?? 0) / 1024),
++                files: Math.round((m.Cached ?? 0) / 1024),
++                swapped: Math.round(((m.SwapTotal ?? 0) - (m.SwapFree ?? 0)) / 1024)
++            };
++        const zram = (this.fs.read(`${this.sys}/block/zram0/mm_stat`) ?? "").trim().split(/\s+/).map(Number);
++        if (zram.length > 2 && zram[0] > 0)
++            out.zram = { holds: Math.round(zram[0] / 2 ** 20), takes: Math.round(zram[2] / 2 ** 20) };
++
++        const number = (file: string) => {
++            const t = this.fs.read(file)?.trim();
++            return t && /^-?\d+$/.test(t) ? Number(t) : null;
++        };
++        const clocks: number[] = [];
++        for (const p of this.sorted(`${this.sys}/devices/system/cpu/cpufreq`, /^policy\d+$/)) {
++            const khz = number(`${this.sys}/devices/system/cpu/cpufreq/${p}/scaling_cur_freq`);
++            if (khz !== null) clocks.push(Math.round(khz / 1000));
++        }
++        if (clocks.length) out.mhz = clocks;
++        for (const d of this.fs.list(`${this.sys}/class/devfreq`)) {
++            if (!/gpu/i.test(d)) continue;
++            const hz = number(`${this.sys}/class/devfreq/${d}/cur_freq`);
++            if (hz !== null) out.gpuMhz = Math.round(hz / 1e6);
++        }
++        this.zones ??= this.sorted(`${this.sys}/class/thermal`, /^thermal_zone\d+$/).map(z => [
++            z,
++            (this.fs.read(`${this.sys}/class/thermal/${z}/type`) ?? z).trim()
++        ]);
++        const hot = this.zones
++            .map(([z, name]): [string, number] => [
++                name,
++                round((number(`${this.sys}/class/thermal/${z}/temp`) ?? 0) / 1000)
++            ])
++            .filter(([, c]) => c > 0 && c < 200)
++            .sort((a, b) => b[1] - a[1]);
++        if (hot.length) out.hottest = hot.slice(0, 5);
++
++        const [dir] = ownBatteries(this.fs, `${this.sys}/class/power_supply`);
++        if (dir) {
++            const [power, current, voltage] = ["power_now", "current_now", "voltage_now"].map(f =>
++                number(`${dir}/${f}`)
++            );
++            const watts =
++                power !== null ? power / 1e6 : current !== null && voltage ? (current * voltage) / 1e12 : null;
++            out.battery = {
++                percent: number(`${dir}/capacity`),
++                status: this.fs.read(`${dir}/status`)?.trim() ?? null,
++                watts: watts === null ? null : round(Math.abs(watts), 2)
++            };
++        }
++        return out;
++    }
++
++    private sorted(dir: string, what: RegExp) {
++        const n = (s: string) => Number(/\d+$/.exec(s)?.[0]);
++        return this.fs
++            .list(dir)
++            .filter(d => what.test(d))
++            .sort((a, b) => n(a) - n(b));
++    }
++}
++
++// ---- closer looks ---------------------------------------------------------------------------
++
++/** A box of a flame graph: name, its value with everything below, what is below. The same as in tools/cost-map.py. */
++export interface Box {
++    n: string;
++    v: number;
++    c?: Box[];
++}
++
++interface Frame {
++    functionName: string;
++    url: string;
++    lineNumber?: number;
++    columnNumber?: number;
++}
++
++function label(f: Frame) {
++    const name = functionName(f.functionName);
++    const where = scriptName(f.url);
++    if (!where) return name;
++    // Discord's functions have no names of their own: the place finds them again
++    const place =
++        f.lineNumber !== undefined && f.lineNumber >= 0 ? `:${f.lineNumber + 1}:${(f.columnNumber ?? 0) + 1}` : "";
++    return `${name} · ${where}${place}`;
++}
++
++interface Tree {
++    own: number;
++    kids: Map<string, Tree>;
++}
++
++/** Too small to matter is put together, so that a file stays small. */
++function toBox(n: string, tree: Tree, smallest: number, unit: number): Box {
++    const total = (t: Tree): number => t.own + [...t.kids.values()].reduce((s, k) => s + total(k), 0);
++    const kids: Box[] = [];
++    let rest = 0;
++    let count = 0;
++    for (const [name, k] of tree.kids) {
++        const v = total(k);
++        if (v >= smallest) kids.push(toBox(name, k, smallest, unit));
++        else if (v > 0) ((rest += v), count++);
++    }
++    kids.sort((a, b) => b.v - a.v);
++    if (rest) kids.push({ n: `${count} small ones`, v: round(rest / unit, 2) });
++    return { n, v: round(total(tree) / unit, 2), ...(kids.length ? { c: kids } : {}) };
++}
++
++export interface CpuProfile {
++    nodes: { id: number; callFrame: Frame; children?: number[] }[];
++    samples?: number[];
++    timeDeltas?: number[];
++}
++
++/**
++ * V8's CPU recording as a tree in ms. Time without work is only counted. In the main process "idle" means
++ * that no JavaScript ran: Chromium's own work there does not show.
++ */
++export function foldCpu(p: CpuProfile): { idle: number; busy: number; tree: Box } {
++    const own = new Map<number, number>();
++    const { samples = [], timeDeltas = [] } = p;
++    // the time between two samples belongs to the earlier one
++    for (let i = 0; i < samples.length; i++)
++        own.set(samples[i], (own.get(samples[i]) ?? 0) + Math.max(0, timeDeltas[i + 1] ?? 0));
++    const byId = new Map(p.nodes.map(n => [n.id, n]));
++    let idle = 0;
++    const root: Tree = { own: 0, kids: new Map() };
++    const add = (id: number, into: Tree) => {
++        const node = byId.get(id);
++        if (!node) return;
++        const { functionName: raw } = node.callFrame;
++        if (raw === "(idle)") return void (idle += own.get(id) ?? 0);
++        const name = label(node.callFrame);
++        let t = into.kids.get(name);
++        if (!t) into.kids.set(name, (t = { own: 0, kids: new Map() }));
++        t.own += own.get(id) ?? 0;
++        for (const c of node.children ?? []) add(c, t);
++    };
++    const top = p.nodes.find(n => n.callFrame.functionName === "(root)") ?? p.nodes[0];
++    for (const c of top?.children ?? []) add(c, root);
++    const whole = [...own.values()].reduce((s, v) => s + v, 0);
++    return {
++        idle: round(idle / 1000),
++        busy: round((whole - idle) / 1000),
++        tree: toBox("all", root, whole / 5000, 1000)
++    };
++}
++
++export interface HeapProfile {
++    head: HeapNode;
++}
++interface HeapNode {
++    callFrame: Frame;
++    selfSize: number;
++    children: HeapNode[];
++}
++
++/** JavaScript's memory by the function that asked for it, as a tree in KB. Only what is still in use, and only since the recording began. */
++export function foldHeap(p: HeapProfile): Box {
++    const root: Tree = { own: 0, kids: new Map() };
++    let whole = 0;
++    const add = (node: HeapNode, into: Tree) => {
++        whole += node.selfSize;
++        const name = label(node.callFrame);
++        let t = into.kids.get(name);
++        if (!t) into.kids.set(name, (t = { own: 0, kids: new Map() }));
++        t.own += node.selfSize;
++        for (const c of node.children) add(c, t);
++    };
++    for (const c of p.head.children) add(c, root);
++    return toBox("all", root, whole / 5000, 1024);
++}
++
++/**
++ * Chromium's areas whose parts are named by Chromium itself. The parts of all others are left out, only
++ * their sum counts: storage has a part for every site, with the site's name.
++ */
++const PARTS =
++    /^(v8|malloc|partition_alloc|blink_gc|blink_objects|web_cache|skia|canvas|font_caches|cc|gpu|media)(\/|$)/;
++
++/**
++ * Chromium's memory dump with its sizes and nothing else, in Chromium's own layout, so that
++ * tools/cost-map.py reads it. The texts in it (folders, names of databases) are dropped.
++ */
++export function thinDump(events: any[]): any[] {
++    const out: any[] = [];
++    for (const e of events) {
++        if (e?.ph === "M" && (e.name === "process_name" || e.name === "thread_name"))
++            out.push({ ph: "M", name: e.name, pid: e.pid, tid: e.tid, args: { name: String(e.args?.name ?? "") } });
++        const allocators = e?.ph === "v" ? e.args?.dumps?.allocators : null;
++        if (!allocators) continue;
++        const thin: Record<string, unknown> = {};
++        for (const [name, a] of Object.entries<any>(allocators)) {
++            if (!/^[\w./:-]{1,160}$/.test(name) || (name.includes("/") && !PARTS.test(name))) continue;
++            // single tiles and pictures: too many. An address has no business here, but be sure
++            if (/mailbox_|\/tile_|https?[:_]|\d{15,}/.test(name)) continue;
++            const attrs: Record<string, unknown> = {};
++            for (const k of ["size", "effective_size"]) {
++                const s = a?.attrs?.[k];
++                if (s?.type === "scalar" && /^[0-9a-f]{1,16}$/i.test(s.value))
++                    attrs[k] = { type: "scalar", value: s.value };
++            }
++            if (Object.keys(attrs).length) thin[name] = { attrs };
++        }
++        out.push({ ph: "v", pid: e.pid, name: e.name, args: { dumps: { allocators: thin } } });
++    }
++    return out;
++}
++
++// ---- the page's counters --------------------------------------------------------------------
++
++/** Chromium's page counters that only grow, and what they are called in the log (seconds become percent of the time). */
++const GROWS: Record<string, string> = {
++    ScriptDuration: "script",
++    LayoutDuration: "layout",
++    RecalcStyleDuration: "style",
++    V8CompileDuration: "compile",
++    TaskDuration: "tasks",
++    LayoutCount: "layouts",
++    RecalcStyleCount: "styles"
++};
++const NOW: Record<string, string> = {
++    Nodes: "nodes",
++    JSEventListeners: "listeners",
++    LayoutObjects: "boxes",
++    Documents: "documents",
++    DetachedScriptStates: "detached",
++    RTCPeerConnections: "connections",
++    WorkerGlobalScopes: "workers"
++};
++
++/** Turns Performance.getMetrics into a line; a new page starts from zero. */
++export class PageCounters {
++    private last: { at: number; values: Record<string, number> } | null = null;
++
++    line(metrics: { name: string; value: number }[], at: number) {
++        const v = Object.fromEntries(metrics.map(m => [m.name, m.value]));
++        const out: Record<string, number> = {
++            heap: round((v.JSHeapUsedSize ?? 0) / 2 ** 20),
++            heapTotal: round((v.JSHeapTotalSize ?? 0) / 2 ** 20)
++        };
++        for (const [k, name] of Object.entries(NOW)) if (v[k] !== undefined) out[name] = v[k];
++        const before = this.last;
++        this.last = { at, values: v };
++        const seconds = before ? (at - before.at) / 1000 : 0;
++        if (before && seconds > 0 && (v.TaskDuration ?? 0) >= (before.values.TaskDuration ?? 0)) {
++            for (const [k, name] of Object.entries(GROWS)) {
++                const rate = ((v[k] ?? 0) - (before.values[k] ?? 0)) / seconds;
++                if (rate >= 0) out[name] = round(k.endsWith("Count") ? rate : rate * 100, 2);
++            }
++        }
++        return out;
++    }
++}
++
++// ---- when to look closer --------------------------------------------------------------------
++
++export interface Situation {
++    call: boolean;
++    stream: boolean;
++    window: boolean;
++}
++
++/** Things need this long to settle after a change. */
++export const SETTLE_MS = 45_000;
++/** The window opens and closes often: this much is enough for it, or a stream might never get its look. */
++const WINDOW_SETTLE_MS = 15_000;
++const APART_MS = 120_000;
++const AGAIN_MS = 600_000;
++
++/**
++ * A closer look makes the page stand still for a moment, and a stream's pictures go through the page. So
++ * there is one when something is going on for the first time (a call, a stream, the SteamVR window), once
++ * it has settled, and then one every ten minutes, but not during a stream.
++ */
++export class LookPlan {
++    private situation = "";
++    private readyAt: number;
++    private lookedAt = -Infinity;
++    private readonly seen = new Set<string>();
++
++    /** `speed` below 1 makes all times shorter (tests). */
++    constructor(
++        now: number,
++        private readonly speed = 1
++    ) {
++        this.readyAt = now + SETTLE_MS * speed;
++    }
++
++    is(s: Situation, now: number) {
++        const key = [s.call && "call", s.stream && "stream", s.window && "window"].filter(Boolean).join("+") || "quiet";
++        if (key === this.situation) return;
++        const rest = (k: string) => k.replace(/\+?window$|^quiet$/, "");
++        const settle = this.situation && rest(key) === rest(this.situation) ? WINDOW_SETTLE_MS : SETTLE_MS;
++        this.situation = key;
++        this.readyAt = Math.max(this.readyAt, now + settle * this.speed);
++    }
++
++    /** What to look at now, if anything: `first` when this situation was never looked at before. */
++    due(now: number): { situation: string; first: boolean } | null {
++        const first = !this.seen.has(this.situation);
++        if (!this.situation || now < this.readyAt) return null;
++        if (now - this.lookedAt < (first ? APART_MS : AGAIN_MS) * this.speed) return null;
++        if (!first && this.situation.includes("stream")) return null;
++        this.lookedAt = now;
++        this.seen.add(this.situation);
++        return { situation: this.situation, first };
++    }
++}
++
++// ---- how much is kept -----------------------------------------------------------------------
++
++export const LIMITS = {
++    /** One recording ends here. */
++    run: 200 * 2 ** 20,
++    /** All together; the oldest go first. */
++    all: 500 * 2 ** 20,
++    /** Never fill the headset. */
++    free: 1024 ** 3
++};
++
++/** Which old recordings have to go so that a new one has room: names sort by date. */
++export function toDelete(runs: { name: string; bytes: number }[], all = LIMITS.all, room = LIMITS.run): string[] {
++    const sorted = [...runs].sort((a, b) => (a.name < b.name ? 1 : -1)); // newest first
++    let sum = room;
++    return sorted.filter(r => (sum += r.bytes) > all).map(r => r.name);
++}
++
++/** 2026-12-26_18-03-11, in the headset's own time. */
++export function runName(d: Date) {
++    const p = (n: number) => String(n).padStart(2, "0");
++    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
++}
+diff --git a/src/main/frameDetailWorker.ts b/src/main/frameDetailWorker.ts
+new file mode 100644
+index 0000000..2cd49a1
+--- /dev/null
++++ b/src/main/frameDetailWorker.ts
+@@ -0,0 +1,246 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Detailed logging, the recorder: a thread of its own in the main process ("fc-detail"), so that
++// reading /proc and writing files never holds up the app. The main thread sends it what happened and
++// what the page reported; it adds what Linux counts. See frameDetail.ts.
++//
++//   <folder>/<date and time>/log.jsonl       one JSON object per line
++//   <folder>/<date and time>/<what>-<n>.json.gz   the closer looks
++
++import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "fs";
++import { join } from "path";
++import { parentPort, workerData } from "worker_threads";
++import { gunzipSync, gzipSync } from "zlib";
++
++import { clean, type DetailRecord } from "shared/frameDetail";
++
++import { type Files, foldCpu, foldHeap, LIMITS, runName, Sampler, thinDump, toDelete } from "./frameDetailCore";
++
++export interface RecorderOptions {
++    folder: string;
++    home: string;
++    mainPid: number;
++    /** Written first. */
++    about: Record<string, unknown>;
++    /** ms between two samples; the slower ones are every 5th and every 15th. */
++    everyMs: number;
++    /** Becomes 1 when the last line is written: the app waits for it when it ends. */
++    stopped?: Int32Array;
++    proc?: string;
++    sys?: string;
++    limits?: Partial<typeof LIMITS>;
++}
++
++export type ToRecorder =
++    | { do: "write"; at: number; record: DetailRecord }
++    | { do: "look"; at: number; what: "cpu" | "heap" | "memory"; of: string; situation: string; data: any }
++    | { do: "page"; at: number; pid: number }
++    | { do: "stop"; at: number; why: string };
++
++export type FromRecorder = {
++    recording: boolean;
++    since: number;
++    bytes: number;
++    trouble: "space" | "full" | "failed" | null;
++};
++
++/** Our own log lines after which there is a process more or less. */
++const NEW_PROCESS = /hw-encode (start|stopped)|helper (ready|exited)|camera (started|stopped)/;
++
++const o = workerData as RecorderOptions;
++const PROC = o.proc ?? "/proc";
++const limits = { ...LIMITS, ...o.limits };
++const files: Files = {
++    read(file: string) {
++        try {
++            return readFileSync(file, "utf8");
++        } catch {
++            return null; // gone, or not ours to read
++        }
++    },
++    list(dir: string) {
++        try {
++            return readdirSync(dir);
++        } catch {
++            return [];
++        }
++    }
++};
++
++const SLEPT_MS = 3000;
++const since = Date.now();
++let run = "";
++let bytes = 0;
++let looks = 0;
++let trouble: FromRecorder["trouble"] = null;
++let timer: ReturnType<typeof setInterval> | null = null;
++
++const tell = () =>
++    parentPort!.postMessage({ recording: !trouble && !!timer, since, bytes, trouble } satisfies FromRecorder);
++
++function stop(why: FromRecorder["trouble"]) {
++    if (timer) clearInterval(timer);
++    timer = null;
++    trouble = why;
++    tell();
++}
++
++const freeBytes = () => {
++    const s = statfsSync(o.folder);
++    return s.bavail * s.bsize;
++};
++
++function put(file: string, data: string | Buffer, append: boolean) {
++    if (trouble) return;
++    try {
++        if (append) appendFileSync(file, data, { mode: 0o600 });
++        else writeFileSync(file, data, { mode: 0o600 });
++        bytes += data.length;
++    } catch {
++        return stop("failed"); // no room, or the folder is gone
++    }
++    if (bytes > limits.run) stop("full");
++}
++
++function write(at: number, record: DetailRecord) {
++    const { k, ...rest } = clean(record, o.home) as DetailRecord;
++    put(join(run, "log.jsonl"), JSON.stringify({ t: Math.round((at - since) / 10) / 100, k, ...rest }) + "\n", true);
++}
++
++function tidy() {
++    const runs = files
++        .list(o.folder)
++        .filter(n => /^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$/.test(n)) // only what this recorder made
++        .map(name => {
++            const dir = join(o.folder, name);
++            const sizes = files.list(dir).map(f => {
++                try {
++                    return statSync(join(dir, f)).size;
++                } catch {
++                    return 0;
++                }
++            });
++            return { name, bytes: sizes.reduce((a, b) => a + b, 0) };
++        });
++    for (const name of toDelete(runs, limits.all, limits.run))
++        rmSync(join(o.folder, name), { recursive: true, force: true });
++}
++
++/** A folder of its own, also when the switch goes off and on within one second. */
++function makeRun() {
++    for (let second = 0; second < 60; second++) {
++        run = join(o.folder, runName(new Date(since + second * 1000)));
++        try {
++            return mkdirSync(run, { mode: 0o700 });
++        } catch (e) {
++            if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
++        }
++    }
++    throw new Error("no free folder name");
++}
++
++/**
++ * The headset slept: the clock went on, the time since the start of the system did not. Asking Electron for
++ * this would make every sleep wait for the app.
++ */
++let ahead = Date.now() - performance.now();
++function sleptBefore(at: number) {
++    const before = ahead;
++    ahead = at - performance.now();
++    if (ahead - before > SLEPT_MS)
++        write(at, { k: "event", what: "slept", seconds: Math.round((ahead - before) / 1000) });
++}
++
++const sampler = new Sampler(files, o.mainPid, o.proc, o.sys);
++let n = 0;
++let hurry = false;
++
++function sample() {
++    const at = Date.now();
++    try {
++        sleptBefore(at);
++        const slow = n % 5 === 0;
++        const slowest = n % 15 === 0;
++        n++;
++        // a new process (ffmpeg, the helper) shows up at once when something happened
++        if (slow || hurry) write(at, { k: "others", ...sampler.look(at) });
++        hurry = false;
++        write(at, { k: "cpu", p: sampler.cpu(at) });
++        write(at, { k: "sys", ...sampler.system(at) });
++        if (slow) {
++            write(at, { k: "threads", p: sampler.threads(at) });
++            write(at, { k: "mem", p: sampler.memory() });
++        }
++        if (slowest) {
++            write(at, { k: "pss", p: sampler.pss() });
++            const graphics = sampler.graphics(at);
++            if (Object.keys(graphics).length) write(at, { k: "graphics", p: graphics });
++            if (freeBytes() < limits.free) stop("space");
++        }
++        if (slow) tell();
++    } catch (e) {
++        write(at, { k: "error", what: "sample", text: String(e) });
++    }
++}
++
++function look(m: Extract<ToRecorder, { do: "look" }>) {
++    const number = String(++looks).padStart(2, "0");
++    const name = `${m.what}-${m.of}-${number}.json.gz`;
++    let result: Record<string, unknown>;
++    if (m.what === "cpu") result = { ...foldCpu(m.data) };
++    else if (m.what === "heap") result = { tree: foldHeap(m.data) };
++    else
++        result = {
++            processes: sampler.processes(),
++            events: thinDump(JSON.parse(gunzipSync(m.data).toString()).traceEvents)
++        };
++    const t = Math.round((m.at - since) / 10) / 100;
++    put(join(run, name), gzipSync(JSON.stringify({ t, situation: m.situation, ...result })), false);
++    write(m.at, { k: "look", what: m.what, of: m.of, situation: m.situation, file: name });
++}
++
++parentPort!.on("message", (m: ToRecorder) => {
++    try {
++        if (m.do === "write") {
++            // SteamVR gives the number of the game's process
++            if (m.record.k === "helper")
++                m.record.game = (files.read(`${PROC}/${Number(m.record.game)}/comm`) ?? "none").trim();
++            write(m.at, m.record);
++            if (m.record.k === "event" || NEW_PROCESS.test(String(m.record.text))) hurry = true;
++        } else if (m.do === "look") look(m);
++        else if (m.do === "page") {
++            if (sampler.page !== m.pid) hurry = true;
++            sampler.page = m.pid;
++        } else {
++            write(m.at, { k: "stop", why: m.why });
++            if (timer) clearInterval(timer);
++            timer = null;
++            if (o.stopped) {
++                Atomics.store(o.stopped, 0, 1);
++                Atomics.notify(o.stopped, 0);
++            }
++            parentPort!.close();
++        }
++    } catch (e) {
++        write(Date.now(), { k: "error", what: m.do, text: String(e) });
++    }
++});
++
++try {
++    mkdirSync(o.folder, { recursive: true, mode: 0o700 });
++    tidy();
++    if (freeBytes() < limits.free) stop("space");
++    else {
++        makeRun();
++        timer = setInterval(sample, o.everyMs);
++        write(since, { k: "start", at: new Date(since).toISOString(), ...o.about });
++        sample();
++        tell();
++    }
++} catch {
++    stop("failed");
++}
+diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
+index 15ce028..adc1c72 100644
+--- a/src/main/frameEncoder.ts
++++ b/src/main/frameEncoder.ts
+@@ -171,6 +171,9 @@ function killGroup(proc: ChildProcess, sig: NodeJS.Signals) {
+ }
+ 
+ let current: { proc: ChildProcess; target: WebContents } | null = null;
++/** Counted since the start, for the detailed log. */
++const delivered = { pictures: 0, keys: 0, bytes: 0 };
++export const encoderFigures = () => ({ running: !!current, ...delivered });
+ /** How the latest encoder was started, the scaler it ended up with included. */
+ let lastOptions: HwEncodeOptions | null = null;
+ let holdsCamera = false;
+@@ -240,6 +243,9 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+         }
+         lastUnitAt = Date.now();
+         firstUnitAt ||= lastUnitAt;
++        delivered.pictures++;
++        delivered.keys += au.key ? 1 : 0;
++        delivered.bytes += au.data.length;
+         if (current === me && !target.isDestroyed()) {
+             target.send(IpcEvents.FRAME_HWENC_AU, au.data, au.key, o.streamId, o.take ?? 0);
+         }
+diff --git a/src/main/frameOverlay.ts b/src/main/frameOverlay.ts
+index a629811..9157d43 100644
+--- a/src/main/frameOverlay.ts
++++ b/src/main/frameOverlay.ts
+@@ -28,12 +28,14 @@ import {
+     decodeKeyHex,
+     encodeFrameHeader,
+     encodeShmHeader,
++    FIGURES_LINE,
+     Fit,
+     fitInto,
+     FRAME_HEADER_OFFSET,
+     frameLine,
+     fromOverlay,
+     HEALTHY_RUN_MS,
++    HelperFigures,
+     HelperMessage,
+     InputMapper,
+     isCallAction,
+@@ -115,6 +117,8 @@ export interface FrameOverlayOptions {
+     forceExitMs?: number;
+     /** The helper crashes over and over, or SteamVR's compositor is gone: it is off now and should stay off. */
+     onTrouble?: (trouble: "helper" | "compositor") => void;
++    /** The helper's answer to figures(). */
++    onFigures?: (f: HelperFigures) => void;
+     /** How often the compositor is looked for, and where processes are listed (tests). */
+     watchMs?: number;
+     procDir?: string;
+@@ -176,6 +180,7 @@ export class FrameOverlay {
+     private starts = 0;
+     private framesSent = 0;
+     private framesSkipped = 0;
++    private readonly copied = { bytes: 0, ms: 0 };
+     private gaveUp = false;
+     private readonly keyboard: KeyboardRouter;
+     private readonly toldKeyboard = new Set<string>(); // each choice is logged once per run
+@@ -250,6 +255,19 @@ export class FrameOverlay {
+         };
+     }
+ 
++    /** What the window costs, counted since the start, for the detailed log. The helper's own figures come through onFigures. */
++    figures() {
++        this.send(FIGURES_LINE);
++        return {
++            connected: this.connected,
++            visible: this.visible,
++            frames: this.framesSent,
++            skipped: this.framesSkipped,
++            mb: Math.round(this.copied.bytes / 2 ** 20),
++            ms: Math.round(this.copied.ms)
++        };
++    }
++
+     async start() {
+         this.stopping = false;
+         rmSync(this.o.shmPath, { force: true });
+@@ -691,6 +709,9 @@ export class FrameOverlay {
+             case "bar_click":
+                 this.onBarClick(m.id);
+                 break;
++            case "figures":
++                this.o.onFigures?.(m);
++                break;
+             case "error":
+                 this.log(`helper reports error ${m.code}: ${m.msg}`);
+                 break;
+@@ -842,6 +863,7 @@ export class FrameOverlay {
+             this.framesSkipped++;
+             return;
+         }
++        const startedAt = performance.now();
+         let size = image.getSize();
+         if (!size.width || !size.height) return;
+         // a window that the screen made bigger or smaller is shown as a whole, with bars
+@@ -886,6 +908,8 @@ export class FrameOverlay {
+             writeSync(this.shmFd, encodeFrameHeader(this.counter, slot, rect), 0, 32, FRAME_HEADER_OFFSET);
+             this.conn.write(frameLine(this.counter, slot, rect));
+             this.framesSent++;
++            this.copied.bytes += bitmap.length;
++            this.copied.ms += performance.now() - startedAt;
+         } catch (e) {
+             this.log(`frame copy failed: ${String(e)}`);
+             return;
+diff --git a/src/main/frameOverlayCore.ts b/src/main/frameOverlayCore.ts
+index 511c4cd..6f425cb 100644
+--- a/src/main/frameOverlayCore.ts
++++ b/src/main/frameOverlayCore.ts
+@@ -179,6 +179,8 @@ export function frameLine(n: number, slot: number, r: Rect) {
+     return `{"t":"frame","n":${n},"slot":${slot},"x":${r.x},"y":${r.y},"w":${r.w},"h":${r.h}}\n`;
+ }
+ export const QUIT_LINE = `{"t":"quit"}\n`;
++/** Asks for the helper's figures; one from before 0.28.0 does not know it and says nothing. */
++export const FIGURES_LINE = `{"t":"figures"}\n`;
+ export const RESTART_ACK_LINE = `{"t":"restart_ack"}\n`;
+ export const QUIT_ACK_LINE = `{"t":"quit_ack"}\n`;
+ /** The answer to "hello" when no earlier helper of this run told us about the window: open it as after a start. */
+@@ -187,6 +189,12 @@ export const WIN_FRESH_LINE = `{"t":"win","fresh":1}\n`;
+ /** Where the page is used: the tab in the SteamVR menu, or the floating window. */
+ export type Surface = "tab" | "win";
+ 
++/** What the helper counted since its start: its own work, and what SteamVR says about the running game. Times are sums in ms. */
++export interface HelperFigures {
++    t: "figures";
++    [name: string]: string | number;
++}
++
+ export type HelperMessage =
+     | {
+           t: "hello";
+@@ -210,6 +218,7 @@ export type HelperMessage =
+     | { t: "visible"; v: 0 | 1 }
+     | { t: "mouse"; k: "move" | "down" | "up"; x: number; y: number; b: number }
+     | { t: "scroll"; dx: number; dy: number }
++    | HelperFigures
+     | { t: "error"; code: number; msg: string }
+     | { t: "bye"; quit?: number };
+ 
+diff --git a/src/main/framePower.ts b/src/main/framePower.ts
+index f296c2e..7e60045 100644
+--- a/src/main/framePower.ts
++++ b/src/main/framePower.ts
+@@ -14,6 +14,7 @@ import { powerMonitor } from "electron";
+ import { IpcEvents } from "shared/IpcEvents";
+ 
+ import { IS_GAMESCOPE } from "./frame";
++import { leaveDebugger, useDebugger, usesDebugger } from "./frameDebugger";
+ import { describe, POLL_MS, PowerProfile, type PowerState } from "./framePowerCore";
+ import { mainWin } from "./mainWindow";
+ import { Settings } from "./settings";
+@@ -22,7 +23,6 @@ import { handle } from "./utils/ipcWrappers";
+ const ROOT = process.env.FRAME_CORD_SYSFS || "/sys/class/power_supply";
+ 
+ let power: PowerProfile | null = null;
+-let attached = false;
+ 
+ function electronOnBattery() {
+     try {
+@@ -36,29 +36,20 @@ function webContents() {
+     return mainWin && !mainWin.isDestroyed() ? mainWin.webContents : null;
+ }
+ 
+-/** Reduced motion on in Lite, off (debugger detached) in Full. Never conflicts with --remote-debugging-port. */
++const reducedMotion = (on: boolean) => ({ features: on ? [{ name: "prefers-reduced-motion", value: "reduce" }] : [] });
++
++/** Reduced motion on in Lite, off in Full. */
+ function applyEmulation(lite: boolean) {
+     const wc = webContents();
+-    if (!wc) return;
++    if (!wc || (!lite && !usesDebugger(wc, "power"))) return;
+     try {
+-        if (lite) {
+-            if (!wc.debugger.isAttached()) {
+-                wc.debugger.attach("1.3");
+-                attached = true;
+-            }
+-            if (attached) {
+-                void wc.debugger
+-                    .sendCommand("Emulation.setEmulatedMedia", {
+-                        features: [{ name: "prefers-reduced-motion", value: "reduce" }]
+-                    })
+-                    .catch(e => console.log("[FrameCord] power emulation failed", String(e)));
+-            }
+-        } else if (attached) {
+-            attached = false;
+-            if (wc.debugger.isAttached()) wc.debugger.detach();
+-        }
++        if (lite) useDebugger(wc, "power");
++        // closing the connection would end it too, but somebody else may keep that open
++        void wc.debugger
++            .sendCommand("Emulation.setEmulatedMedia", reducedMotion(lite))
++            .catch(e => lite && console.log("[FrameCord] power emulation failed", String(e)));
++        if (!lite) leaveDebugger(wc, "power");
+     } catch (e) {
+-        attached = false;
+         console.log("[FrameCord] power emulation unavailable", String(e));
+     }
+ }
+diff --git a/src/main/framePowerCore.ts b/src/main/framePowerCore.ts
+index ba3aa9c..7823a2c 100644
+--- a/src/main/framePowerCore.ts
++++ b/src/main/framePowerCore.ts
+@@ -32,13 +32,8 @@ export interface BatteryReading {
+     discharging: boolean;
+ }
+ 
+-export function readBattery(fs: PowerFs, root: string): BatteryReading {
+-    const res: BatteryReading = {
+-        present: false,
+-        status: null,
+-        capacity: null,
+-        discharging: false
+-    };
++/** The folders of the headset's own batteries, without those of controllers and headphones. */
++export function ownBatteries(fs: PowerFs, root: string): string[] {
+     const batteries = fs
+         .list(root)
+         .sort()
+@@ -49,7 +44,17 @@ export function readBattery(fs: PowerFs, root: string): BatteryReading {
+         .filter(b => b.scope !== "Device");
+     // If a battery says it is the system's, ignore the others (a peripheral without a scope file)
+     const system = batteries.filter(b => b.scope === "System");
+-    for (const { dir } of system.length ? system : batteries) {
++    return (system.length ? system : batteries).map(b => b.dir);
++}
++
++export function readBattery(fs: PowerFs, root: string): BatteryReading {
++    const res: BatteryReading = {
++        present: false,
++        status: null,
++        capacity: null,
++        discharging: false
++    };
++    for (const dir of ownBatteries(fs, root)) {
+         const status = (fs.read(`${dir}/status`) ?? "").trim() || null;
+         const cap = parseInt(fs.read(`${dir}/capacity`) ?? "", 10);
+         if (!res.present) {
+diff --git a/src/main/frameWindow.ts b/src/main/frameWindow.ts
+index af13d2f..1133556 100644
+--- a/src/main/frameWindow.ts
++++ b/src/main/frameWindow.ts
+@@ -19,6 +19,7 @@ import { DATA_DIR } from "./constants";
+ import { IS_GAMESCOPE } from "./frame";
+ import { FrameOverlay } from "./frameOverlay";
+ import {
++    type HelperFigures,
+     helperWindowArgs,
+     isLayout,
+     isWindowAction,
+@@ -100,6 +101,11 @@ export function registerFrameWindow() {
+ 
+ let started = false;
+ 
++/** For the detailed log: what the window costs, null while there is none. The helper answers through onHelperFigures. */
++export const windowFigures = () => current?.figures() ?? null;
++let helperFigures: (f: HelperFigures) => void = () => {};
++export const onHelperFigures = (cb: typeof helperFigures) => void (helperFigures = cb);
++
+ /** Starts the overlay for the main window (once), if it is on. Never throws. */
+ export function startFrameWindow(wc: WebContents) {
+     if (!OVERLAY || started) return;
+@@ -127,6 +133,7 @@ export function startFrameWindow(wc: WebContents) {
+                 disarmGuard(GUARD_FILE);
+                 app.exit(0);
+             },
++            onFigures: f => helperFigures(f),
+             onTrouble: t => {
+                 trouble = t;
+                 tripGuard(GUARD_FILE, t);
+diff --git a/src/main/main.ts b/src/main/main.ts
+index f32ee8b..ff9fd5c 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -20,6 +20,7 @@ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+ import { LEAN, LEAN_DISABLED_FEATURES, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
+ import { registerFrameCamera } from "./frameCamera";
++import { registerFrameDetail } from "./frameDetail";
+ import { registerFrameEncoder } from "./frameEncoder";
+ import { refreshLauncher } from "./frameLauncher";
+ import { startFrameLog } from "./frameLog";
+@@ -50,6 +51,7 @@ export let enableHardwareAcceleration = true;
+ function init() {
+     // we hold the single instance lock (or replace the old instance in dev): now the log file is ours
+     startFrameLog();
++    registerFrameDetail();
+     setAsDefaultProtocolClient("discord");
+ 
+     const { disableSmoothScroll, hardwareAcceleration, hardwareVideoAcceleration, hardwareVideoEncoding } =
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 9eb1549..897efcc 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -8,6 +8,7 @@ import type { Node } from "@vencord/venmic";
+ import { ipcRenderer } from "electron/renderer";
+ import type { UpdateState } from "main/frameUpdateCore";
+ import type { IpcMessage, IpcResponse } from "main/ipcCommands";
++import type { DetailRecord, DetailStatus } from "shared/frameDetail";
+ import type { Settings } from "shared/settings";
+ import type { KeybindStatus } from "shared/utils/keybind";
+ 
+@@ -134,6 +135,17 @@ export const VesktopNative = {
+         reset: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESET),
+         restart: () => invoke<void>(IpcEvents.FRAME_WINDOW_RESTART)
+     },
++    /** Frame Cord: detailed logging for tests (main/frameDetail.ts). */
++    frameDetail: {
++        get: () => invoke<DetailStatus | null>(IpcEvents.FRAME_DETAIL_GET),
++        onChange: (cb: (s: DetailStatus) => void) => {
++            const l = (_: unknown, s: DetailStatus) => cb(s);
++            ipcRenderer.on(IpcEvents.FRAME_DETAIL_CHANGED, l);
++            return () => void ipcRenderer.off(IpcEvents.FRAME_DETAIL_CHANGED, l);
++        },
++        /** What the page saw. Written down only while the switch is on. */
++        report: (r: DetailRecord) => invoke<void>(IpcEvents.FRAME_DETAIL_PAGE, r)
++    },
+     /** Frame Cord: power-aware Full/Lite profile (Steam Frame only). */
+     framePower: {
+         get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
+diff --git a/src/renderer/components/settings/FrameDetail.tsx b/src/renderer/components/settings/FrameDetail.tsx
+new file mode 100644
+index 0000000..c786f76
+--- /dev/null
++++ b/src/renderer/components/settings/FrameDetail.tsx
+@@ -0,0 +1,55 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { Text } from "@vencord/types/components";
++import { useEffect, useState } from "@vencord/types/webpack/common";
++import type { DetailStatus } from "shared/frameDetail";
++
++import { SimpleErrorBoundary } from "../SimpleErrorBoundary";
++import { SettingsComponent } from "./Settings";
++import { VesktopSettingsSwitch } from "./VesktopSettingsSwitch";
++
++const WHY = {
++    space: "Not recording: less than 1 GB is free on the headset.",
++    full: "This recording is full (200 MB). Switch it off and on again to start a new one.",
++    failed: "Not recording: the files could not be written."
++};
++
++function describe(s: DetailStatus) {
++    if (s.trouble) return WHY[s.trouble];
++    if (!s.recording || !s.since) return "Starting…";
++    const time = new Date(s.since).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
++    return `Recording since ${time}, ${(s.bytes / 2 ** 20).toFixed(1)} MB so far. It is saved in ${s.folder}.`;
++}
++
++export const FrameDetailSection: SettingsComponent = ({ settings }) => {
++    const [status, setStatus] = useState<DetailStatus | null>(null);
++    useEffect(() => {
++        let alive = true;
++        VesktopNative.frameDetail
++            .get()
++            .then(s => alive && setStatus(s))
++            .catch(() => {});
++        const off = VesktopNative.frameDetail.onChange(s => setStatus(s));
++        return () => {
++            alive = false;
++            off();
++        };
++    }, []);
++
++    const on = settings.frameDetailedLog === true;
++    return (
++        <SimpleErrorBoundary>
++            <VesktopSettingsSwitch
++                title="Detailed logging"
++                description="For tests: writes down what Frame Cord, calls, streams and the headset use. No messages and no names of people or servers. Stays on until you switch it off."
++                value={on}
++                onChange={v => (settings.frameDetailedLog = v)}
++            />
++            {on && status && <Text size="sm">{describe(status)}</Text>}
++        </SimpleErrorBoundary>
++    );
++};
+diff --git a/src/renderer/frame/detail.ts b/src/renderer/frame/detail.ts
+new file mode 100644
+index 0000000..82d1080
+--- /dev/null
++++ b/src/renderer/frame/detail.ts
+@@ -0,0 +1,287 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Detailed logging, the page's side (main/frameDetail.ts has the whole picture). Every 10 s, and only
++// while the switch in the settings is on: what the call and the streams send and get, moments in which
++// the page hung, and what is open, by kind. Numbers only: no ids, no names, no texts of Discord.
++
++import { type DetailRecord, type DetailStatus, functionName, scriptName, viewOf } from "shared/frameDetail";
++
++import { DiscordCall } from "./overlayCallBar";
++import { isFrame } from "./sources";
++import { getConnections, hardwareSenders } from "./streamStats";
++
++type Any = any;
++
++const round = (n: number, digits = 1) => Math.round(n * 10 ** digits) / 10 ** digits;
++
++// ---- calls and streams ------------------------------------------------------------------------
++
++/** Counters of WebRTC only grow: this keeps the last values of one connection and gives the difference. */
++export class RtcFigures {
++    private last = new Map<string, { at: number; values: Record<string, number> }>();
++
++    /** One line per stream that sends or gets something; voices that arrive are put together. */
++    lines(report: Iterable<[string, Any]> | Any, at: number): Record<string, unknown>[] {
++        const all = new Map<string, Any>();
++        report.forEach((s: Any) => all.set(s.id, s));
++        const out: Record<string, unknown>[] = [];
++        const voices = { streams: 0, talking: 0, kbps: 0, lost: 0, hidden: 0, jitterMs: 0 };
++        for (const [id, s] of all) {
++            const sends = s.type === "outbound-rtp";
++            if (!sends && s.type !== "inbound-rtp") continue;
++            const d = this.since(id, at, s);
++            if (!d) continue;
++            const per = (what: string) => (d.values[what] ?? 0) / d.seconds;
++            const each = (what: string, count: string) =>
++                d.values[count] > 0 ? round(((d.values[what] ?? 0) / d.values[count]) * 1000, 2) : null;
++            const kbps = round((per(sends ? "bytesSent" : "bytesReceived") * 8) / 1000);
++            if (s.kind === "audio" && !sends) {
++                voices.streams++;
++                if (kbps > 8) voices.talking++; // silence is a trickle
++                voices.kbps = round(voices.kbps + kbps);
++                voices.lost += d.values.packetsLost ?? 0;
++                // who says nothing sends nothing, and that gap is not a fault
++                voices.hidden += Math.max(0, (d.values.concealedSamples ?? 0) - (d.values.silentConcealedSamples ?? 0));
++                voices.jitterMs = Math.max(voices.jitterMs, round((s.jitter ?? 0) * 1000));
++                continue;
++            }
++            const other = s.remoteId ? all.get(s.remoteId) : undefined;
++            out.push({
++                way: sends ? "out" : "in",
++                kind: s.kind,
++                codec: String(all.get(s.codecId)?.mimeType ?? "").replace(/^\w+\//, ""),
++                kbps,
++                ...(sends
++                    ? {
++                          lostThere: other?.fractionLost ?? null,
++                          roundTripMs: other?.roundTripTime === undefined ? null : round(other.roundTripTime * 1000)
++                      }
++                    : { lost: d.values.packetsLost ?? 0, jitterMs: round((s.jitter ?? 0) * 1000) }),
++                ...(s.kind === "video" && {
++                    size: `${s.frameWidth ?? 0}x${s.frameHeight ?? 0}`,
++                    fps: round(per(sends ? "framesEncoded" : "framesDecoded")),
++                    msPerPicture: each(
++                        sends ? "totalEncodeTime" : "totalDecodeTime",
++                        sends ? "framesEncoded" : "framesDecoded"
++                    ),
++                    ...(!sends && { dropped: d.values.framesDropped ?? 0 }),
++                    keys: d.values[sends ? "keyFramesEncoded" : "keyFramesDecoded"] ?? 0,
++                    asked: (d.values.pliCount ?? 0) + (d.values.firCount ?? 0),
++                    by: s.encoderImplementation ?? s.decoderImplementation ?? null,
++                    ...(sends && { limitedBy: s.qualityLimitationReason ?? null }),
++                    // Go Live through the headset's own encoder: viewers do not get what these numbers say
++                    ...(sends && hardwareSenders.has(s.ssrc) && { placeholder: true })
++                })
++            });
++        }
++        if (voices.streams) out.push({ way: "in", kind: "voices", ...voices });
++        for (const id of this.last.keys()) if (!all.has(id)) this.last.delete(id);
++        return out;
++    }
++
++    private since(id: string, at: number, s: Any) {
++        const values: Record<string, number> = {};
++        for (const [k, v] of Object.entries(s)) if (typeof v === "number") values[k] = v;
++        const before = this.last.get(id);
++        this.last.set(id, { at, values });
++        const seconds = before ? (at - before.at) / 1000 : 0;
++        if (!before || seconds <= 0) return null;
++        const grown: Record<string, number> = {};
++        for (const [k, v] of Object.entries(values)) grown[k] = Math.max(0, v - (before.values[k] ?? 0));
++        return { seconds, values: grown };
++    }
++}
++
++// ---- moments in which the page hung --------------------------------------------------------------
++
++/** Long animation frames: how many, how long, and which scripts took the time. */
++export class SlowMoments {
++    private count = 0;
++    private total = 0;
++    private worst = 0;
++    private readonly scripts = new Map<string, number>();
++    private inputs = 0;
++    private slowest = 0;
++
++    frame(e: Any) {
++        this.count++;
++        this.total += e.duration;
++        this.worst = Math.max(this.worst, e.duration);
++        for (const s of e.scripts ?? []) {
++            const file = scriptName(s.sourceURL ?? "");
++            const place = s.sourceCharPosition > 0 ? `@${s.sourceCharPosition}` : "";
++            const key = functionName(s.sourceFunctionName ?? "") + (file ? ` · ${file}${place}` : "");
++            this.scripts.set(key, (this.scripts.get(key) ?? 0) + s.duration);
++        }
++    }
++
++    /** A click or key press whose picture came late. */
++    input(e: Any) {
++        this.inputs++;
++        this.slowest = Math.max(this.slowest, e.duration);
++    }
++
++    take() {
++        const by = [...this.scripts]
++            .sort((a, b) => b[1] - a[1])
++            .slice(0, 5)
++            .map(([n, ms]) => [n, Math.round(ms)]);
++        const out = {
++            slowFrames: this.count,
++            slowMs: Math.round(this.total),
++            worstMs: Math.round(this.worst),
++            ...(by.length ? { by } : {}),
++            ...(this.inputs ? { slowInputs: this.inputs, slowestInputMs: Math.round(this.slowest) } : {})
++        };
++        this.count = this.total = this.worst = this.inputs = this.slowest = 0;
++        this.scripts.clear();
++        return out;
++    }
++}
++
++// ---- all together ----------------------------------------------------------------------------------
++
++type Status = Pick<DetailStatus, "recording" | "everyMs">;
++interface Native {
++    get(): Promise<Status | null>;
++    onChange(cb: (s: Status) => void): unknown;
++    report(r: DetailRecord): Promise<unknown>;
++}
++
++const attempt = <T>(f: () => T): T | undefined => {
++    try {
++        return f();
++    } catch {
++        return undefined; // Discord's insides move around
++    }
++};
++
++export function installDetail(native: Native, V: () => Any = () => (globalThis as Any).Vencord) {
++    let on = false;
++    let timer: ReturnType<typeof setInterval> | undefined;
++    let voice = "";
++    let state = "";
++    let told = false;
++    const rtc = new WeakMap<RTCPeerConnection, RtcFigures>();
++    const slow = new SlowMoments();
++    const watchers: PerformanceObserver[] = [];
++    const send = (r: DetailRecord) => void (on && native.report(r).catch(() => {}));
++    const event = (what: string, more = {}) => send({ k: "event", what, ...more });
++
++    const call = new DiscordCall(
++        V,
++        () => setTimeout(callState, 120),
++        () => {}
++    );
++    call.quiet = true;
++    function callState() {
++        if (!on) return;
++        const s = attempt(() => call.state());
++        if (!s || JSON.stringify(s) === state) return;
++        state = JSON.stringify(s);
++        event("call", { ...s });
++    }
++
++    /** Which of Discord's voice filters run: noise suppression is a program of its own. */
++    function voiceSettings() {
++        const m = attempt(() => V()?.Webpack?.findStore?.("MediaEngineStore"));
++        if (!m) return;
++        const of = (name: string) => {
++            const v = attempt(() => m[name]?.());
++            return typeof v === "boolean" || typeof v === "number" ? v : typeof v === "string" ? v.slice(0, 30) : null;
++        };
++        const now = {
++            krisp: of("getNoiseCancellation"),
++            noise: of("getNoiseSuppression"),
++            echo: of("getEchoCancellation"),
++            gain: of("getAutomaticGainControl"),
++            mode: of("getMode")
++        };
++        if (JSON.stringify(now) === voice) return;
++        voice = JSON.stringify(now);
++        send({ k: "voice", ...now });
++    }
++
++    /** Vencord's plugins that run, once. */
++    function plugins() {
++        const all = attempt(() => Object.values<Any>(V()?.Plugins?.plugins ?? {})) ?? [];
++        const names = all.filter(p => p?.started === true).map(p => String(p.name));
++        if (told || !names.length) return;
++        told = true;
++        event("plugins", { names });
++    }
++
++    async function tick() {
++        callState();
++        voiceSettings();
++        plugins();
++        send({
++            k: "page",
++            view: viewOf(location.href),
++            visible: document.visibilityState === "visible",
++            focus: document.hasFocus(),
++            ...slow.take(),
++            animations: attempt(() => document.getAnimations().filter(a => a.playState === "running").length) ?? null,
++            pictures: document.images.length,
++            videos: document.querySelectorAll("video").length,
++            canvases: document.querySelectorAll("canvas").length
++        });
++        const streams: Record<string, unknown>[] = [];
++        for (const c of getConnections()) {
++            try {
++                const figures = rtc.get(c) ?? new RtcFigures();
++                rtc.set(c, figures);
++                streams.push(...figures.lines(await c.getStats(), Date.now()));
++            } catch {
++                // closed just now
++            }
++        }
++        const sending = streams.some(s => s.way === "out" && s.kind === "video" && Number(s.kbps) > 0);
++        if (streams.length || sent) send({ k: "rtc", sending, streams });
++        sent = streams.length > 0;
++    }
++    let sent = false;
++
++    const seen = () => event("page visible", { visible: document.visibilityState === "visible" });
++    function set(next: boolean, everyMs = 10_000) {
++        if (next === on) return;
++        on = next;
++        if (!on) {
++            clearInterval(timer);
++            watchers.splice(0).forEach(w => w.disconnect());
++            document.removeEventListener("visibilitychange", seen);
++            return;
++        }
++        voice = state = "";
++        told = false;
++        slow.take();
++        const watch = (o: Any, f: (e: Any) => void) =>
++            attempt(() => {
++                const w = new PerformanceObserver(list => list.getEntries().forEach(f));
++                w.observe(o);
++                watchers.push(w);
++            });
++        watch({ type: "long-animation-frame" }, e => slow.frame(e));
++        watch({ type: "event", durationThreshold: 100 }, e => slow.input(e));
++        document.addEventListener("visibilitychange", seen);
++        timer = setInterval(() => void tick().catch(() => {}), everyMs);
++        void tick().catch(() => {});
++    }
++    native.onChange(s => set(s.recording, s.everyMs));
++    native.get().then(
++        s => set(!!s?.recording, s?.everyMs),
++        () => {}
++    );
++    return { set, tick };
++}
++
++try {
++    const native = (globalThis as Any).VesktopNative?.frameDetail;
++    if (isFrame() && native) installDetail(native);
++} catch (e) {
++    console.error("[FrameCord] detailed log: setup failed", e); // never break startup
++}
+diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
+index 34bcab5..0ecf86b 100644
+--- a/src/renderer/frame/settingsPage.tsx
++++ b/src/renderer/frame/settingsPage.tsx
+@@ -23,6 +23,7 @@ import { Button, Divider, Heading, Paragraph, Text } from "@vencord/types/compon
+ import type { PropsWithChildren } from "react";
+ import { DeveloperOptionsButton } from "renderer/components/settings/DeveloperOptions";
+ import { DiscordBranchPicker } from "renderer/components/settings/DiscordBranchPicker";
++import { FrameDetailSection } from "renderer/components/settings/FrameDetail";
+ import { FramePowerSection } from "renderer/components/settings/FramePower";
+ import { FrameWindowSection } from "renderer/components/settings/FrameWindow";
+ import { cl } from "renderer/components/settings/Settings";
+@@ -75,6 +76,10 @@ export function FrameSettingsPage() {
+                 <Button onClick={() => openKeybindsModal()}>Keyboard shortcuts</Button>
+             </Group>
+ 
++            <Group title="Logging">
++                <FrameDetailSection settings={settings} />
++            </Group>
++
+             <Group title="Advanced">
+                 <VesktopSettingsSwitch
+                     title="Launch screen"
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 3a228be..46d4868 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -9,6 +9,7 @@ import "./ipcCommands";
+ import "./appBadge";
+ import "./fixes";
+ import "./rpc";
++import "./frame/detail";
+ import "./frame/overlayCallBar";
+ import "./frame/overlayKeyboard";
+ import "./frame/overlayScreenKeyboard";
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index a2ebab6..2f03b81 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -80,6 +80,9 @@ export const enum IpcEvents {
+     FRAME_WINDOW_RESET = "FC_WINDOW_RESET",
+     FRAME_WINDOW_RESTART = "FC_WINDOW_RESTART",
+     FRAME_WINDOW_ACTION = "FC_WINDOW_ACTION",
++    FRAME_DETAIL_GET = "FC_DETAIL_GET",
++    FRAME_DETAIL_CHANGED = "FC_DETAIL_CHANGED",
++    FRAME_DETAIL_PAGE = "FC_DETAIL_PAGE",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",
+diff --git a/src/shared/frameDetail.ts b/src/shared/frameDetail.ts
+new file mode 100644
+index 0000000..9bbf086
+--- /dev/null
++++ b/src/shared/frameDetail.ts
+@@ -0,0 +1,125 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Detailed logging: what the page, the main process and the recorder tell each other, and the one
++// rule for what may be written down. See main/frameDetail.ts for the whole picture.
++
++/** What the settings page shows. */
++export interface DetailStatus {
++    /** Whether anything is written right now. */
++    recording: boolean;
++    /** Milliseconds since 1970. */
++    since: number | null;
++    bytes: number;
++    /** Where the recordings are, with ~ for the home folder. */
++    folder: string;
++    /** Why nothing is written although the switch is on. */
++    trouble: "space" | "full" | "failed" | null;
++    /** How often the page reports, in ms. */
++    everyMs: number;
++}
++
++/** A line of the log. Every one gets the time ("t") from the recorder. */
++export type DetailRecord = { k: string } & Record<string, unknown>;
++
++const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
++const IPV4 = new RegExp(`(?<![\\d.])${OCTET}(?:\\.${OCTET}){3}(?!\\d|\\.\\d)`, "g");
++/** Five groups or more, or a "::" in it: a time (18:03:11) is not one. */
++const IPV6 = /(?<![\w:])(?=[0-9a-f:]*::|(?:[0-9a-f]{1,4}:){4})[0-9a-f:]{3,}(?![\w:])/gi;
++/** An id, but not the digits behind the point of a number. */
++const ID = /(?<!\d|\d\.)\d{15,}/g;
++const MAX_TEXT = 1000;
++const MAX_ITEMS = 400;
++const MAX_DEPTH = 6;
++
++/**
++ * Text that may be written down. Discord's ids (17 to 20 digits) tell a person, a server or a
++ * channel, so none stays; nor does any address, on the web or on this machine, and "home" loses the
++ * user's name. It is the last step before the file for every text, whoever sent it.
++ */
++export function cleanText(text: string, home = ""): string {
++    // what is cut in two is no longer recognised: the last word goes when there is too much
++    let s = text.length > 20 * MAX_TEXT ? text.slice(0, 20 * MAX_TEXT).replace(/\S*$/, "") : text;
++    if (home) s = s.split(home).join("~");
++    s = s
++        .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)\]}]+/gi, u => {
++            const name = scriptName(u);
++            return name ? name + (PLACE.exec(u)?.[0] ?? "") : "(address)";
++        })
++        .replace(/\b(?:discord\.gg|discord(?:app)?\.com)\/\S+/gi, "(address)")
++        .replace(/\/(?:home|var\/home|run\/media|root)\/[^/\s"']+/g, "~")
++        .replace(/\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "(address)")
++        .replace(IPV4, "(address)")
++        .replace(IPV6, "(address)")
++        // the video's header is one long number in hex, with the colours in it
++        .replace(/\b[0-9a-f]{40,}\b/gi, h => h.replace(/.{8}(?=.)/g, "$& "))
++        .replace(ID, "(id)")
++        .replace(/[\u0000-\u001f\u007f]+/g, " ");
++    // ffmpeg says what went wrong at the end
++    return s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT * 0.6)} ... ${s.slice(-MAX_TEXT * 0.4)}` : s;
++}
++
++/** Numbers, yes and no, clean text, and lists and objects of these. Everything else is left out. */
++export function clean(value: unknown, home = "", depth = 0): unknown {
++    switch (typeof value) {
++        case "number":
++            return Number.isFinite(value) && Math.abs(value) < 1e15 ? value : null; // an id as a number, too
++        case "boolean":
++            return value;
++        case "string":
++            return cleanText(value, home);
++        case "object":
++            break;
++        default:
++            return undefined;
++    }
++    if (value === null) return null;
++    if (depth >= MAX_DEPTH) return undefined;
++    if (Array.isArray(value)) return value.slice(0, MAX_ITEMS).map(v => clean(v, home, depth + 1) ?? null);
++    const out: Record<string, unknown> = {};
++    for (const [k, v] of Object.entries(value).slice(0, MAX_ITEMS)) {
++        const c = clean(v, home, depth + 1);
++        if (c !== undefined) out[cleanText(k, home)] = c;
++    }
++    return out;
++}
++
++/** Line and column behind an address. */
++const PLACE = /(?::\d+){1,2}$/;
++
++/** A script's file name. Never the address of a page: it names a server or a channel. */
++export function scriptName(url: string): string {
++    if (!url) return "";
++    if (/^(blob|data):/.test(url)) return "script made by the page";
++    if (/^(node:|electron\/)/.test(url)) return "Node.js and Electron";
++    const base = (url.split(/[?#]/)[0].split("/").pop() ?? "").replace(PLACE, "");
++    if (/^(Extracted)?WebpackModule\d+$/.test(base)) return "Discord module changed by Vencord";
++    if (/^(Vencord|Vesktop)\w*$/.test(base)) return base;
++    return /^[\w.-]{1,80}\.(m?js|cjs|wasm)$/.test(base) ? base : "";
++}
++
++/** A function's name as the engine gives it. Some are made from data (`{[userId]: () => ...}`): only plain names stay. */
++export function functionName(name: string): string {
++    if (!name) return "(no name)";
++    if (/^\((program|idle|root|garbage collector|V8 API|anonymous)\)$/.test(name)) return name;
++    return /^[\w$.<># ]{1,80}$/.test(name) && !/\d{15,}/.test(name) ? name : "(name left out)";
++}
++
++/** What is open in the page, by its address, without saying which one. */
++export function viewOf(address: string): string {
++    let url: URL;
++    try {
++        url = new URL(address);
++    } catch {
++        return "none";
++    }
++    if (url.protocol === "vesktop:") return /([\w-]+\.html)$/.exec(url.pathname)?.[1] ?? "own page";
++    if (!/^https?:$/.test(url.protocol)) return "none";
++    const [, first, second, third] = url.pathname.split("/");
++    if (first !== "channels") return ["login", "register", "app"].includes(first) ? first : "other page";
++    if (second === "@me") return third ? "direct message" : "friends";
++    return third && /^\d+$/.test(third) ? "server channel" : "server";
++}
+diff --git a/src/shared/settings.d.ts b/src/shared/settings.d.ts
+index 2a66a5c..9d23d51 100644
+--- a/src/shared/settings.d.ts
++++ b/src/shared/settings.d.ts
+@@ -66,6 +66,8 @@ export interface Settings {
+     frameWrist?: "left" | "right" | "off";
+     /** Frame Cord: the keyboard in the SteamVR window: SteamVR's (default) or Frame Cord's own inside the page. */
+     frameKeyboard?: "steam" | "own";
++    /** Frame Cord (Steam Frame only): writes down in detail what everything uses, for tests (frameDetail.ts). Off by default. */
++    frameDetailedLog?: boolean;
+ 
+     keyBinds?: KeyBind[];
+     /** Wayland only. Whether to register our actions with the GlobalShortcuts portal */

@@ -13,13 +13,14 @@ Run everything for the app with `app/build.sh --check`. It clones Vesktop, appli
 
 ### `app/tests/run.sh <patched-source-dir>`
 
-Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Nine parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
+Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. Ten parts; run some with `PARTS="unit e2e" app/tests/run.sh <dir>`.
 
 | Part | File | What it checks |
 | --- | --- | --- |
 | `headset` | `app/tests/run.mjs`, `cases.js` | Headset view in Playwright Chromium with a fake camera: picker entries, thumbnail, preview closed before the picker, stream size and frame rate, quality options, cancel and error paths, stream stats, the notice for a stream in software |
 | `screens` | `app/tests/screens.mjs`, `screens/` | The real settings page, Go Live picker and stream patches with a small stand-in for Discord's React and Vencord's parts (so their look is only approximate): the one-time move to 720p 30, which settings the Frame shows, when 1080p is offered, the sending limit. The launch screen and About from the real files: every message fits, the hint after 30 s, reduced motion. `FC_SHOTS=<dir>` saves pictures |
 | `launch` | `app/tests/launch.mjs`, `launch/` | The launch screen in the real main process (built here with esbuild, run by Electron under xvfb) against a local stand-in for discord.com: size, font, no white moment, plain message when unreachable or when the start failed, stays until Discord is there, Quit; the first-launch and About windows are never white. Needs openssl. `FC_SHOTS=<dir>` saves pictures |
+| `detail` | `app/tests/detail-core.mjs`, `detail.mjs` | Detailed logging. Plain Node: what may be written down, reading a made-up `/proc` and `/sys`, folding recordings, when a closer look comes, what is deleted, the figures of a call. Then the real app in Electron under xvfb with the switch on, everything 13 times as fast: a page with made-up names, ids and addresses that has a call with itself; every kind of line, the closer looks, off and on again, quitting, and that nothing private is in any file. Needs openssl. `FC_KEEP=<dir>` keeps the recordings |
 | `firstlaunch` | `app/tests/firstlaunch.mjs` | The Frame Cord welcome screen (patch 0032) in Playwright Chromium: no "Vesktop" in visible text except the credit, Vesktop's old options gone, one Rich Presence toggle off by default, fits 720x620, nothing important under 28 px, Quit sends `cancel`, Start sends `form:{}` or `richPresence` only when toggled, Trolli Tools colours and no red. `FC_SHOT=<png>` saves a screenshot |
 | `unit` | `app/tests/unit.mjs` | Node tests for hardware Go Live: ffmpeg arguments, Annex B splitter, camera finder, the GPU's colour check and what follows from it, encoder retry, watchdog and restart after a stall (and waiting while the camera is silent), when the launch screen makes way, the worker swap logic (in a `vm`), ffmpeg dying with the app, the camera on demand state machine, the `getUserMedia` wrapper |
 | `e2e` | `app/tests/e2e.mjs` | Hardware Go Live end to end in Electron's Chromium (decodes H.264) under xvfb. Real libx264 access units stand in for the Frame's encoder. Also the start at 1080p and what happens when it gives no picture, and whether viewers get the camera's colours |
@@ -29,7 +30,7 @@ Runs our tests against a patched Vesktop tree. `app/build.sh` calls it for you. 
 
 `unit` and `e2e` run the real GPU filters only when `FRAME_CORD_TEST_FFMPEG` names an ffmpeg that can use Vulkan here (8.0.1 and 8.1.4 can with Mesa's software driver, Ubuntu's 6.1 cannot, so CI skips them). Set it when you change the filters.
 
-`e2e`, `launch` and the `e2e.mjs` of `update` skip with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
+`e2e`, `launch`, `detail.mjs` and the `e2e.mjs` of `update` skip with a message when Electron or xvfb is missing. With `CI` set, a skip counts as a failure.
 
 ### `app/tests/smoke.sh <unpacked app dir>`
 

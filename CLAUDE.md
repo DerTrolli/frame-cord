@@ -4,7 +4,7 @@ Frame Cord is Discord as a standalone app on the Valve Steam Frame headset: voic
 
 ## Where to start
 
-The newest release is 0.27.1 (Dec 25): fixes for [what the owner saw in 0.27.0](docs/STATUS.md#0270-on-the-headset). Nothing of it had been tried on a headset when it went out: ask for the results of its [test round](docs/DEVICE.md#test-round-for-0271). **Whether a viewer sees the right colours is still open**, so ask for that first, write the answer into STATUS, and fix what is wrong. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-24-2026) that waits for nobody. Read everything below before changing anything. Add nothing the owner did not ask for. No merge, release or headset action without the owner's go-ahead.
+The newest release is 0.27.1 (Dec 25): fixes for [what the owner saw in 0.27.0](docs/STATUS.md#0270-on-the-headset). Nothing of it had been tried on a headset when it went out: ask for the results of its [test round](docs/DEVICE.md#test-round-for-0271). **Whether a viewer sees the right colours is still open**, so ask for that first, write the answer into STATUS, and fix what is wrong. **0.28.0 with [detailed logging](docs/DETAILED-LOG.md) is next**: STATUS says whether it is out. The owner tests with it switched on ([one test round](docs/DEVICE.md#test-round-for-0280) for both versions) and hands over the recording; read it with `tools/detail-log.py`. After that comes the next task in the [work plan](docs/ROADMAP.md#work-plan-dec-24-2026) that waits for nobody. Read everything below before changing anything. Add nothing the owner did not ask for. No merge, release or headset action without the owner's go-ahead.
 
 ## Read in this order
 

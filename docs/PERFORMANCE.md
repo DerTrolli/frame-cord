@@ -204,6 +204,8 @@ python3 -I tools/cost-map.py page REC.json [REC.json ...] --lab */lab.json -o co
 
 ### On the headset
 
+**The first way since 0.28.0 is the switch [Detailed logging](DETAILED-LOG.md):** no port, no cable, during normal use. What follows is the way with this tool, for what that log cannot say.
+
 **Not done yet.** The method was checked in the sources of Electron 45.8.2, Chromium 156 and Linux 7.2, and tried on ARM64 in CI, not on the Frame. It needs no root and installs nothing. Rules in [DEVICE.md](DEVICE.md) apply: the owner's go-ahead, headset unworn, nobody else on it.
 
 ```bash
@@ -390,7 +392,7 @@ Ranked by expected benefit against effort and risk.
 | 9 | Fewer keyframes, on request | Better picture at the same bitrate | With ffmpeg if the device has the control, else with 5 | After step 1 |
 | 10 | Memory switches | Small: 13 MB for the network service, next to nothing for the others (measured on ARM64) | Tiny | Owner's choice |
 | 10a | **Pack the text of the scripts, let go of used script files** ([what was found](#what-was-found-on-the-way)) | 39 MB less RAM at the login page | Small: one switch in `main.ts`, one line after the start. A pause of some ms when a packed script is needed | Best saving so far. Owner's choice, then a check logged in |
-| 11 | **Flame graphs on the headset**, logged in: idle, in a call, with Go Live ([how](#on-the-headset)) | Decides 12 to 16 | Small. The port gives access to the login for some minutes | Next, needs the owner's go-ahead |
+| 11 | **Flame graphs on the headset**, logged in: idle, in a call, with Go Live. With [detailed logging](DETAILED-LOG.md), no open port; `cost-map.py` ([how](#on-the-headset)) only if that leaves a question open | Decides 12 to 16 | Small | Next: the [test round for 0.28.0](DEVICE.md#test-round-for-0280) |
 | 12 | The still card in the own tile is not played as a video | CPU in every stream | Medium: a patch of Discord's video component; the frames for viewers must keep flowing | After 11 |
 | 13 | Floating window: compare rows, send only what changed. Compare with what is in the **same** slot, there are two | CPU while the window is open | Small, low | After 11, or right away |
 | 14 | Tell Discord when nobody sees it (visibility only, never focus), and stop drawing while hidden | CPU in calls with video, and RAM | Medium: must come back at once | After 11 |

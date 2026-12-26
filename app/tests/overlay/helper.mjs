@@ -74,6 +74,23 @@ test("frames: full frame, dirty rectangle, size and pixels; hidden stops uploads
     } finally { await s.close(); }
 });
 
+test("figures: the app's detailed log gets the helper's own work and SteamVR's counters of the game", async () => {
+    const s = await session("figures");
+    try {
+        await s.msg(m => m.t === "hello", "hello");
+        assert(!/GetCumulativeStats/.test(s.mocklog()), "never asked for by itself");
+        s.shm.fill(0, 0xff112233);
+        s.send(s.shm.publish(0));
+        await waitFor(() => texCount(s.mocklog(), DASH) >= 1, 5000, "first texture");
+        s.send({ t: "figures" });
+        const f = await s.msg(m => m.t === "figures", "figures");
+        eq([f.uploads, f.torn, f.presents, f.dropped, f.reprojected, f.timed_out, f.frames], [1, 0, 9000, 12, 34, 1, 8950], "counters");
+        eq([f.game_cpu_ms, f.game_gpu_ms, f.steamvr_cpu_ms, f.steamvr_gpu_ms, f.target_ms], [40000, 60000, 9000, 18000, 99000], "times");
+        assert(f.game > 0 && f.upload_ms >= 0 && f.submit_ms >= 0, "the game's process and our own times " + JSON.stringify(f));
+        assert(/GetCumulativeStats size_ok=1/.test(s.mocklog()), "with the right size");
+    } finally { await s.close(); }
+});
+
 test("input: mouse move (y flipped), down/up with button, smooth scroll, coalesced moves", async () => {
     const s = await session("input");
     try {

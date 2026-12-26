@@ -58,6 +58,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <map>
+#include <numeric>
 #include <thread>
 
 using Clock = std::chrono::steady_clock;
@@ -162,7 +163,7 @@ struct Sock {
 
     void send_line(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
         if (fd < 0 || closed) return;
-        char line[400];
+        char line[640];
         va_list ap;
         va_start(ap, fmt);
         int n = vsnprintf(line, sizeof line - 1, fmt, ap);
@@ -776,6 +777,15 @@ int main(int argc, char **argv) {
             logf("window: %s asked for in the settings", what.c_str());
             if (what == "show") floating.show_window();
             else if (what == "put_back") floating.put_back_window();
+        } else if (t == "figures") {  // the app's detailed log: our own work, and what SteamVR counted for the running game. Only sums
+            const auto sum = [](const std::vector<double> &v) { return std::accumulate(v.begin(), v.end(), 0.0); };
+            vr::Compositor_CumulativeStats c = {};
+            vrcomp->GetCumulativeStats(&c, sizeof c);
+            sock.send_line("{\"t\":\"figures\",\"uploads\":%ld,\"torn\":%ld,\"upload_ms\":%.0f,\"submit_ms\":%.0f,\"game\":%u,\"presents\":%u,\"dropped\":%u,\"reprojected\":%u,"
+                           "\"timed_out\":%u,\"frames\":%u,\"game_cpu_ms\":%.0f,\"game_gpu_ms\":%.0f,\"steamvr_cpu_ms\":%.0f,\"steamvr_gpu_ms\":%.0f,\"target_ms\":%.0f}",
+                           uploads, torn, sum(up_ms), sum(set_ms), c.m_nPid, c.m_nNumFramePresents, c.m_nNumDroppedFrames, c.m_nNumReprojectedFrames, c.m_nNumTimedOut, c.m_nNumFrameSubmits,
+                           (double)c.m_flSumApplicationCPUTimeMS, (double)c.m_flSumApplicationGPUTimeMS, (double)c.m_flSumCompositorCPUTimeMS, (double)c.m_flSumCompositorGPUTimeMS,
+                           (double)c.m_flSumTargetFrameTimes);
         } else if (t == "quit_ack") {
             if (ending.on && !ending.acked) logf("the app is closing");
             ending.acked = true;

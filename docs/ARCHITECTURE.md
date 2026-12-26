@@ -162,6 +162,15 @@ In gamescope, lean mode trims Chromium to save RAM and CPU next to a VR game. It
 
 Also in gamescope, closing the window quits the app (there is no tray).
 
+## Detailed logging
+
+A switch in the settings, off by default ([DETAILED-LOG](DETAILED-LOG.md): what is written and how to read it). Patch 0053.
+
+- `src/main/frameDetail.ts` starts and stops a recording and passes on what happens in the app. `frameDetailWorker.ts` is the recorder, a worker thread ("fc-detail") and a file of its own in `dist/js`: it reads `/proc` and `/sys` and writes all files. `frameDetailCore.ts` holds what can be tested without either.
+- `src/renderer/frame/detail.ts` reports from the page every 10 s. `src/shared/frameDetail.ts` says what may be written.
+- Chromium's counters and recorders of the page come through `webContents.debugger`. There is one such connection per page; `frameDebugger.ts` shares it with the Lite profile, which needs it for reduced motion.
+- The SteamVR helper answers `figures` with its own counters and SteamVR's for the running game (`GetCumulativeStats`). It is only asked while the switch is on.
+
 ## vr-probe
 
 `app/vr-probe` is phase 0 of the SteamVR overlay. It is a standalone C++ program, built with the pinned OpenVR SDK (`app/vr-probe/OPENVR`), and shipped in the app tarball next to `frame-cord` with `libopenvr_api.so`. It:
