@@ -7,7 +7,7 @@ For the build server (.github/workflows/cost-map.yml) and a PC, never for the he
 screen and Discord's login page. The variants take turns, so that slow changes of the machine hit all of them alike.
 --record also takes flame graphs of the app as it is (tools/cost-map.py). Needs xvfb and an internet connection.
 """
-import argparse, importlib.util, json, os, shutil, signal, socket, statistics, subprocess, sys, tempfile, time
+import argparse, importlib.util, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("cost_map", os.path.join(here, "cost-map.py"))
@@ -18,8 +18,8 @@ CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
 # The script elements of the page have done their work, but each one keeps its file and V8's code cache for it in memory
 LET_GO = "document.querySelectorAll('script[src]').forEach(s => s.remove())"
 PACKED = ["--disable-features=LessAggressiveParkableString"]
-# name: (switches, environment, after --settle: a message to Chromium, JavaScript for the page or None, seconds to wait after it,
-# the variant to count against)
+# name: (switches, environment, JavaScript for the page once it is there or a message to Chromium after --settle, seconds to wait
+# after --settle, the variant to count against)
 VARIANTS = {
     "as it is": ([], {}),
     "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
@@ -100,6 +100,19 @@ def measure(dt, secs):
     return out
 
 
+def inside(dt):
+    """What Chromium says about Discord's page, in MB: its areas, and the large blocks in malloc. Read after the measuring."""
+    dumps = cm.dump_values(dt.trace(["disabled-by-default-memory-infra"], lambda: dt("Tracing.requestMemoryDump", levelOfDetail="detailed"), memoryDumpConfig={"triggers": []}))
+    page = max(dumps.values(), key=lambda d: d.get("web_cache", (0, 0))[0], default={})
+    return {n: round(v[0] / cm.MB, 1) for n, v in page.items() if v[0] >= cm.MB and ("/" not in n or "/buckets/" in n and n.startswith("malloc"))}
+
+
+def light(values):
+    """The value that a quarter of the starts stays at or below. Some starts are 19 MB heavier, with or without a switch: a
+    median jumps with their number, this one does not."""
+    return sorted(values)[(len(values) - 1) // 4]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("app")
@@ -145,15 +158,15 @@ def lab(o, exe, out, work, names):
             app = App(exe, home, name)
             try:
                 dt = app.ready()
-                time.sleep(o.settle)
                 message, wait, against = (*VARIANTS[name][2:], None, 0, None)[:3] if len(VARIANTS[name]) > 2 else (None, 0, None)
                 if isinstance(message, str):
                     dt("Runtime.evaluate", cm.attach(dt), expression=message)
-                elif message:
+                time.sleep(o.settle)
+                if isinstance(message, tuple):
                     dt(message[0], **message[1])
                 time.sleep(wait)
                 m = measure(dt, o.secs)
-                runs.append({"variant": name, "round": r + 1, "processes": m, **({"against": against} if against else {})})
+                runs.append({"variant": name, "round": r + 1, "processes": m, "page": inside(dt), **({"against": against} if against else {})})
                 s = lambda k: sum(v[k] for v in m.values())
                 print(f"{r + 1} {name:36} {s('pss'):6.0f} MB in {s('n')} processes, own {s('uss'):6.0f} MB, {s('cpu'):6.2f} % of a core, {s('since_start'):5.1f} s of CPU so far", flush=True)
                 if o.record and name == "as it is" and r == 0:
@@ -169,14 +182,14 @@ def lab(o, exe, out, work, names):
                 app.stop()
     with open(os.path.join(out, "lab.json"), "w") as f:
         json.dump({"runs": runs}, f)
-    print(f"\n{'median of ' + str(o.rounds):38}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
+    print(f"\n{'lighter starts of ' + str(o.rounds):38}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
     middle = {}
     for name in names:
         t = {k: [sum(v[k] for v in r["processes"].values()) for r in runs if r["variant"] == name] for k in ("pss", "uss", "cpu", "since_start")}
         if not t["pss"]:
             print(f"{name:38} no run worked")
             continue
-        m = middle[name] = {k: statistics.median(v) for k, v in t.items()}
+        m = middle[name] = {k: light(v) for k, v in t.items()}
         against = next((r["against"] for r in runs if r["variant"] == name and "against" in r), "as it is")
         change = lambda k: f"{m[k] - middle[against][k]:+8.0f}" if against in middle else f"{'?':>8}"
         print(f"{name:38}{m['pss']:8.0f}{change('pss')}{m['uss']:8.0f}{change('uss')}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}{'' if against == 'as it is' else '   against: ' + against}")

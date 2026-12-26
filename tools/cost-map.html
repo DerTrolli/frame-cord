@@ -79,7 +79,7 @@ code{overflow-wrap:anywhere;font-size:.92em}
 </section>
 <section id="lab" hidden>
 <h2>What single switches change</h2>
-<p><span>The same app, started again and again with one thing changed. Dot: the middle result. Line: lowest to highest round. Left of zero is less RAM. "After a clean-up signal" is counted against a run that waited just as long without it.</span></p>
+<p><span>The same app, started again and again with one thing changed. Left of zero is less RAM. Some starts are about 19 MB heavier than others, with or without a switch, so the dots compare the lighter starts. The line goes from the lightest to the heaviest one. What needs a minute to show is counted against starts that waited as long.</span></p>
 <div id="labrows"></div>
 <p class="dim" id="labnote"></p>
 </section>
@@ -295,24 +295,24 @@ $("map").append(document.createElementNS("http://www.w3.org/2000/svg", "svg"), .
 pick("renderer");
 const mapSize = new ResizeObserver(lines); mapSize.observe($("map"));
 
-// Every lab run has its own "as it is": a change is counted against the one of the same round
-const middle = l => { l = [...l].sort((a, b) => a - b); const i = l.length >> 1; return l.length % 2 ? l[i] : (l[i - 1] + l[i]) / 2; };
-const total = (r, k) => Object.values(r.processes).reduce((a, p) => a + p[k], 0);
+// A quarter of the starts stays at or below this: heavier starts come at random and would move a middle value
+const light = l => [...l].sort((a, b) => a - b)[(l.length - 1) >> 2];
+const signed = v => (Math.round(v) ? (v > 0 ? "+" : "−") + Math.abs(Math.round(v)) : "±0") + " MB";
 const cap = t => t ? t[0].toUpperCase() + t.slice(1) : "Recording";
-const signed = (v, digits, unit) => (Math.abs(v) < .5 * 10 ** -digits ? "±0" : (v > 0 ? "+" : "−") + Math.abs(v).toFixed(digits)) + unit;
-const rows = LAB.flatMap(({ runs }) => [...new Set(runs.map(r => r.variant))].filter(v => v !== "as it is" && !runs.some(r => r.against === v)).map(v => {
-  const change = k => runs.filter(r => r.variant === v).flatMap(r => { const b = runs.find(q => q.round === r.round && q.variant === (r.against || "as it is")); return b ? [total(r, k) - total(b, k)] : []; });
-  return { v, pss: change("pss"), cpu: change("cpu"), start: change("since_start") };
-})).filter(r => r.pss.length).sort((a, b) => middle(a.pss) - middle(b.pss));
+const starts = {}, partner = {};
+for (const r of LAB.flatMap(l => l.runs)) { (starts[r.variant] ||= []).push(Object.values(r.processes).reduce((a, p) => a + p.pss, 0)); partner[r.variant] = r.against || "as it is"; }
+const partners = new Set(Object.values(partner)), rows = Object.keys(starts).filter(v => !partners.has(v) && starts[partner[v]]).map(v => {
+  const base = light(starts[partner[v]]), l = starts[v];
+  return { v, n: l.length, mid: light(l) - base, lo: Math.min(...l) - base, hi: Math.max(...l) - base };
+}).sort((a, b) => a.mid - b.mid);
 if (rows.length) {
-  const lo = Math.min(0, ...rows.flatMap(r => r.pss)), hi = Math.max(0, ...rows.flatMap(r => r.pss)), x = v => (v - lo) / (hi - lo) * 96 + 2 + "%", bases = LAB.flatMap(l => l.runs.filter(r => r.variant === "as it is").map(r => total(r, "pss")));
+  const lo = Math.min(0, ...rows.map(r => r.lo)), hi = Math.max(0, ...rows.map(r => r.hi)), x = v => (v - lo) / (hi - lo) * 96 + 2 + "%", base = starts["as it is"] || [];
   $("lab").hidden = false;
-  $("labnote").textContent = `As it is: ${Math.round(Math.min(...bases))} to ${Math.round(Math.max(...bases))} MB over ${bases.length} starts, middle ${Math.round(middle(bases))} MB.`;
+  if (base.length) $("labnote").textContent = `As it is: ${base.length} starts, ${Math.round(Math.min(...base))} to ${Math.round(Math.max(...base))} MB, lighter ones about ${Math.round(light(base))} MB. CPU is not compared: it differs more from start to start than from switch to switch.`;
   $("labrows").replaceChildren(...rows.map(r => {
     const row = make("div", "lab"), axis = make("div", "axis"), text = make("span"), put = (cls, css) => { const i = make("i", cls); Object.assign(i.style, css); axis.append(i); };
-    const a = Math.min(...r.pss), b = Math.max(...r.pss);
-    put("zero", { left: x(0) }); put("span", { left: x(a), width: (b - a) / (hi - lo) * 96 + "%" }); put("dot", { left: x(middle(r.pss)) });
-    text.append(make("b", "", signed(middle(r.pss), 0, " MB")), `${signed(a, 0, "")} to ${signed(b, 0, "")} MB. CPU at the start ${signed(middle(r.start), 1, " s")}, idle ${signed(middle(r.cpu), 1, " %")}`);
+    put("zero", { left: x(0) }); put("span", { left: x(r.lo), width: (r.hi - r.lo) / (hi - lo) * 96 + "%" }); put("dot", { left: x(r.mid) });
+    text.append(make("b", "", signed(r.mid)), `${signed(r.lo)} to ${signed(r.hi)}, ${r.n} starts`);
     row.append(make("b", "", cap(r.v)), axis, text);
     return row;
   }));
