@@ -43,9 +43,8 @@ VARIANTS = {
     # What a kind of file costs: the page is loaded once more, without it
     "loaded again": ([], {}, [], 0),
     "loaded again without fonts": ([], {}, ["*.woff*", "*.ttf*", "*.otf*"], 0, "loaded again"),
-    "loaded again without pictures": ([], {}, ["*.png*", "*.jp*g*", "*.webp*", "*.avif*", "*.gif*", "*.svg*"], 0, "loaded again"),
-    "loaded again without sound and video": ([], {}, ["*.mp3*", "*.ogg*", "*.wav*", "*.mp4*", "*.webm*"], 0, "loaded again"),
-    "loaded again without WebAssembly": ([], {}, ["*.wasm*"], 0, "loaded again"),
+    "loaded again without SVG pictures": ([], {}, ["*.svg*"], 0, "loaded again"),
+    "loaded again without other pictures": ([], {}, ["*.png*", "*.jp*g*", "*.webp*", "*.avif*", "*.gif*"], 0, "loaded again"),
     "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
 }
 
@@ -112,6 +111,8 @@ def without(dt, files):
     session = cm.attach(dt)
     dt("Network.enable", session, maxTotalBufferSize=0, maxResourceBufferSize=0)
     dt("Network.setBlockedURLs", session, urls=files)
+    dt("Page.enable", session)
+    dt("Page.addScriptToEvaluateOnNewDocument", session, source="performance.setResourceTimingBufferSize(5000)")
     dt("Runtime.evaluate", session, expression="window.frameCordOld = true")
     dt("Page.reload", session)
     end = time.monotonic() + 90
@@ -123,15 +124,20 @@ def without(dt, files):
     raise RuntimeError("Discord's page did not come back")
 
 
-FILES = """JSON.stringify(performance.getEntriesByType("resource").reduce((sum, e) => {
-  const kind = (e.name.split(/[?#]/)[0].match(/\\.([a-z0-9]{2,5})$/) || [, "other"])[1];
-  (sum[kind] ||= [0, 0])[0]++; sum[kind][1] += Math.round(e.decodedBodySize / 1024);
-  return sum;
-}, {}))"""
+FILES = """JSON.stringify((() => {
+  const kinds = {}, pictures = [], size = e => Math.round(e.decodedBodySize / 1024);
+  for (const e of performance.getEntriesByType("resource")) {
+    const kind = (e.name.split(/[?#]/)[0].match(/\\.([a-z0-9]{2,5})$/) || [, "other"])[1];
+    (kinds[kind] ||= [0, 0])[0]++; kinds[kind][1] += size(e);
+    if (/^(svg|png|jpe?g|webp|avif|gif)$/.test(kind)) pictures.push([kind, size(e)]);
+  }
+  return { kinds, pictures: pictures.sort((a, b) => b[1] - a[1]).slice(0, 12), shown: [...document.images].map(i => `${i.naturalWidth}x${i.naturalHeight}`),
+    canvas: [...document.querySelectorAll("canvas")].map(c => `${c.width}x${c.height}`), svg: document.querySelectorAll("svg").length, video: document.querySelectorAll("video").length };
+})())"""
 
 
 def files(dt):
-    """Which kinds of files the page has loaded: how many, and KB when unpacked. No names."""
+    """Which kinds of files the page has loaded: how many, and KB when unpacked. The largest pictures, what is shown. No names."""
     return json.loads(dt("Runtime.evaluate", cm.attach(dt), expression=FILES, returnByValue=True)["result"]["value"])
 
 
