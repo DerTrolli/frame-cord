@@ -204,7 +204,7 @@ n=$(grep -c 'near face: device 1' "$work/ip.out")
 [ "$n" -le 7 ] && ok "near-face lines rate limited ($n in 3 s)" || bad "near-face lines not rate limited ($n in 3 s)"
 n=$(grep -c 'GetDeviceToAbsoluteTrackingPose' "$m")
 [ "$n" -ge 25 ] && [ "$n" -le 32 ] && ok "polls at 10 Hz ($n pose reads in 3 s)" || bad "unexpected poll count $n in 3 s"
-has "$work/ip.out" 'summary skeleton left: 30 samples' "summary with sample counts"
+has "$work/ip.out" "summary skeleton left: $n samples" "summary counts every poll ($n)"  # one fewer on a busy machine
 has "$work/ip.out" 'summary device 2: .*buttons seen 0x4' "summary with buttons seen"
 has "$work/ip.out" 'clean exit' "clean exit"
 has "$m" 'VR_ShutdownInternal' "VR_Shutdown called"
