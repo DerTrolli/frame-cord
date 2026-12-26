@@ -304,16 +304,18 @@ class Node:
             k.scale(f)
 
     def out(self, name, smallest):
-        """{n, v, c}: v with the children. What is too small to see is put together."""
-        kids, rest, count = [], 0, 0
+        """{n, v, c}: v with the children. What is too small to see is put together, Vencord's functions and others apart:
+        Vencord wraps each of Discord's modules, so both stand side by side."""
+        kids, small = [], {}
         for n, k in self.kids.items():
             t = k.total()
             if t >= smallest:
                 kids.append(k.out(n, smallest))
             else:
-                rest, count = rest + t, count + 1
-        if rest >= smallest:
-            kids.append({"n": f"{count} small ones", "v": round(rest, 2)})
+                where = "" if " · " not in n else " · Vencord" if re.search(r" · (vencord|vesktop)", n, re.I) else " · other scripts"
+                rest, count = small.get(where, (0, 0))
+                small[where] = rest + t, count + 1
+        kids += [{"n": f"{count} small one{'s' * (count > 1)}{where}", "v": round(rest, 2)} for where, (rest, count) in small.items() if rest >= smallest]
         o = {"n": name, "v": round(self.total(), 2)}
         if kids:
             o["c"] = sorted(kids, key=lambda k: -k["v"])

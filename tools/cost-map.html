@@ -115,7 +115,7 @@ const TELLS = [
   [/bytecode/, "The program's code, translated for V8."],
   [/^compiled code/, "The parts of the code that run often, translated for the processor."],
   [/^Page elements/, "The page's elements with their styles and positions."],
-  [/^C\+\+ objects/, "Chromium's own working memory."],
+  [/^C\+\+ objects/, "Chromium's own working memory. Its report does not say what is in it."],
   [/free, kept/, "Empty, but not given back to Linux yet."],
   [/^Page data/, "Strings and buffers that the page works with."],
   [/^Loaded files/, "The page's scripts, styles and pictures as they came from the internet, and pictures ready to draw."],
@@ -135,7 +135,7 @@ const TELLS = [
   [/BeginMainFrame|Animat/, "Work for a new picture on the screen."],
   [/ParseHTML|EvaluateScript|v8\.compile|Compile/, "Reading and preparing the page's code."],
   [/Layout|StyleTree|UpdateLayoutTree|Recalc/, "Working out how the page looks and where everything goes."],
-  [/small ones$/, "Many small things put together."],
+  [/small ones?( ·|$)/, "Many small things put together."],
 ];
 const tell = (n, kind) => { const [, a = "", b] = TELLS.find(([r]) => r.test(n)) || []; return a[kind] || b || (typeof a === "string" ? a : ""); };
 const mb = kb => kb >= 102400 ? Math.round(kb / 1024) + " MB" : kb >= 1024 ? (kb / 1024).toFixed(1) + " MB" : Math.round(kb) + " KB";
@@ -143,7 +143,7 @@ const core = v => (v / 10 >= 10 ? (v / 10).toFixed(0) : (v / 10).toFixed(v / 10 
 const say = { ram: mb, cpu: core, heap: mb };
 
 function who(kind, what, name, up) {
-  const our = /^(Vencord|Vesktop)|vencord|frame-cord|preload\.js/i.test(name.split(" · ").at(-1));
+  const our = /^(vencord|vesktop|frame-cord|preload\.js)/i.test(name.split(" · ").at(-1));
   if (what === "heap") return our ? "ours" : up || "discord";
   if (["overlay", "ffmpeg", "launcher"].includes(kind)) return "ours";
   if (kind === "camera" || kind === "other") return "linux";
