@@ -158,9 +158,18 @@ SteamVR's camera feed (`steamvr-v4l2cam.service`) runs all the time and costs ab
 
 ## Lean mode
 
-In gamescope, lean mode trims Chromium to save RAM and CPU next to a VR game. It turns off these features: `SpareRendererForSitePerProcess`, `MediaRouter`, `DialMediaRouteProvider`, `OptimizationHints`, `Translate`, `BackForwardCache`, and turns off spellcheck. `FRAME_CORD_LEAN=0` disables it and `=1` forces it on. The launch test measures memory with and without it.
+In gamescope, lean mode trims Chromium to save RAM and CPU next to a VR game. It turns off these features: `SpareRendererForSitePerProcess`, `MediaRouter`, `DialMediaRouteProvider`, `OptimizationHints`, `Translate`, `BackForwardCache`, and turns off spellcheck. `FRAME_CORD_LEAN=0` disables it and `=1` forces it on. The launch test measures memory with and without it. It saves next to nothing: four of the names are not in Electron 45.8.2 ([PERFORMANCE](PERFORMANCE.md#what-was-found-on-the-way)).
 
 Also in gamescope, closing the window quits the app (there is no tray).
+
+## Detailed logging
+
+A switch in the settings, off by default ([DETAILED-LOG](DETAILED-LOG.md): what is written and how to read it). Patch 0053.
+
+- `src/main/frameDetail.ts` starts and stops a recording and passes on what happens in the app. `frameDetailWorker.ts` is the recorder, a worker thread ("fc-detail") and a file of its own in `dist/js`: it reads `/proc` and `/sys` and writes all files. `frameDetailCore.ts` holds what can be tested without either.
+- `src/renderer/frame/detail.ts` reports from the page every 10 s. `src/shared/frameDetail.ts` says what may be written.
+- Chromium's counters and recorders of the page come through `webContents.debugger`. There is one such connection per page; `frameDebugger.ts` shares it with the Lite profile, which needs it for reduced motion.
+- The SteamVR helper answers `figures` with its own counters and SteamVR's for the running game (`GetCumulativeStats`). It is only asked while the switch is on.
 
 ## vr-probe
 
@@ -202,7 +211,7 @@ webContents.sendInputEvent                                          dashboard ov
 **Helper** (`app/fc-overlay`; files in [OVERLAY-WINDOW](OVERLAY-WINDOW.md#8-files); `vkup.hpp` is the probe's Vulkan code with partial uploads):
 
 - `VR_Init` first as `VRApplication_Background`, which never starts SteamVR, and only if that worked as `VRApplication_Overlay`; without a running server it ends with exit code 3 (`app/vr-probe/src/vrconnect.hpp`, shared with the probes). Then `CreateDashboardOverlay("framecord.dashboard", "Frame Cord")`, 1.4 m wide, mouse input, smooth scroll and click stabilization on, a 256x256 thumbnail texture.
-- Per frame notice: copies the dirty rectangle from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check) or the floating window is seen, and once at the start so that the overlay has a texture.
+- Per frame notice: copies the dirty rectangle (today always the whole window, because Electron reports every frame as fully changed: [PERFORMANCE](PERFORMANCE.md#what-was-found-on-the-way)) from the shared slot into a persistent staging buffer, copies it into the VkImage, calls `SetOverlayTexture`. A frame whose slot was overwritten meanwhile is dropped and the next one is a full upload. Frames are uploaded only while the dashboard overlay is visible (events plus a 500 ms `IsOverlayVisible` check) or the floating window is seen, and once at the start so that the overlay has a texture.
 - Event loop: 11 ms while the tab is visible or a hand is at the window, 33 ms while the window is shown, 50 ms while it is hidden, 100 ms in standby or with window and wrist buttons switched off. Mouse moves are coalesced per poll.
 - Exit order: laser off, `HideOverlay`, 150 ms, `ClearOverlayTexture`/`DestroyOverlay`, 150 ms, `VR_Shutdown`, then the Vulkan objects. It exits when the socket closes, on `quit`, SIGTERM, SIGHUP, SteamVR's quit event (then it disconnects and waits until the server process is gone, at most 20 s, so that the helper the app starts next cannot reach a dying server), when the server process has died (no more SteamVR calls then), or after 10 consecutive `SetOverlayTexture` errors. Exit codes are listed at the top of `fc-overlay.cpp`.
 

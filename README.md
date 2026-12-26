@@ -105,6 +105,7 @@ Working on Frame Cord, as a person or an agent? Start with [CLAUDE.md](CLAUDE.md
 - [Status](docs/STATUS.md): what works, what is untested, known bugs
 - [Roadmap](docs/ROADMAP.md)
 - [Performance research](docs/PERFORMANCE.md) and [own SteamVR window](docs/OVERLAY-WINDOW.md)
+- [Detailed logging](docs/DETAILED-LOG.md): what the switch in the settings writes down, and how to read it
 - [The headset](docs/DEVICE.md): safety rules, testing, measurements
 - [Architecture](docs/ARCHITECTURE.md): patch queue, build and release, launcher, Go Live and the hardware encoder
 - [Testing](docs/TESTING.md): every test suite, what CI runs, what only the Frame can check

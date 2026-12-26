@@ -85,6 +85,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace vr;
@@ -747,6 +748,14 @@ public:
     uint32_t GetVulkanDeviceExtensionsRequired(VkPhysicalDevice_T *phys, char *buf, uint32_t n) override {
         rec("GetVulkanDeviceExtensionsRequired physical_device_nonnull=%d size=%u", phys != nullptr, n);
         return copy_str("OPENVR_MOCK_VK_DEVICE_EXT", buf, n);
+    }
+    // A game that has shown 9000 pictures, 12 of them late
+    void GetCumulativeStats(Compositor_CumulativeStats *s, uint32_t n) override {
+        rec("GetCumulativeStats size_ok=%d", n == sizeof *s);
+        *s = {};
+        s->m_nPid = (uint32_t)getpid();
+        s->m_nNumFramePresents = 9000, s->m_nNumDroppedFrames = 12, s->m_nNumReprojectedFrames = 34, s->m_nNumTimedOut = 1, s->m_nNumFrameSubmits = 8950;
+        s->m_flSumApplicationCPUTimeMS = 40000.4, s->m_flSumApplicationGPUTimeMS = 60000, s->m_flSumCompositorCPUTimeMS = 9000, s->m_flSumCompositorGPUTimeMS = 18000, s->m_flSumTargetFrameTimes = 99000;
     }
 };
 

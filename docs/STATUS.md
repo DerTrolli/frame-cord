@@ -1,20 +1,27 @@
 # Status
 
-Checked Dec 25, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
+Checked Dec 26, 2026 against the code and the pull requests. The older dated log is in [HISTORY.md](HISTORY.md).
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.27.0 on Dec 24** ([results](#0270-on-the-headset)): the update button works, but Go Live was **black, white and red**, there were still two Frame Cords in SteamVR's bar, and the wrist buttons could be moved by accident. **The newest version is 0.27.1, not yet tried on a headset** ([test round](DEVICE.md#test-round-for-0271)): it fixes these three. Tested with stand-ins only. **Still open: does a viewer see the right colours?** After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.27.0 on Dec 24** ([results](#0270-on-the-headset)): the update button works, but Go Live was **black, white and red**, there were still two Frame Cords in SteamVR's bar, and the wrist buttons could be moved by accident. **The newest version is 0.27.1, not yet tried on a headset** ([test round](DEVICE.md#test-round-for-0271)): it fixes these three. Tested with stand-ins only. **Still open: does a viewer see the right colours?** 0.28.0 with **detailed logging** for the next test is ready to be released ([PR 16](https://github.com/DerTrolli/frame-cord/pull/16)); one test round covers both ([steps](DEVICE.md#test-round-for-0280)). After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
 
 ## Releases and what is installed
 
 | Item | State |
 | --- | --- |
 | Newest version | [`app-v0.27.1`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
-| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 51 patches (47 in 0.27.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
+| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 52 patches (51 in 0.27.1). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
 | On the owner's headset | **0.27.0** (Dec 24, through the update notice and Restart now). |
 
 ## Pull requests
+
+**Open:** [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), **0.28.0, waits for the owner's go-ahead**:
+
+- **Detailed logging** ([what it writes](DETAILED-LOG.md)), a switch in the settings, off by default. Asked for by the owner on Dec 26, who wants to test in a real call and have everything written down. Patch 0053, two small additions to the SteamVR helper, `tools/detail-log.py`. Tested in the real Electron with a made-up Discord page and against the mock of SteamVR. **Never run on a headset:** which of the headset's sensors and driver figures come out is not known.
+- Tools that show where RAM and CPU go for every process, and what was found ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). Measured on ARM64 at Discord's login page. The recording on the headset now comes from detailed logging.
+
+Merging it publishes 0.28.0. It does not touch the installer.
 
 0.27.1 is one pull request, 0.27.0 is [PR 14](https://github.com/DerTrolli/frame-cord/pull/14), 0.26.0 is one pull request as well. Before them, everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame-cord/pull/10), one merge that contains [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) (installer, launcher, welcome screen), [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules) and [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (Go Live quality and colours). The work of PR 1, 2 and 3 came in with PR 4. [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) is an old status table, replaced by this file. It can be closed.
 

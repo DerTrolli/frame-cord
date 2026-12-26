@@ -12,11 +12,13 @@
 #                e2e.mjs (the real main module, preload and UI in Electron under xvfb, fake installer and launcher)
 # 8. screens.mjs  settings page, Go Live picker, launch screen and About from the real files, in Playwright Chromium
 # 9. launch.mjs   the launch screen in the real main process (Electron under xvfb, a local stand-in for discord.com); needs openssl
+# 10. detail     detailed logging: detail-core.mjs (what may be written, made-up /proc and /sys, folding, figures of a call),
+#                detail.mjs (the real app in Electron under xvfb with the switch on, a call with itself, made-up private data)
 # Only run one part with PARTS="unit e2e" etc.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:?usage: run.sh <patched vesktop source dir>}" && pwd)
-parts=${PARTS:-"headset unit e2e probe overlay firstlaunch update screens launch"}
+parts=${PARTS:-"headset unit e2e probe overlay firstlaunch update screens launch detail"}
 # these confuse Electron / the Node test processes
 unset NODE_OPTIONS
 rc=0
@@ -37,6 +39,7 @@ for p in $parts; do
             ;;
         screens) node "$here/screens.mjs" "$src" ;;
         launch) node "$here/launch.mjs" "$src" ;;
+        detail) node "$here/detail-core.mjs" "$src" && node "$here/detail.mjs" "$src" ;;
         *) echo "unknown part $p"; false ;;
     esac || rc=1
 done

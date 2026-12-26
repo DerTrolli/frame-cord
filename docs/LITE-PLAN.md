@@ -33,8 +33,8 @@ Renderer idle (small):
 6. Reduced motion (R via CDP emulation).
 7. GIF/emoji/sticker animation off locally (not the synced account setting).
 Processes, CPU, RAM:
-8. Network service in-process / audio service in-process (S, ~20-40 MB each; crash coupling risk).
-9. `--enable-low-end-device-mode` (S; measure PSS and looks).
+8. Network service in-process / audio service in-process (S, ~20-40 MB each; crash coupling risk). Measured Dec 26 on ARM64: 13 MB for the network service. The audio service has to stay on its own ([PERFORMANCE](PERFORMANCE.md#memory-and-background-use)).
+9. `--enable-low-end-device-mode` (S). Measured Dec 26: changes nothing.
 10. Keep Frame Cord off the prime core on battery (R, taskset on the process group).
 11. GPU raster/ANGLE A/B on the device only (high risk, gated on the logged GPU status).
 

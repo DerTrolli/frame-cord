@@ -137,6 +137,27 @@ If the colours are wrong **and** the check says right, the fault is behind the G
 
 If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.27.0.
 
+## Test round for 0.28.0
+
+One round for 0.27.1 and 0.28.0: steps 3 and 5 are the two questions that 0.27.1 left open. Detailed logging runs all the time and writes everything else down ([what](DETAILED-LOG.md)). The owner does this after the release, one step at a time. **Stay in each situation for about five minutes:** the closer look comes 45 s after a change, and short ones say little. Leave the setting "SteamVR window (beta)" switched on, even if you do not open the window: only then does SteamVR say how the game runs.
+
+| # | Do this | Should happen | What it answers |
+| --- | --- | --- | --- |
+| 1 | Start Frame Cord from Steam, press Update and Restart now | The card in the settings says version 0.28.0; before it does, do not go on | |
+| 2 | Discord's settings, Frame Cord Settings, Logging: switch **Detailed logging** on. Restart Frame Cord once | Under the switch: "Recording since ..." and a size that grows | The restart puts a whole start into the log |
+| 3 | Look at SteamVR's bar. Then leave Discord open for five minutes, a game or menu in front | One Frame Cord in the bar | What it costs while nothing goes on |
+| 4 | Join a call, five minutes. Mute for one of them | You hear each other | What a call costs, what Krisp costs |
+| 5 | Go Live, Headset view, 720p, a game for five minutes. **Ask the viewer to name colours:** what is blue, what is green, is anything white? | The same colours as in the headset. One short stop about a minute after the start is the closer look, any other stutter counts | What a stream costs beside a game |
+| 6 | Only if you use it: open the SteamVR window for five minutes in the call, without a stream, then hide it | | What the window costs |
+| 7 | End the stream and the call. Switch Detailed logging off | The line under the switch goes away | The recording is complete |
+| 8 | Hand it over (below), and say what felt slow and about when | | |
+
+```bash
+tar czf ~/frame-cord-detailed.tgz -C ~/.local/share/frame-cord detailed
+```
+
+If something stutters or breaks with the switch on, switch it off and say so: then the recorder is the fault. If something else is wrong: `~/.local/share/frame-cord/install.sh --rollback`.
+
 ## The next two sessions
 
 They give the numbers behind the test round above: the encoder's exact picture and colours, and what works during a game. Both need the owner's go-ahead and nobody else on the headset (rule 1). Nothing is installed: everything runs from `/tmp` and stops by itself. `frame` stands for the owner's SSH name of the headset. Run them from a session on the owner's PC.
@@ -219,7 +240,7 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 | Encode pipeline alone, 720p30 2.5 Mbit, Vulkan scaler / CPU scaler | ffmpeg 7 % / 22 % of a core | Dec 20, no game |
 | Same while playing Beat Saber, two runs | no stutter noticed; GPU clock stayed at its 903 MHz maximum (one dip to 834); SoC 2 to 5 °C warmer with either scaler | Dec 20 |
 | SteamVR camera feed running unused | about 14 % of a core (why it is stopped when idle) | Dec 14 |
-| Memory | about 840 MB on the device with about 4 GB free; the lean flags saved nothing measurable (about 595 MB at login in CI with and without) | Dec 13 to 14 |
+| Memory | about 840 MB on the device with about 4 GB free (how it was counted is not written down, so do not compare it with PSS); the lean flags saved nothing measurable (about 595 MB at login in CI with and without) | Dec 13 to 14 |
 | Overlay texture submit (`fc-overlay` smoke, 97 calls) | 0.29 ms average, 0.77 ms p95; upload 1.2 ms average | Dec 14, frame.18 |
 
 ## Lessons
