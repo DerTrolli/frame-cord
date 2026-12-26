@@ -2,8 +2,10 @@
 """A stand-in for SteamVR's web socket, for tools/game-probe.py and fc-overlay: fake-vrserver.py <port file> <script file>.
 
 Serves /input/getstate.json and the input_server mailbox. It ignores the first subscription of the left hand (the real
-one can do that too) and sends each line appended to the script file ("left /input/dpad_down/click 1"). "drop" ends the
-connection, "junk" sends things no client expects. A later client gets only what is appended after it came."""
+one can do that too) and sends each line appended to the script file ("left /input/dpad_down/click 1", "left
+/input/thumbstick/y -0.5"). Whoever asks again for a controller gets all it has said so far, as from SteamVR 2.19 (seen
+by Frametop). "mute" makes it fall silent for good, which the real one can do too. "drop" ends the connection, "junk" sends
+things no client expects. A later client gets only what is appended after it came."""
 import base64
 import hashlib
 import json
@@ -18,6 +20,10 @@ DEVICES = [
     {"root_path": "/user/hand/right", "side": "right", "controller_type": "fht_hand", "is_connected": True},
     {"root_path": "/user/gamepad", "side": "", "controller_type": "gamepad", "is_connected": True},
 ]
+
+
+def value(comp, v):
+    return v == "1" if comp.endswith(("/click", "/touch")) else float(v)
 
 
 def frame(text):
@@ -50,9 +56,15 @@ def client(s, script):
     key = [x.split(": ")[1] for x in text.split("\r\n") if x.lower().startswith("sec-websocket-key")][0]
     accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
     s.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
-    subscribed, ignored = set(), []
+    subscribed, ignored, said, lock = set(), [], {}, threading.Lock()
     clients.append(1)
     first = 0 if len(clients) == 1 else len(open(script, encoding="utf-8").read().splitlines())
+
+    def tell(path, components):  # {}: all it has said so far
+        with lock:
+            said.setdefault(path, {}).update(components)
+            if (components or said[path]) and "mute" not in said:
+                s.sendall(frame(json.dumps({"type": "update_component_states", "device": path, "components": components or said[path]})))
 
     def feed():
         at = first
@@ -62,6 +74,9 @@ def client(s, script):
             for line in lines[at:]:
                 if line == "drop":
                     return s.shutdown(socket.SHUT_RDWR)
+                if line == "mute":
+                    said["mute"] = True
+                    continue
                 if line == "junk":
                     deep = '{"device": ' + "[" * 5000
                     for text in ("", "{", "[1,2", '"\\', deep, '{"components": 3, "device": {}}', '{"device": "/user/hand/right", "components": [1]}'):
@@ -71,7 +86,7 @@ def client(s, script):
                 side, comp, v = line.split()
                 path = next(d["root_path"] for d in DEVICES if d["side"] == side)
                 if path in subscribed:
-                    s.sendall(frame(json.dumps({"type": "update_component_states", "device": path, "components": {comp: v == "1"}})))
+                    tell(path, {comp: value(comp, v)})
             at = len(lines)
 
     threading.Thread(target=feed, daemon=True).start()
@@ -90,6 +105,7 @@ def client(s, script):
                     ignored.append(1)
                     continue
                 subscribed.add(m["device_path"])
+                tell(m["device_path"], {})
 
 
 def safe(s, script):

@@ -88,7 +88,7 @@ export function useForceUpdater() {
 }
 export const identity = (x: any) => x;
 export const promptToRestart = () => {};
-export const onceReady = Promise.resolve();
+export const onceReady: Promise<void> = (window as any).ready ?? Promise.resolve();
 
 // ---- @vencord/types/webpack/common ----
 export const modals: Array<{ key: number; draw: (props: any) => any }> = [];

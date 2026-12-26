@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:01:12 +0000
+Subject: [PATCH] Frame Cord: one section in the settings, and backups on its
+ own page
+
+---
+ src/main/frameBackup.ts                       |  82 +++++++++++
+ src/main/main.ts                              |   2 +
+ src/preload/VesktopNative.ts                  |   9 ++
+ .../components/settings/FrameBackup.tsx       | 131 ++++++++++++++++++
+ src/renderer/frame/backup.ts                  |  61 ++++++++
+ src/renderer/frame/settingsPage.tsx           |  10 ++
+ src/renderer/frame/settingsSection.ts         |  96 +++++++++++++
+ src/renderer/index.ts                         |   7 +
+ src/shared/IpcEvents.ts                       |   3 +
+ 9 files changed, 401 insertions(+)
+ create mode 100644 src/main/frameBackup.ts
+ create mode 100644 src/renderer/components/settings/FrameBackup.tsx
+ create mode 100644 src/renderer/frame/backup.ts
+ create mode 100644 src/renderer/frame/settingsSection.ts
+
+diff --git a/src/main/frameBackup.ts b/src/main/frameBackup.ts
+new file mode 100644
+index 0000000..0a2a0bc
+--- /dev/null
++++ b/src/main/frameBackup.ts
+@@ -0,0 +1,82 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// Backups of the settings, for the settings page (renderer/frame/backup.ts says what is in one): plain files in the
++// Downloads folder. Without file dialogs, because nobody can count on seeing one next to gamescope or the SteamVR
++// window. The page can only name files that the list would show.
++
++import { mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
++import { readdir, readFile, stat } from "fs/promises";
++import { join } from "path";
++
++import { app, IpcMainInvokeEvent } from "electron";
++import { IpcEvents } from "shared/IpcEvents";
++
++import { handle } from "./utils/ipcWrappers";
++
++export interface BackupFile {
++    name: string;
++    /** when it was written, in ms */
++    time: number;
++}
++
++/** Ours, and the ones that Vencord and Vesktop write on a PC. */
++const NAME = /^(frame-cord|vencord-settings)-backup[\w .()-]*\.json$/;
++const MAX_BYTES = 10 * 2 ** 20;
++
++function newName() {
++    const now = new Date();
++    const part = (n: number) => String(n).padStart(2, "0");
++    const day = [now.getFullYear(), part(now.getMonth() + 1), part(now.getDate())].join("-");
++    const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(part).join("");
++    return `frame-cord-backup-${day}-${time}.json`;
++}
++
++/** Electron answers with the home folder itself where the system keeps no list of its folders (user-dirs.dirs). */
++function downloads() {
++    const folder = app.getPath("downloads");
++    return folder === app.getPath("home") ? join(folder, "Downloads") : folder;
++}
++
++export function registerFrameBackup(isAllowed: (e: IpcMainInvokeEvent) => boolean) {
++    const folder = downloads();
++    const answer = (event: IpcEvents, run: (arg: unknown) => unknown) =>
++        handle(event, (e, arg: unknown) => {
++            if (!isAllowed(e)) throw new Error(`ipc[${event}]: not the main window`);
++            return run(arg);
++        });
++
++    answer(IpcEvents.FRAME_BACKUP_SAVE, text => {
++        if (typeof text !== "string" || text.length > MAX_BYTES) throw new Error("not a backup");
++        const name = newName();
++        const unfinished = join(folder, `${name}.part`);
++        mkdirSync(folder, { recursive: true });
++        try {
++            // only for this user: plugins may keep passwords in their settings
++            writeFileSync(unfinished, text, { mode: 0o600 });
++            renameSync(unfinished, join(folder, name)); // a half one is never in the list
++        } catch (e) {
++            rmSync(unfinished, { force: true });
++            throw e;
++        }
++        return name;
++    });
++
++    answer(IpcEvents.FRAME_BACKUP_LIST, async () => {
++        const names = (await readdir(folder).catch((): string[] => [])).filter(n => NAME.test(n));
++        const files: BackupFile[] = [];
++        for (const name of names) {
++            const s = await stat(join(folder, name)).catch(() => null);
++            if (s?.isFile() && s.size <= MAX_BYTES) files.push({ name, time: s.mtimeMs });
++        }
++        return files.sort((a, b) => b.time - a.time);
++    });
++
++    answer(IpcEvents.FRAME_BACKUP_READ, name => {
++        if (typeof name !== "string" || !NAME.test(name)) throw new Error("not a backup");
++        return readFile(join(folder, name), "utf8");
++    });
++}
+diff --git a/src/main/main.ts b/src/main/main.ts
+index ff9fd5c..dec90c7 100644
+--- a/src/main/main.ts
++++ b/src/main/main.ts
+@@ -19,6 +19,7 @@ import { CommandLine } from "./cli";
+ import { DATA_DIR } from "./constants";
+ import { createFirstLaunchTour } from "./firstLaunch";
+ import { LEAN, LEAN_DISABLED_FEATURES, logGpuDiagnostics, logGpuStatus, registerFrameInfo } from "./frame";
++import { registerFrameBackup } from "./frameBackup";
+ import { registerFrameCamera } from "./frameCamera";
+ import { registerFrameDetail } from "./frameDetail";
+ import { registerFrameEncoder } from "./frameEncoder";
+@@ -156,6 +157,7 @@ function init() {
+             ["camera", registerFrameCamera],
+             ["encoder", registerFrameEncoder],
+             ["power", registerFramePower],
++            ["backup", () => registerFrameBackup(isMainWindowSender)],
+             [
+                 "update",
+                 () =>
+diff --git a/src/preload/VesktopNative.ts b/src/preload/VesktopNative.ts
+index 897efcc..17fbcff 100644
+--- a/src/preload/VesktopNative.ts
++++ b/src/preload/VesktopNative.ts
+@@ -6,6 +6,7 @@
+ 
+ import type { Node } from "@vencord/venmic";
+ import { ipcRenderer } from "electron/renderer";
++import type { BackupFile } from "main/frameBackup";
+ import type { UpdateState } from "main/frameUpdateCore";
+ import type { IpcMessage, IpcResponse } from "main/ipcCommands";
+ import type { DetailRecord, DetailStatus } from "shared/frameDetail";
+@@ -146,6 +147,14 @@ export const VesktopNative = {
+         /** What the page saw. Written down only while the switch is on. */
+         report: (r: DetailRecord) => invoke<void>(IpcEvents.FRAME_DETAIL_PAGE, r)
+     },
++    /** Frame Cord: backups of the settings in the Downloads folder (main/frameBackup.ts). */
++    frameBackup: {
++        /** Answers with the name of the new file. */
++        save: (text: string) => invoke<string>(IpcEvents.FRAME_BACKUP_SAVE, text),
++        /** Newest first. */
++        list: () => invoke<BackupFile[]>(IpcEvents.FRAME_BACKUP_LIST),
++        read: (name: string) => invoke<string>(IpcEvents.FRAME_BACKUP_READ, name)
++    },
+     /** Frame Cord: power-aware Full/Lite profile (Steam Frame only). */
+     framePower: {
+         get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
+diff --git a/src/renderer/components/settings/FrameBackup.tsx b/src/renderer/components/settings/FrameBackup.tsx
+new file mode 100644
+index 0000000..3cf2fd0
+--- /dev/null
++++ b/src/renderer/components/settings/FrameBackup.tsx
+@@ -0,0 +1,131 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++import { Button, Paragraph, Text } from "@vencord/types/components";
++import { Modal, openModal, Select, useEffect, useState } from "@vencord/types/webpack/common";
++import type { BackupFile } from "main/frameBackup";
++import type { ComponentProps } from "react";
++import { makeBackup, restoreBackup } from "renderer/frame/backup";
++
++import { SimpleErrorBoundary } from "../SimpleErrorBoundary";
++
++/** The system's code for what went wrong. Not the whole message: it holds the home folder. */
++const log = (what: string, e: unknown) =>
++    console.log(`[FrameCord] backup: ${what}`, /\bE[A-Z]{3,}\b/.exec(String(e))?.[0] ?? "");
++
++function label({ name, time }: BackupFile) {
++    const when = new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
++    return name.startsWith("vencord") ? `${when}, from Vencord` : when;
++}
++
++function RestoreModal(props: Pick<ComponentProps<typeof Modal>, "onClose" | "transitionState">) {
++    const [files, setFiles] = useState<BackupFile[] | null>(null);
++    const [name, setName] = useState("");
++    const [state, setState] = useState<"choose" | "restored" | "failed">("choose");
++
++    useEffect(() => {
++        VesktopNative.frameBackup
++            .list()
++            .catch((): BackupFile[] => [])
++            .then(found => {
++                setFiles(found);
++                setName(found[0]?.name ?? "");
++            });
++    }, []);
++
++    const restore = () =>
++        VesktopNative.frameBackup
++            .read(name)
++            .then(restoreBackup)
++            .then(
++                () => setState("restored"),
++                e => {
++                    log("not restored", e);
++                    setState("failed");
++                }
++            );
++
++    if (state === "restored")
++        return (
++            <Modal
++                {...props}
++                size="sm"
++                title="Backup restored"
++                actions={[
++                    { text: "Later", variant: "secondary", onClick: props.onClose },
++                    { text: "Restart now", variant: "primary", onClick: () => VesktopNative.frameWindow.restart() }
++                ]}
++            >
++                <Paragraph>Restart Frame Cord to use it. Restarting ends a running call.</Paragraph>
++            </Modal>
++        );
++
++    return (
++        <Modal
++            {...props}
++            size="sm"
++            title="Restore a backup"
++            actions={[
++                { text: "Cancel", variant: "secondary", onClick: props.onClose },
++                { text: "Restore", variant: "primary", onClick: restore, disabled: !name }
++            ]}
++        >
++            {files?.length === 0 ? (
++                <Paragraph>There is no backup in your Downloads folder.</Paragraph>
++            ) : (
++                <>
++                    <Paragraph>It replaces the settings you have now.</Paragraph>
++                    <Select
++                        options={(files ?? []).map(f => ({ label: label(f), value: f.name }))}
++                        closeOnSelect={true}
++                        select={v => {
++                            setName(v);
++                            setState("choose");
++                        }}
++                        isSelected={v => v === name}
++                        serialize={s => s}
++                    />
++                </>
++            )}
++            {state === "failed" && <Paragraph>This file could not be restored. Choose another one.</Paragraph>}
++        </Modal>
++    );
++}
++
++export function FrameBackupSection() {
++    const [saved, setSaved] = useState("");
++
++    const save = () =>
++        makeBackup()
++            .then(VesktopNative.frameBackup.save)
++            .then(
++                name => setSaved(`Saved in your Downloads folder as ${name}.`),
++                e => {
++                    log("not saved", e);
++                    setSaved("The backup could not be saved.");
++                }
++            );
++
++    return (
++        <SimpleErrorBoundary>
++            <Text size="sm">
++                Saves the settings of Frame Cord and your plugins, your theme links and QuickCSS in one file in your
++                Downloads folder. Theme files and the size of the SteamVR window are not in it. Plugins may keep
++                passwords in their settings, so do not share the file.
++            </Text>
++            <Button variant="secondary" onClick={save}>
++                Save a backup
++            </Button>
++            {saved && <Text size="sm">{saved}</Text>}
++            <Text size="sm">
++                A backup from Vencord or Vesktop on a PC works too. Copy its file to the Downloads folder.
++            </Text>
++            <Button variant="secondary" onClick={() => openModal(props => <RestoreModal {...props} />)}>
++                Restore a backup
++            </Button>
++        </SimpleErrorBoundary>
++    );
++}
+diff --git a/src/renderer/frame/backup.ts b/src/renderer/frame/backup.ts
+new file mode 100644
+index 0000000..9b3bdd4
+--- /dev/null
++++ b/src/renderer/frame/backup.ts
+@@ -0,0 +1,61 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// What a backup holds and how it comes back. It is the file of Vencord's own Backup & Restore (its settings with those
++// of the plugins, and the QuickCSS) plus Frame Cord's settings. So one made by Vencord or Vesktop on a PC can be
++// restored here, and ours there.
++
++import { Settings } from "renderer/settings";
++
++const isObject = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
++const native = () => (globalThis as any).VencordNative;
++
++/** False when Vencord has changed what this needs. Then its own Backup & Restore stays in the settings. */
++export function canBackUp() {
++    const { settings, quickCss } = native() ?? {};
++    const needed = [settings?.get, settings?.set, quickCss?.get, quickCss?.set];
++    return needed.every(f => typeof f === "function") && isObject(Vencord.PlainSettings);
++}
++
++export async function makeBackup() {
++    const { settings, quickCss } = native();
++    // chosen on our page too, but kept apart from the settings (state.json)
++    const { layout } = await VesktopNative.frameWindow.get();
++    return JSON.stringify(
++        { settings: settings.get(), quickCss: await quickCss.get(), frameCord: Settings.plain, keyboard: layout },
++        null,
++        4
++    );
++}
++
++function parse(text: string) {
++    const backup = JSON.parse(text, (key, value) => {
++        // like Vencord: such a key could change how every object behaves
++        if (["__proto__", "constructor", "prototype"].includes(key)) throw new Error("unsafe key");
++        return value;
++    });
++    const { settings, quickCss, frameCord = null, keyboard } = backup ?? {};
++    if (!isObject(settings) || typeof quickCss !== "string" || (frameCord !== null && !isObject(frameCord)))
++        throw new Error("not a backup");
++    return { settings, quickCss, frameCord, keyboard };
++}
++
++/** Replaces the settings with those of the backup, for the next start. A file that is no backup changes nothing. */
++export async function restoreBackup(text: string) {
++    const { settings, quickCss, frameCord, keyboard } = parse(text);
++    // Vencord's Cloud stays as it is here. Its sign-in is not in a backup: "on" from a PC only brings a notice at every
++    // start. And with an old settingsSyncVersion the Cloud would replace what the backup has just brought back.
++    settings.cloud = Vencord.PlainSettings.cloud;
++    // also in the page: until the restart Vencord stores this copy again with every change
++    Object.assign(Vencord.PlainSettings, settings);
++    await native().settings.set(settings);
++    await native().quickCss.set(quickCss);
++    if (!frameCord) return;
++    await VesktopNative.frameWindow.setLayout(keyboard); // takes only a layout it knows
++    // detailed logging stays as it is: a test of back then must not start recording again
++    const { frameDetailedLog } = Settings.plain;
++    Settings.setData({ ...(frameCord as typeof Settings.plain), frameDetailedLog });
++}
+diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
+index 0ecf86b..f4624e0 100644
+--- a/src/renderer/frame/settingsPage.tsx
++++ b/src/renderer/frame/settingsPage.tsx
+@@ -23,6 +23,7 @@ import { Button, Divider, Heading, Paragraph, Text } from "@vencord/types/compon
+ import type { PropsWithChildren } from "react";
+ import { DeveloperOptionsButton } from "renderer/components/settings/DeveloperOptions";
+ import { DiscordBranchPicker } from "renderer/components/settings/DiscordBranchPicker";
++import { FrameBackupSection } from "renderer/components/settings/FrameBackup";
+ import { FrameDetailSection } from "renderer/components/settings/FrameDetail";
+ import { FramePowerSection } from "renderer/components/settings/FramePower";
+ import { FrameWindowSection } from "renderer/components/settings/FrameWindow";
+@@ -33,6 +34,8 @@ import { openKeybindsModal } from "renderer/globalShortcuts/ShortcutSettings";
+ import { getValueAndOnChange, useSettings } from "renderer/settings";
+ import { VESKTOP_VERSION } from "shared/vesktopVersion";
+ 
++import { canBackUp } from "./backup";
++
+ export const REPOSITORY = "https://github.com/DerTrolli/frame-cord";
+ 
+ // gamescope has no menu and no tray to open the About window from: its licence and source links are here
+@@ -80,6 +83,12 @@ export function FrameSettingsPage() {
+                 <FrameDetailSection settings={settings} />
+             </Group>
+ 
++            {canBackUp() && (
++                <Group title="Backup">
++                    <FrameBackupSection />
++                </Group>
++            )}
++
+             <Group title="Advanced">
+                 <VesktopSettingsSwitch
+                     title="Launch screen"
+@@ -125,6 +134,7 @@ export function FrameSettingsPage() {
+                 </Text>
+                 <Paragraph>Frame Cord {VesktopNative.app.getFrameCordVersion()}, by Trolli Tools.</Paragraph>
+                 <Paragraph>Based on Vesktop {VESKTOP_VERSION}, with Vencord. Free software with no warranty.</Paragraph>
++                <Paragraph>Plugins and themes come from Vencord, which keeps itself up to date.</Paragraph>
+                 <Paragraph>
+                     Source code: {link(REPOSITORY, "Frame Cord")}
+                     {" · "}
+diff --git a/src/renderer/frame/settingsSection.ts b/src/renderer/frame/settingsSection.ts
+new file mode 100644
+index 0000000..8793d58
+--- /dev/null
++++ b/src/renderer/frame/settingsSection.ts
+@@ -0,0 +1,96 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// One section for one app in Discord's settings on the Steam Frame. Vencord builds that section (its Settings plugin):
++// its own pages, and ours after them. Here it gets Frame Cord's name, our page comes first and Vencord's own last.
++// The plugin's functions are wrapped, Vencord's code is not patched: when it renames an entry, that one shows again.
++//
++// Left out, and why:
++// - Updater: Frame Cord's update is on our page, and Vencord updates itself (keepVencordCurrent)
++// - Backup & Restore: on our page, with Frame Cord's settings in the same file (backup.ts)
++// - Cloud: it keeps Vencord's settings on Vencord's server and wants a sign-in with the Discord account for it. Shown
++//   while it is on, so that it can be switched off
++// Patch Helper needs nothing here: only a Vencord that somebody built from source has it.
++
++import { onceReady } from "@vencord/types/webpack";
++
++import { canBackUp } from "./backup";
++
++interface LayoutNode {
++    key?: string;
++    useTitle?(): string;
++    buildLayout?(): LayoutNode[];
++}
++interface SettingsPlugin {
++    buildLayout?(builder: LayoutNode): LayoutNode[];
++    getInfoRows?(): string[];
++}
++
++let updatesItself = false;
++
++const LEFT_OUT: Record<string, () => boolean> = {
++    vencord_updater: () => updatesItself,
++    vencord_backup_restore: canBackUp,
++    vencord_cloud: () => Vencord.PlainSettings.cloud?.authenticated === false
++};
++
++/** Our page first, Vencord's last, everything else where Vencord put it. */
++const place = ({ key }: LayoutNode) => (key === "vesktop" ? 0 : key === "vencord_main" ? 2 : 1);
++
++function arrange(layout: LayoutNode[]) {
++    const section = layout.find(n => n?.key === "vencord_section");
++    if (!section) return;
++    const entries = section.buildLayout!()
++        .filter(e => !LEFT_OUT[e.key!]?.())
++        .sort((a, b) => place(a) - place(b));
++    section.buildLayout = () => entries;
++    section.useTitle = () => "Frame Cord Settings";
++}
++
++export function oneSettingsSection(plugin: SettingsPlugin) {
++    const { buildLayout, getInfoRows } = plugin;
++
++    if (buildLayout)
++        plugin.buildLayout = function (builder) {
++            const layout = buildLayout.call(this, builder);
++            try {
++                arrange(layout);
++            } catch (e) {
++                console.log("[FrameCord] settings: Vencord's section stays as it is", String(e));
++            }
++            return layout;
++        };
++
++    // the version lines under the settings: ours on its own line above Vencord's
++    if (getInfoRows)
++        plugin.getInfoRows = function () {
++            const own = `Frame Cord v${VesktopNative.app.getFrameCordVersion()}`;
++            const rows = getInfoRows.call(this);
++            if (!Array.isArray(rows) || rows.some(row => typeof row !== "string")) return rows;
++            return [own, ...rows.map(row => row.replace(` (${own})`, ""))];
++        };
++}
++
++/**
++ * Vencord looks for its newest release once at every start (after the login) and loads it for the next one, if its
++ * "Automatically update" is on. The switch was on its Updater page, so it is always on now: plugins have to follow
++ * Discord's changes without the wearer's help.
++ *
++ * "Get notified" is off, or a second app would report its updates. But Vencord reads it twice: off while it starts
++ * also means a check every 30 minutes, which loads a new release again each time until the restart (9 MB, measured on
++ * Dec 26, 2026). So it goes off once that is decided. Set in the unsaved copy: nothing has to be stored for this.
++ */
++export function keepVencordCurrent() {
++    const settings = Vencord.PlainSettings;
++    if (typeof settings?.autoUpdate !== "boolean") return; // renamed: Vencord's Updater page stays
++    settings.autoUpdate = true;
++    settings.autoUpdateNotification = true;
++    updatesItself = true;
++    // not enumerable: Vencord stores this copy with every change, and "off" must not get into the file or a backup
++    onceReady.then(() =>
++        Object.defineProperty(settings, "autoUpdateNotification", { value: false, enumerable: false })
++    );
++}
+diff --git a/src/renderer/index.ts b/src/renderer/index.ts
+index 46d4868..890f6dd 100644
+--- a/src/renderer/index.ts
++++ b/src/renderer/index.ts
+@@ -22,6 +22,8 @@ export * as Components from "./components";
+ 
+ import SettingsUi from "./components/settings/Settings";
+ import { FrameCordSettingsIcon } from "./components/SettingsIcon";
++import { keepVencordCurrent, oneSettingsSection } from "./frame/settingsSection";
++import { isFrame } from "./frame/sources";
+ import { VesktopLogger } from "./logger";
+ import { Settings } from "./settings";
+ export { Settings };
+@@ -45,3 +47,8 @@ Object.defineProperty(SettingsPlugin, "additionalInfo", {
+     configurable: true,
+     get: () => ` (Frame Cord v${VesktopNative.app.getFrameCordVersion()})`
+ });
++
++if (isFrame()) {
++    keepVencordCurrent();
++    oneSettingsSection(SettingsPlugin);
++}
+diff --git a/src/shared/IpcEvents.ts b/src/shared/IpcEvents.ts
+index 2f03b81..fa20d77 100644
+--- a/src/shared/IpcEvents.ts
++++ b/src/shared/IpcEvents.ts
+@@ -83,6 +83,9 @@ export const enum IpcEvents {
+     FRAME_DETAIL_GET = "FC_DETAIL_GET",
+     FRAME_DETAIL_CHANGED = "FC_DETAIL_CHANGED",
+     FRAME_DETAIL_PAGE = "FC_DETAIL_PAGE",
++    FRAME_BACKUP_SAVE = "FC_BACKUP_SAVE",
++    FRAME_BACKUP_LIST = "FC_BACKUP_LIST",
++    FRAME_BACKUP_READ = "FC_BACKUP_READ",
+ 
+     RPC_READY = "VCD_RPC_READY",
+     RPC_SEND = "VCD_RPC_SEND",

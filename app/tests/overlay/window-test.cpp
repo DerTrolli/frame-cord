@@ -184,6 +184,7 @@ static void seeing() {
     for (int i = 0; i < 100; i++) swing.update(aim_at({}, {std::sin(i * 0.05f), 0, -std::cos(i * 0.05f)}), bad, i * 0.011);
     CHECK(!swing.known);
     CHECK(btn::rigid("frame_controller") && btn::rigid("knuckles") && !btn::rigid("fht_hand") && !btn::rigid("ft_pointer"));
+    CHECK(!btn::rigid("hand_of_tomorrow") && !btn::rigid(""));  // not known: maybe a hand
 
     for (int i = 0; i < (int)Why::COUNT; i++) CHECK(why_text((Why)i) && *why_text((Why)i));
     Sparse sp;
@@ -674,6 +675,112 @@ static void shaking() {
     CHECK(!a.on && a.wait == Aim::FAST && near(a.speed, 2, 0.1f));
 }
 
+// A player in front of the window: both hands as poses, the head, and the rule for each hand, as in Floating::aim()
+struct Song {
+    const Pose head{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 1.6f, 0}}, win = facing({0, 1.4f, -1.2f}, head.p);
+    const V3 at[2] = {{-0.2f, 1.1f, -0.3f}, {0.2f, 1.1f, -0.3f}};
+    Playing playing;
+    Aim aim[2];
+    bool game = true, looks = true, tracked = true;
+    double t = 1, dt = 0.033;
+    // One loop with the hands pointing at these places. True: the laser is on.
+    bool step(V3 left, V3 right, bool held = false) {
+        const Pose ray[2] = {aim_at(at[0], left), aim_at(at[1], right)};
+        Pose h = head;
+        if (!looks) h.x = {0, 0, 1}, h.z = {-1, 0, 0};
+        bool on = false;
+        for (int s = 0; s < 2; s++) playing.update(s, tracked, ray[s], t);
+        for (int s = 0; s < 2; s++) {
+            const Hit hit = hit_panel(ray[s], win, 1, 0.625f, aim[s].margin());
+            on |= aim[s].update(hit, held, t, game ? playing.now(h, true, win.p + win.x * hit.x + win.y * hit.y, t) : Game::NONE);
+        }
+        t += dt;
+        return on;
+    }
+    bool rest(double seconds, V3 right, V3 left = {-0.3f, 0, -0.6f}) {
+        bool on = false;
+        for (const double until = t + seconds; t < until;) on |= step(left, right);
+        return on;
+    }
+    // Sabre swings from high to low, about 900 degrees per second in the middle of each
+    bool swing(double seconds, int hands = 3) {
+        bool on = false;
+        const V3 low{0, 0, -0.6f};
+        for (const double until = t + seconds; t < until;) {
+            const float a = 1.2f * std::sin((float)t * 13);
+            const V3 up{0, std::sin(a), -std::cos(a)};
+            on |= step(hands & 1 ? at[0] + up : low, hands & 2 ? at[1] + up : low);
+        }
+        return on;
+    }
+};
+static void in_a_game() {
+    const V3 beside{0.7f, 1.4f, -1.1f};
+    for (double dt : {0.011, 0.033, 0.05}) {
+        // a song: swings, then a rest of up to 3 s with the sabre right on the window. Without the rule for games the
+        // laser comes on in every rest.
+        for (bool game : {true, false}) {
+            Song s;
+            s.dt = dt, s.game = game;
+            int on = 0;
+            for (double pause : {0.4, 1.0, 2.0, 3.0})
+                for (int hands : {1, 2, 3}) s.swing(1.5, hands), on += s.rest(pause, s.win.p);
+            CHECK(on == (game ? 0 : 12));
+        }
+        // a hand that wants the window: calm from the start it gets the laser after 0.6 s, after a song 4 s later
+        Song s;
+        s.dt = dt;
+        s.rest(1, beside);
+        CHECK(!s.rest(0.55, s.win.p) && s.rest(0.25, s.win.p));
+        // playing again gives the controllers back at once, with the hand still on the window
+        CHECK(s.step({-0.3f, 0, -0.6f}, s.win.p));
+        for (int i = 0; i < 12 && s.aim[1].on; i++) s.step(s.at[0] + V3{std::sin((float)(i * dt * 15)), 0, -std::cos((float)(i * dt * 15))}, s.win.p);
+        CHECK(!s.aim[1].on);
+        const double end = s.t + 9;
+        while (s.t < end && !s.step({-0.3f, 0, -0.6f}, s.win.p)) {}
+        CHECK(near((float)(s.t - s.playing.fast), 4.65f, 0.1f));
+        // not while the head looks elsewhere, and not for a hand that wanders slowly over the window
+        Song away;
+        away.dt = dt, away.looks = false;
+        CHECK(!away.rest(3, away.win.p) && away.aim[1].wait == Aim::LOOKS_AWAY);
+        away.looks = true;
+        CHECK(away.rest(0.8, away.win.p));
+        for (bool game : {true, false}) {
+            Song slow;
+            slow.dt = dt, slow.game = game;
+            bool on = false;
+            for (float x = -0.8f; x < 0.8f; x += 0.3f * (float)dt) on |= slow.step({-0.3f, 0, -0.6f}, slow.win.p + slow.win.x * x);
+            CHECK(on == !game);
+        }
+        // turning to the window is no play, also when it is done quickly
+        Song turn;
+        turn.dt = dt;
+        for (float a = 1.4f; a > 0; a -= 400 / DEG * (float)dt) turn.step({-0.3f, 0, -0.6f}, turn.at[1] + V3{std::sin(a), 0, -std::cos(a)} * 1.2f);
+        CHECK(turn.playing.fast < 0 && turn.rest(0.9, turn.win.p));
+        // a held button keeps the laser, whatever the hands do; a hand that was lost and comes back elsewhere did not play
+        for (int i = 0; i < 20; i++) CHECK(turn.step(turn.at[0] + V3{0, std::sin(i * 1.0f), -std::cos(i * 1.0f)}, turn.win.p, true));
+        Song lost;
+        lost.dt = dt;
+        lost.rest(1, beside);
+        lost.tracked = false, lost.rest(0.1, beside);
+        lost.tracked = true, lost.rest(1, lost.at[1] + V3{0, 1, 0});
+        CHECK(lost.playing.fast < 0);
+    }
+    // the hand rests in one spot, but it may shake there
+    Song s;
+    Noise n(3);
+    double on_at = -1;
+    for (const double t0 = s.t; s.t < t0 + 3;)
+        if (s.step({-0.3f, 0, -0.6f}, s.win.p + n.v3(0.008f)) && on_at < 0) on_at = s.t - t0;
+    CHECK(on_at > 0.6 && on_at < 1 && s.aim[1].on);
+    Open o;
+    CHECK(o.takes_laser(true) && o.takes_laser(false));
+    o.pin(), o.double_press();
+    CHECK(o.locked && o.takes_laser(false) && o.takes_laser(true) == Open::LOCKED_IN_GAME);
+    o.double_press(), o.block_input(), o.double_press();
+    CHECK(o.locked && !o.takes_laser(false) && !o.takes_laser(true));
+}
+
 // A hand that comes back pointing where the window could only follow with a leap lets go, any other takes hold anew
 static void returning() {
     const V3 eye{0, 1.6f, 0};
@@ -923,6 +1030,59 @@ static void two_sources() {
     CHECK(b.down() && b.from == Button::ACTION);
 }
 
+// The stick of the holding hand, seen by the web socket, by SteamVR's laser, or by both
+static void two_sticks() {
+    using btn::Stick;
+    struct Way {
+        bool web, laser;         // which of them sees the stick
+        double told = 0.5;       // the web socket's first word about it; 9: never
+        double every = 0.011;    // seconds between two scroll events
+    };
+    // How far the window goes when the stick is pushed by y from 1 s to 2 s, with a loop every dt seconds
+    auto goes = [](Way w, float y, double dt, Stick::From *from = nullptr) {
+        Stick s;
+        Stick::Web web;
+        Grab g;
+        g.on = true, g.dist = 1;
+        double sent = 1;
+        for (double t = 0.5 + dt; t < 2.5; t += dt) {
+            const bool pushed = t >= 1 && t < 2;
+            if (w.told < 9 && web.at < 0) web = {0, w.told};
+            if (w.web && web.y != (pushed ? y : 0)) web = {pushed ? y : 0, t};
+            for (; w.laser && pushed && sent <= t; sent += w.every) s.scroll(y / 5);
+            float step = (float)dt;
+            const float push = s.update(web, step, t);
+            if (push != 0) g.stick(push, step);
+        }
+        if (from) *from = s.from;
+        return g.dist;
+    };
+    Stick::From from;
+    for (double dt : {0.011, 0.033})
+        for (float y : {1.0f, -0.5f}) {
+            const float once = std::exp((std::fabs(y) > 0.9f ? 1.0f : -0.5f) * 1.2f);
+            CHECK(near(goes({true, false}, y, dt, &from), once, 0.05f) && from == Stick::WEB);
+            CHECK(near(goes({true, true}, y, dt, &from), once, 0.05f) && from == Stick::WEB);  // never both at once
+            CHECK(near(goes({true, false, 9}, y, dt, &from), once, 0.05f) && from == Stick::WEB);
+        }
+    for (double told : {0.5, 9.0})  // the web socket is deaf for the stick, or knows nothing of it
+        for (double every : {0.011, 0.02, 0.05}) {
+            const double late = told < 9 ? Stick::LATE : 0;
+            CHECK(near(goes({false, true, told, every}, 1, 0.011, &from), (float)std::exp((1 - late) * 1.2), 0.2f) && from == Stick::SCROLL);
+        }
+    CHECK(goes({false, false}, 1, 0.011, &from) == 1 && from == Stick::NONE);
+    CHECK(goes({true, false}, 0.1f, 0.011, &from) == 1 && from == Stick::NONE);  // a stick at rest is never exactly 0
+    CHECK(near(goes({true, false}, 0.2f, 0.011), std::exp(Stick::LEAST * 1.2f), 0.02f));
+    // Pushed sideways: SteamVR scrolls up or down for that as well, the web socket knows better
+    Stick side;
+    for (double t = 1; t < 3; t += 0.011) {
+        float dt = 0.011f;
+        side.scroll(-0.2f);
+        CHECK(side.update({0.05f, 0.98}, dt, t) == 0);
+    }
+    CHECK(btn::stick_name("frame_controller") == "thumbstick" && btn::stick_name("oculus_touch") == "joystick" && btn::stick_name("fht_hand").empty() && btn::stick_name("gamepad").empty());
+}
+
 static void button_names() {
     CHECK(btn::input_name("frame_controller", 0, btn::SHOW, "dpad_down") == "dpad_down" && btn::input_name("frame_controller", 1, btn::SHOW, "dpad_down").empty());
     CHECK(btn::input_name("fht_hand", 0, btn::SHOW, "dpad_up") == "ring_pinch");  // the setting is for the Frame's controller
@@ -1046,6 +1206,23 @@ static void drawing(const char *dir) {
         }
         fclose(f);
     }
+    for (int hot = 0; hot < 2; hot++) {  // the frame a hand takes the window by: see-through over the picture and outside the line
+        strips::Canvas c(strips::FRAME, 347);
+        const float band = 35.3f;  // the window ends here
+        strips::render_frame(c, band, hot);
+        auto at = [&](int x, int y) { return &c.px[((size_t)y * c.w + x) * 4]; };
+        for (const auto &p : {std::pair<int, int>{25, 173}, {486, 173}, {256, 25}, {256, 321}})
+            CHECK(at(p.first, p.second)[3] == 255 && at(p.first, p.second)[2] == (hot ? 0xFF : (strips::TEXT >> 16 & 0xFF)));
+        for (const auto &p : {std::pair<int, int>{36, 173}, {475, 173}, {256, 36}, {256, 310}, {256, 173}, {2, 173}, {2, 2}, {256, 344}}) CHECK(at(p.first, p.second)[3] == 0);
+        if (!dir) continue;
+        FILE *f = fopen((std::string(dir) + (hot ? "/frame-on.pam" : "/frame.pam")).c_str(), "wb");
+        fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", c.w, c.h);
+        for (size_t i = 0; i < c.px.size(); i += 4) {
+            const uint8_t rgba[4] = {c.px[i + 2], c.px[i + 1], c.px[i], c.px[i + 3]};
+            fwrite(rgba, 1, 4, f);
+        }
+        fclose(f);
+    }
 }
 
 // The menu tab's picture is the app's icon (app/assets/frame-cord.svg): clear corners, the white speech bubble, the
@@ -1080,6 +1257,7 @@ int main(int argc, char **argv) {
     reaching();
     resting();
     shaking();
+    in_a_game();
     pausing();
     seeing();
     opening();
@@ -1090,6 +1268,7 @@ int main(int argc, char **argv) {
     unlocking();
     moving_room();
     two_sources();
+    two_sticks();
     button_names();
     tab_picture();
     reading_json();

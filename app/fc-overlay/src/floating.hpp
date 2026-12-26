@@ -1,12 +1,14 @@
 // The floating Discord window and the wrist buttons: connects the rules of window.hpp to SteamVR.
 // What it should do, and why, is in docs/OVERLAY-WINDOW.md (section 2 for the controls, 4 for the findings).
 //
-// Four overlays: the window (it shows the same image as the menu tab), the bar under it (Pin, Block input, X, or the
-// question after the X), one corner mark that sits at the corner the laser is nearest to, and the wrist buttons.
+// Five overlays: the window (it shows the same image as the menu tab), the bar under it (Pin, Block input, X, or the
+// question after the X), one corner mark that sits at the corner the laser is nearest to, the wrist buttons, and the
+// frame around the window that a tracked hand moves it by.
 //
 // The laser takes the controllers from the game, so it is on only while a hand rests on a panel (Aim, laser.hpp), or on
 // SteamVR's keyboard that a field of the window asked for (keyboard.hpp). It
 // goes off when the window hides or locks, in standby, when tracking is lost, and before the helper leaves.
+// While a game runs, hands that play never get it, and without it our panels take no mouse at all (Playing, laser.hpp).
 #pragma once
 #include "buttons.hpp"
 #include "keyboard.hpp"
@@ -108,9 +110,23 @@ public:
         if (o_.wrist) {
             if (!wrist_.create(ov, gpu, "framecord.wrist", "Frame Cord Wrist buttons", "wrist buttons", {strips::wrist_layout()}, WRIST_W / 256)) return false;
         }
+        if (has_window_) {
+            // Behind the window and the corner mark, so it gets only what misses both. Its size goes with the window's.
+            const int fh = (int)std::lround(strips::FRAME * (aspect_ + 2 * FRAME) / (1 + 2 * FRAME));
+            frame_made_ = make_panel(ov, "framecord.frame", "Frame Cord Frame", "frame", settings_.width * (1 + 2 * FRAME), strips::FRAME, (uint32_t)fh, frame_, log_);
+            for (int k = 0; k < 2; k++) {
+                strips::Canvas cv(strips::FRAME, fh);
+                strips::render_frame(cv, strips::FRAME * FRAME / (1 + 2 * FRAME), k);
+                if (!vku::init_upload(gpu, frame_image_[k], strips::FRAME, (uint32_t)fh)) return false;
+                vku::write_rect(frame_image_[k], cv.px.data(), (size_t)cv.w * 4, 0, 0, strips::FRAME, (uint32_t)fh);
+                if (!vku::copy_rect(gpu, frame_image_[k], 0, 0, strips::FRAME, (uint32_t)fh)) log_("window: the frame's upload failed");
+                frame_image_[k].overlay = frame_;
+            }
+        }
         if (!o_.dump.empty()) bar_.dump = o_.dump + ".windowbar", wrist_.dump = o_.dump + ".wrist";
         if (!has_window_) open_.window = false;
-        laser_.start(ov, has_window_ ? window_ : vr::k_ulOverlayHandleInvalid, wrist_.ok ? wrist_.handle : vr::k_ulOverlayHandleInvalid, log_);
+        laser_.start(ov, has_window_ ? window_ : vr::k_ulOverlayHandleInvalid, wrist_.ok ? wrist_.handle : vr::k_ulOverlayHandleInvalid,
+                     has_window_ ? std::vector<vr::VROverlayHandle_t>{bar_.handle, corner_, frame_} : std::vector<vr::VROverlayHandle_t>{}, log_);
         if (has_window_) kbd_.start(ov, window_, send_, log_, now_);
         find_hands();
         open_actions();
@@ -187,6 +203,8 @@ public:
 
     void vr_event(const vr::VREvent_t &e) {
         kbd_.event(e, WinKeyboard::GLOBAL);
+        for (vr::EVREventType game : {vr::VREvent_SceneApplicationChanged, vr::VREvent_SceneApplicationStateChanged, vr::VREvent_DashboardActivated, vr::VREvent_DashboardDeactivated})
+            if (e.eventType == game) next_level_ = 0;
         if (e.eventType == vr::VREvent_TrackedDeviceRoleChanged || e.eventType == vr::VREvent_TrackedDeviceActivated || e.eventType == vr::VREvent_TrackedDeviceDeactivated) next_find_ = 0;
     }
 
@@ -197,6 +215,7 @@ public:
             while (ov_->PollNextOverlayEvent(window_, &e, sizeof e)) window_event(e);
             while (ov_->PollNextOverlayEvent(bar_.handle, &e, sizeof e)) bar_event(e);
             while (ov_->PollNextOverlayEvent(corner_, &e, sizeof e)) corner_event(e);
+            while (frame_made_ && ov_->PollNextOverlayEvent(frame_, &e, sizeof e)) frame_event(e);
         }
         if (wrist_.ok)
             while (ov_->PollNextOverlayEvent(wrist_.handle, &e, sizeof e)) wrist_event(e);
@@ -248,10 +267,11 @@ public:
         if (bar_.made) ov_->HideOverlay(bar_.handle);
         if (corner_made_) ov_->HideOverlay(corner_);
         if (wrist_.made) ov_->HideOverlay(wrist_.handle);
-        shown_ = bar_.shown = corner_shown_ = wrist_.shown = false;
+        if (frame_made_) ov_->HideOverlay(frame_);
+        shown_ = bar_.shown = corner_shown_ = wrist_.shown = frame_shown_ = false;
     }
     void destroy_all() {
-        const std::pair<bool, vr::VROverlayHandle_t> all[] = {{wrist_.made, wrist_.handle}, {corner_made_, corner_}, {bar_.made, bar_.handle}, {made_, window_}};
+        const std::pair<bool, vr::VROverlayHandle_t> all[] = {{frame_made_, frame_}, {wrist_.made, wrist_.handle}, {corner_made_, corner_}, {bar_.made, bar_.handle}, {made_, window_}};
         for (const auto &o : all)
             if (o.first) ov_->ClearOverlayTexture(o.second);
         for (const auto &o : all)
@@ -273,15 +293,17 @@ private:
     static constexpr float BAR_H = 0.075f, BAR_GAP = 0.015f, BAR_INSET = 0.07f;  // under the window, left of the corner mark
     static constexpr float MARK = 0.10f, MARK_IN = 22.0f / 128 * MARK;           // the corner overlay, and how far its middle is inside the window's corner
     static constexpr float REACH = 0.034f;                                       // how far outside the window a corner can be taken
+    static constexpr float FRAME = 0.08f;                                        // how far around the window a hand can take it, in widths of the window
     static constexpr float WRIST_W = 0.10f;
     // What the ray comes from, as the log calls it
     static constexpr const char *ACTION = "pose action", *MODEL = "render model", *OFFSET = "last known offset";
+    static constexpr const char *PLAYED = "a game runs and the hands moved fast a moment ago";
     static constexpr double DECIDE = 1.5;   // seconds an app may take to answer hello
     static constexpr double LOST = 1.0;     // a held button counts this long while its hand is away from the window
-    static constexpr float STICK = 10;      // SteamVR's scroll steps to stick deflection; not measured
     // After a move or a resize the window lags behind the hand or stops short of it: the laser waits this much longer
     static constexpr double AFTER = 0.7;
     static constexpr double TELL = 0.6, AGAIN = 10;  // seconds without a laser before the log says why; least time between two such lines
+    static constexpr double GAME_TELL = 2;           // while a game runs, where the laser takes longer
 
     struct Hand {
         vr::TrackedDeviceIndex_t dev = vr::k_unTrackedDeviceIndexInvalid;
@@ -342,11 +364,12 @@ private:
     double (*now_)() = nullptr;
     vku::LogFn log_ = nullptr;
 
-    vr::VROverlayHandle_t window_ = vr::k_ulOverlayHandleInvalid, corner_ = vr::k_ulOverlayHandleInvalid;
-    bool made_ = false, corner_made_ = false, has_window_ = false;
+    vr::VROverlayHandle_t window_ = vr::k_ulOverlayHandleInvalid, corner_ = vr::k_ulOverlayHandleInvalid, frame_ = vr::k_ulOverlayHandleInvalid;
+    bool made_ = false, corner_made_ = false, frame_made_ = false, has_window_ = false;
     Strip bar_, wrist_;
     WinKeyboard kbd_;
     vku::Upload mark_[2];  // plain and lit; drawn again when it goes to another corner
+    vku::Upload frame_image_[2];  // the same two, drawn once
     Laser laser_;
     WebButtons web_;
 
@@ -372,17 +395,28 @@ private:
 
     fw::Pose head_, win_;
     bool head_valid_ = false, placed_ = false, keep_ = false;  // keep_: show it exactly where it is
-    bool shown_ = false, corner_shown_ = false, corner_hot_ = false, closing_ = false, away_ = false, blocked_ = false;
+    bool frame_shown_ = false, frame_hot_ = false, frame_lit_ = false;  // hot: SteamVR's laser is on it; lit: drawn that way
+    bool pinched_ = false;                                              // the grab is a pinch on the frame, not the grab button
+    bool shown_ = false, corner_shown_ = false, corner_hot_ = false, closing_ = false, away_ = false;
+    bool game_ = false;  // a game runs and has the controllers
+    const char *game_was_ = "none";
+    fw::Playing playing_;
     bool decided_ = false, was_window_ = false, was_locked_ = false;
     float corner_x_ = 0, corner_y_ = 0;  // which corner the mark is drawn for; 0: none yet
-    fw::Pose sent_pose_[3];
-    bool sent_[3] = {};
+    fw::Pose sent_pose_[4];
+    bool sent_[4] = {};
     vr::TrackedDeviceIndex_t wrist_dev_ = vr::k_unTrackedDeviceIndexInvalid;
     double decide_until_ = 0, next_find_ = 0, next_level_ = 0, last_step_ = 0, last_mouse_ = -10, wrist_mouse_ = -10, laser_time_ = 0;
     int last_mouse_hand_ = -1, laser_hand_ = 0;
     bool carried_ = false;  // a grab that the log knows of
     Hand::Trouble wrist_told_;
-    float stick_ = 0;
+    btn::Stick stick_;
+    // for the log: what the stick did to the window while it was held
+    struct {
+        double time = 0, stopped = 0;  // seconds pushed, and those of them in which the window could go no further
+        float away = 0, closer = 0, limit = 0;
+        bool now = false;
+    } pushed_;
     fw::Hit mouse_hit_;
     const char *why_ = "start";
     std::string reported_, look_was_;
@@ -415,6 +449,7 @@ private:
                 h.changed |= h.had_ray;
                 h.model_tip = h.model_grip = h.last_tip = h.had_ray = false, h.ray_from = "", h.model_said = -1;
                 h.steady = fw::Offset();
+                if (pinched_ && grab_.hand == s && btn::rigid(type)) end_grab(fw::Why::HAND_LOST), let_go();  // no fingers any more that could let go
                 if (there) log_("%s hand: device %u, type %s", btn::SIDE[s], dev[s], type.c_str());  // no serial number: people share these logs
             }
             h.dev = dev[s], h.type = type;
@@ -472,6 +507,7 @@ private:
             const bool away = l == vr::k_EDeviceActivityLevel_Standby || l == vr::k_EDeviceActivityLevel_Idle_Timeout;
             if (away != away_) log_("headset %s", away ? "in standby" : "in use");
             away_ = away;
+            find_game();
         }
         vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
         sys_->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
@@ -485,6 +521,8 @@ private:
         for (Hand &h : hands_) {
             h.valid = h.dev != vr::k_unTrackedDeviceIndexInvalid && poses[h.dev].bPoseIsValid;
             if (h.valid) h.pose = fw::from_vr(poses[h.dev].mDeviceToAbsoluteTracking);
+            // A hand that carries or resizes the window moves as fast as it likes: the game does not have it then
+            playing_.update((int)(&h - hands_), h.valid && !grab_.on && !resize_.on, h.pose, t);
             vr::InputPoseActionData_t p = {};
             const char *from = "";
             h.has_ray = false;
@@ -511,6 +549,23 @@ private:
             log_("window: the room has a new origin, the window stays where it is");
         }
     }
+    // With the Steam menu open the game has lost the controllers already, and the window is used like the menu. The home
+    // that SteamVR shows without a game counts as none on the Frame (measured by others, see the document's section 9).
+    void find_game() {
+        const bool runs = vr::VRApplications() && vr::VRApplications()->GetCurrentSceneProcessId() != 0, menu = runs && ov_->IsDashboardVisible();
+        const char *now = !runs ? "none" : menu ? "running, the Steam menu is open" : "running";
+        if (now != game_was_) log_("game: %s", now), game_was_ = now;
+        const bool had = game_;
+        laser_.game(game_ = runs && !menu);
+        if (!game_ || had) return;
+        // What was enough without the game, or with the menu open, is not enough to keep the controllers from it
+        for (int s = 0; s < 2; s++)
+            if (!busy(s)) hands_[s].aim.reset(), hands_[s].wrist_aim.reset();
+        if (!busy(0) && !busy(1)) laser_off(Laser::WINDOW, fw::Why::GAME_BACK);
+        laser_off(Laser::WRIST, fw::Why::GAME_BACK);
+    }
+    // What the game means for a hand that points at this place
+    fw::Game game(fw::V3 at, double t) const { return game_ ? playing_.now(head_, head_valid_, at, t) : fw::Game::NONE; }
     // A ray that jumps must not cost the laser: it gets a moment, in which the hand can follow.
     void new_source(Hand &h, const char *from, double t) {
         const float moved = h.had_ray ? fw::angle(h.aimed_z, h.ray.z) : 0;
@@ -573,9 +628,10 @@ private:
             // The wrist buttons are fixed to the hand, and in front of whatever is behind them: a press on them does nothing.
             if (s == o_.wrist_side || !wrist_.shown || !h.wrist_aim.on || !h.wrist_hit.on) {
                 // Only a press with the laser already on the window: something held in the game does not take it along.
-                if (h.aim.on && h.hit.on && !h.on_keyboard && !grab_.on && !covered()) start_grab(s, t);
+                if (h.aim.on && h.hit.on && !h.on_keyboard && !grab_.on && !covered())
+                    start_grab(s, h.hit, h.button[btn::GRAB].from == btn::Button::WEB ? "grab button, from the web socket" : "grab button, from a SteamVR action", t);
                 // Said only for a hand that points at the window: games use the button all the time
-                if (!grab_.on && shown_ && h.has_ray && combined(h.ray, 0).on && h.grab_refused.say(t))
+                if (!grab_.on && shown_ && h.has_ray && combined(h, 0).on && h.grab_refused.say(t))
                     log_("window: the %s grab button does not move it: %s%s", btn::SIDE[s],
                          !open_.controls()           ? "it is locked"
                          : h.on_keyboard             ? "the hand is on the keyboard"
@@ -583,22 +639,26 @@ private:
                                                      : "the open Steam menu is in front",
                          h.grab_refused.more().c_str());
             }
-        } else if (!down && grab_.on && grab_.hand == s) end_grab(fw::Why::LET_GO);
+        } else if (!down && grab_.on && grab_.hand == s && !pinched_) end_grab(fw::Why::LET_GO);
         h.grab_was = down;
     }
     // The open Steam menu is in front of the window: then the laser may be on the menu although it points here
-    bool covered() const { return ov_->IsDashboardVisible() && !ov_->IsHoverTargetOverlay(window_) && !ov_->IsHoverTargetOverlay(bar_.handle) && !ov_->IsHoverTargetOverlay(corner_); }
-    // Only the grab button moves the window. The trigger clicks and drags in Discord's page, everywhere in the picture.
-    void start_grab(int s, double t) {
+    bool covered() const { return ov_->IsDashboardVisible() && !ov_->IsHoverTargetOverlay(window_) && !ov_->IsHoverTargetOverlay(bar_.handle) && !ov_->IsHoverTargetOverlay(corner_) && !ov_->IsHoverTargetOverlay(frame_); }
+    // Whether this hand can take the window by its frame: everything but a controller, which has a grab button for that.
+    // With a hand the fist is that button, but nothing shows it, and of a type we do not know we cannot read it.
+    static bool by_frame(const Hand &h) { return !btn::rigid(h.type); }
+    // The grab button moves the window, and a pinch on the frame around it. The trigger or a pinch in the picture clicks
+    // and drags in Discord's page, everywhere in it.
+    void start_grab(int s, const fw::Hit &hit, const char *how, double t) {
         if (!open_.controls() || !shown_) return;
         if (!hands_[s].has_ray) return;
         end_resize(fw::Why::TAKEN_OVER);
         let_go();
-        grab_.start(s, hands_[s].ray, win_, hands_[s].hit, win_.p, t);
+        grab_.start(s, hands_[s].ray, win_, hit, win_.p, t);
         moves_++;
         carried_ = true;
-        log_("window: held by the %s hand (%s)", btn::SIDE[s],
-             hands_[s].button[btn::GRAB].from == btn::Button::WEB ? "grab button, from the web socket" : "grab button, from a SteamVR action");
+        stick_ = {}, pushed_ = {};
+        log_("window: held by the %s hand (%s)", btn::SIDE[s], how);
     }
     void remember_place() {  // for the next time it opens
         const fw::V3 d = win_.p - head_.p;
@@ -611,13 +671,29 @@ private:
     }
     void end_grab(fw::Why why) {
         const bool moved = grab_.moving;
-        grab_.on = grab_.moving = false;
+        grab_.on = grab_.moving = pinched_ = false;
         if (carried_) {
             carried_ = false;
             if (moved) hands_[grab_.hand].keep = now_() + AFTER;
             log_("window: let go after %.1f s: %s, %.1f m from the head", now_() - grab_.t0, fw::why_text(why), fw::len(win_.p - head_.p));
+            say_stick();
         }
         if (moved && head_valid_) remember_place();
+    }
+    bool has_stick(int s) const { return !btn::stick_name(hands_[s].type).empty(); }
+    // A tracked hand has none, also while the controller of that side lies on a table and still answers
+    btn::Stick::Web web_stick(int s, double t) { return has_stick(s) ? web_.stick(s, t) : btn::Stick::Web(); }
+    // Once for each grab: where the stick came from and how far it moved the window. "The stick does nothing" can be a
+    // stick that nobody hears, or a window that is as near or as far as it goes.
+    void say_stick() {
+        if (!has_stick(grab_.hand) && !stick_.events) return;
+        char did[200] = " was not pushed", end[64] = "";
+        if (stick_.from != btn::Stick::NONE) {
+            if (pushed_.stopped > 0.05) snprintf(end, sizeof end, ", %.1f s of it at a limit, %.1f m from the hand", pushed_.stopped, pushed_.limit);
+            snprintf(did, sizeof did, " (from %s) was pushed for %.1f s: %.2f m away, %.2f m closer%s%s", stick_.from == btn::Stick::WEB ? "the web socket" : "SteamVR's scroll events", pushed_.time,
+                     pushed_.away, pushed_.closer, end, pushed_.now ? ", still pushed at the end" : "");
+        } else if (web_stick(grab_.hand, now_()).at < 0) snprintf(did, sizeof did, " was not seen, the web socket does not know it");
+        log_("window: the stick%s; %s scroll event%s came", did, stick_.events ? std::to_string(stick_.events).c_str() : "no", stick_.events == 1 ? "" : "s");
     }
     void end_resize(fw::Why why) {
         if (!resize_.on) return;
@@ -637,6 +713,7 @@ private:
     void laser_off(Laser::Panel p, fw::Why why) {
         laser_.set(p, false);
         if (laser_on_[p] < 0) return;
+        if (game_) (p == Laser::WINDOW ? bar_ : wrist_).leave();  // it takes no mouse now, so SteamVR may not say that the laser left
         const double t = now_(), on = t - laser_on_[p];
         laser_on_[p] = -1;
         if (p == Laser::WRIST) return log_("laser off: wrist buttons, after %.1f s: %s", on, fw::why_text(why));
@@ -664,7 +741,7 @@ private:
     }
     // Where on the window's plane a pixel of one of its overlays is
     void mouse_at(const vr::VREvent_t &e, float x, float y) {
-        last_mouse_ = now_(), last_mouse_hand_ = hand_of(e);
+        last_mouse_ = now_(), last_mouse_hand_ = hand_of(e), frame_hot_ = false;  // frame_event() knows better
         mouse_hit_.on = true, mouse_hit_.x = x, mouse_hit_.y = y;
     }
     // Discord's page has its origin at the top left, SteamVR's mouse at the bottom left
@@ -695,15 +772,16 @@ private:
             default: kbd_.event(e, WinKeyboard::WINDOW); break;
         }
     }
-    // The trigger was let go. True: it was resizing the window.
+    // The trigger was let go. True: it was moving or resizing the window.
     bool trigger_up() {
+        if (pinched_) return end_grab(fw::Why::TRIGGER_UP), press_ = Press(), true;
         if (!resize_.on) return false;
         return end_resize(fw::Why::TRIGGER_UP), press_ = Press(), true;
     }
     bool carry_stick(const vr::VREvent_t &e) {
         if (!grab_.on) return false;
         const int s = hand_of(e);
-        if (s < 0 || s == grab_.hand) stick_ += e.data.scroll.ydelta;
+        if (s < 0 || s == grab_.hand) stick_.scroll(e.data.scroll.ydelta);
         return true;
     }
     void bar_event(const vr::VREvent_t &e) {
@@ -745,6 +823,26 @@ private:
         log_("window: resizing with the %s hand (trigger on a corner)", btn::SIDE[s]);
         press_.on = true, press_.hand = s, press_.near_t = now_();
     }
+    // The frame is there only for a hand that can take the window by it (place_parts), and never under the picture: a
+    // press that begins in the picture stays Discord's.
+    void frame_event(const vr::VREvent_t &e) {
+        if (e.eventType == vr::VREvent_MouseLeave) frame_hot_ = false;
+        if (e.eventType == vr::VREvent_MouseMove || e.eventType == vr::VREvent_MouseButtonDown) {
+            const float w = settings_.width * (1 + 2 * FRAME);
+            mouse_at(e, (e.data.mouse.x / strips::FRAME - 0.5f) * w, (e.data.mouse.y - frame_image_[0].h / 2.0f) * w / strips::FRAME);
+            frame_hot_ = true;
+        }
+        if (e.data.mouse.button != vr::VRMouseButton_Left) return;
+        if (e.eventType == vr::VREvent_MouseButtonUp) trigger_up();
+        if (e.eventType != vr::VREvent_MouseButtonDown || grab_.on || resize_.on) return;
+        const int s = hand_of(e);
+        if (s < 0 || !by_frame(hands_[s]) || !hands_[s].has_ray) return;
+        const fw::Hit h = fw::hit_panel(hands_[s].ray, win_, 100, 100, 0);
+        if (h.on) start_grab(s, h, "pinch on the frame", now_());
+        if (!grab_.on) return;
+        pinched_ = true;
+        press_.on = true, press_.hand = s, press_.near_t = now_();
+    }
     void wrist_event(const vr::VREvent_t &e) {
         // The hand that wears the buttons cannot press them
         if (e.eventType != vr::VREvent_MouseLeave && hands_[o_.wrist_side].dev == e.trackedDeviceIndex && e.trackedDeviceIndex != vr::k_unTrackedDeviceIndexInvalid) return;
@@ -772,9 +870,7 @@ private:
         const char *look = !window ? "hidden" : open_.locked ? (open_.block ? "locked, input blocked" : "locked") : open_.pinned ? (open_.block ? "open, pinned, will block input" : "open, pinned") : "open";
         if (look_was_ != look && decided_) log_("window: %s (%s)", look, why_), look_was_ = look;
         was_window_ = window, was_locked_ = open_.locked;
-        // Blocked: the laser of an open menu passes it by too, and Touch can see that it takes nothing
-        const bool blocked = !open_.clicks() && window;
-        if (blocked != blocked_) ov_->SetOverlayInputMethod(window_, blocked ? vr::VROverlayInputMethod_None : vr::VROverlayInputMethod_Mouse), blocked_ = blocked;
+        laser_.block(window && !open_.clicks());
 
         if (window && !shown_ && decided_ && head_valid_ && !away_ && image_->has_texture) {
             if (!keep_) win_ = fw::open_pose(head_, placed_ ? &win_ : nullptr, settings_);
@@ -797,13 +893,14 @@ private:
         bar_.set_layout(ov_, quit_.asking ? 1 : 0);
     }
 
-    // What a ray meets on the window's plane: one hit for the picture, the corners and the bar.
-    fw::Hit combined(const fw::Pose &ray, float margin) const {
-        fw::Hit h = fw::hit_panel(ray, win_, 100, 100, 0);
+    // What a hand's ray meets on the window's plane: one hit for the picture, the corners, the bar and a hand's frame.
+    // parts: false for the picture alone.
+    fw::Hit combined(const Hand &hand, float margin, bool parts = true) const {
+        fw::Hit h = fw::hit_panel(hand.ray, win_, 100, 100, 0);
         if (!h.on) return h;
-        const float w = settings_.width, hh = height();
-        h.on = std::fabs(h.x) <= w / 2 + margin && std::fabs(h.y) <= hh / 2 + margin;
-        if (h.on || !open_.controls()) return h;
+        const float w = settings_.width, hh = height(), around = margin + (parts && open_.controls() && by_frame(hand) ? w * FRAME : 0);
+        h.on = std::fabs(h.x) <= w / 2 + around && std::fabs(h.y) <= hh / 2 + around;
+        if (h.on || !parts || !open_.controls()) return h;
         float sx, sy;
         const float right = w / 2 - BAR_INSET, top = -hh / 2 - BAR_GAP;
         h.on = fw::Resize::corner_at(h, w, hh, REACH + margin, sx, sy) ||
@@ -814,7 +911,7 @@ private:
         return (grab_.on && grab_.hand == s) || (resize_.on && resize_hand_ == s) || (press_.on && (press_.hand == s || press_.hand < 0));
     }
     void aim(double t) {
-        const bool can = shown_ && open_.clicks() && !away_;
+        const bool can = shown_ && open_.takes_laser(game_) && !away_;
         bool on = false;
         for (int s = 0; s < 2; s++) {
             Hand &h = hands_[s];
@@ -824,7 +921,8 @@ private:
                 h.aim.reset();
                 continue;
             }
-            if (h.has_ray) h.hit = combined(h.ray, h.aim.margin());
+            // In a game what lies around the picture is there once the laser is on, but does not turn it on
+            if (h.has_ray) h.hit = combined(h, h.aim.margin(), !game_ || h.aim.on);
             // No ray any more or only a guessed one, but SteamVR's laser is still on the window
             if (h.aim.on && !h.hit.on && guessed(h) && t - last_mouse_ < (h.has_ray ? SEEN : 1) && (last_mouse_hand_ == s || last_mouse_hand_ < 0)) {
                 h.hit = mouse_hit_;
@@ -836,9 +934,10 @@ private:
             if (press_.on && (press_.hand == s || press_.hand < 0)) {
                 // A window that cannot get any larger or smaller lets the laser run ahead of its corner
                 if (!h.has_ray) press_.near_t = std::max(press_.near_t, last_mouse_);
-                else if (combined(h.ray, resize_.on ? 1.0f : 0.3f).on) press_.near_t = t;
+                else if (pinched_ || combined(h, resize_.on ? 1.0f : 0.3f).on) press_.near_t = t;  // held close, the window can turn away from the laser
             }
-            on |= h.aim.update(h.hit, (busy(s) && (!press_.on || t - press_.near_t < LOST)) || t < h.keep || t < h.grace, t);
+            on |= h.aim.update(h.hit, (busy(s) && (!press_.on || t - press_.near_t < LOST)) || t < h.keep || t < h.grace, t,
+                               game(win_.p + win_.x * h.hit.x + win_.y * h.hit.y, t));
         }
         if (press_.on) check_release(t);
         if (!on && laser_on_[Laser::WINDOW] >= 0) laser_off(Laser::WINDOW, why_off(t));
@@ -865,10 +964,12 @@ private:
         if (closing_) return fw::Why::CLOSING;
         if (!shown_) return fw::Why::HIDDEN;
         if (!open_.clicks()) return fw::Why::BLOCKED;
+        if (!open_.takes_laser(game_)) return fw::Why::LOCKED;
         if (lock_changed_) return fw::Why::LOCK_CHANGED;
         if (t - last_step_ > fw::Aim::LINGER) return fw::Why::PAUSED;
         if (h.dev == vr::k_unTrackedDeviceIndexInvalid) return fw::Why::CONTROLLER_LOST;
         if (!h.has_ray) return h.valid ? fw::Why::NO_RAY : fw::Why::NOT_TRACKED;
+        if (h.hit.on && game_) return fw::Why::PLAYING;
         if (laser_keyboard_) return kbd_.active() ? fw::Why::LEFT_KEYBOARD : fw::Why::KEYBOARD_CLOSED;
         return fw::Why::LEFT;
     }
@@ -880,20 +981,24 @@ private:
             const char *side = btn::SIDE[s];
             if (h.no_ray.now(shown_ && !away_ && h.valid && !h.has_ray, t, 2))
                 log_("no laser: nothing says where the %s hand points (no pose action, no tip)", side);
-            const bool there = shown_ && h.has_ray && combined(h.ray, 0).on;
+            const bool there = shown_ && h.has_ray && combined(h, 0).on;
             const bool on = laser_.on(Laser::WINDOW);
-            if (h.no_laser.now(there && !on, t)) {
+            if (h.no_laser.now(there && !on, t, game_ ? GAME_TELL : TELL)) {
                 char fast[48];
                 snprintf(fast, sizeof fast, "the hand moves too fast (%.1f m/s)", h.aim.speed);
                 log_("no laser: the %s hand points at the window, but %s", side,
-                     away_                             ? "the headset is in standby"
-                     : !open_.clicks()                 ? "it is locked with Block input"
-                     : h.aim.wait == fw::Aim::FAST     ? fast
-                     : h.aim.wait == fw::Aim::SLIPPED  ? "it keeps slipping off the edge"
-                                                       : "it has not rested there yet");
+                     away_                               ? "the headset is in standby"
+                     : !open_.clicks()                   ? "it is locked with Block input"
+                     : !open_.takes_laser(game_)         ? "it is locked and a game runs"
+                     : !h.hit.on                         ? "during a game only the picture turns it on"
+                     : h.aim.wait == fw::Aim::PLAYED     ? PLAYED
+                     : h.aim.wait == fw::Aim::LOOKS_AWAY ? "a game runs and the head looks elsewhere"
+                     : h.aim.wait == fw::Aim::FAST       ? fast
+                     : h.aim.wait == fw::Aim::SLIPPED    ? "it keeps slipping off the edge"
+                                                         : "it has not rested there yet");
             }
             // Our switch is on, but SteamVR draws one laser only, and maybe not from this hand
-            const bool drawn = ov_->IsHoverTargetOverlay(window_) || ov_->IsHoverTargetOverlay(bar_.handle) || ov_->IsHoverTargetOverlay(corner_);
+            const bool drawn = ov_->IsHoverTargetOverlay(window_) || ov_->IsHoverTargetOverlay(bar_.handle) || ov_->IsHoverTargetOverlay(corner_) || ov_->IsHoverTargetOverlay(frame_);
             if (h.unseen.now(there && on && h.aim.on && !h.on_keyboard && !drawn, t))
                 log_("laser is switched on and the %s hand points at the window, but SteamVR's laser is not on it%s", side,
                      ov_->IsDashboardVisible() ? " (the Steam menu is open)" : " (it may be the other hand's: pull this trigger once)");
@@ -911,22 +1016,29 @@ private:
         if (!gone) return;
         if (o_.debug) log_("window: a release got lost");
         end_resize(fw::Why::RELEASE_LOST);
+        if (pinched_) end_grab(hands_[grab_.hand].has_ray ? fw::Why::RELEASE_LOST : fw::Why::HAND_LOST);
         let_go();
     }
 
     void carry(double t) {
-        const float dt = (float)std::min(t - last_step_, 0.05);
         if (!grab_.on && carried_) end_grab(fw::Why::HAND_LOST);  // ended without a release
         if (grab_.on) {
             const Hand &h = hands_[grab_.hand];
             const bool alive = grab_.alive(h.has_ray, t);
             if (alive && h.has_ray && !away_) {
-                if (stick_ != 0) grab_.stick((stick_ > 0 ? 1.0f : -1.0f) * std::clamp(std::fabs(stick_) * STICK, 0.3f, 1.0f), dt);
+                float dt = (float)std::min(t - last_step_, 0.05);
+                const float push = stick_.update(web_stick(grab_.hand, t), dt, t), was = grab_.dist;
+                if (push != 0) grab_.stick(push, dt);
                 win_ = grab_.carry(h.ray, win_, head_.p, t);
+                pushed_.now = push != 0;
+                if (push != 0) {
+                    const float by = grab_.dist - was;
+                    pushed_.time += dt, (by > 0 ? pushed_.away : pushed_.closer) += std::fabs(by);
+                    if (std::fabs(by) < 0.04f * dt) pushed_.stopped += dt, pushed_.limit = grab_.dist;  // it never goes that slowly
+                }
             }
             if (!grab_.on || away_) end_grab(away_ ? fw::Why::STANDBY : alive ? fw::Why::NO_FOLLOW : fw::Why::HAND_LOST);
         }
-        stick_ = 0;
         if (resize_.on) {
             const Hand &h = hands_[resize_hand_];
             if (h.has_ray) settings_.width = resize_.pull(h.ray, win_, settings_.width, aspect_, fw::Settings::MIN_W, fw::Settings::MAX_W);
@@ -941,7 +1053,7 @@ private:
         const vr::HmdMatrix34_t m = fw::to_vr(p);
         ov_->SetOverlayTransformAbsolute(h, vr::TrackingUniverseStanding, &m);
     }
-    float sent_width_ = 0;
+    float sent_width_ = 0, frame_width_ = 0;
     void place_parts() {
         if (!has_window_) return;
         const float w = settings_.width, hh = height();
@@ -981,6 +1093,18 @@ private:
             } else if (hot != corner_hot_) vku::submit(ov_, *gpu_, mark_[hot]), corner_hot_ = hot;
         }
         if (mark != corner_shown_) mark ? ov_->ShowOverlay(corner_) : ov_->HideOverlay(corner_), corner_shown_ = mark;
+
+        // The frame, while a hand that can take the window by it is there. A pinch holds it, so it stays until that ends.
+        const bool frame = controls && frame_made_ && (pinched_ || (!grab_.on && near && by_frame(*near)));
+        if (frame) {
+            fw::Pose f = win_;
+            f.p = win_.p - win_.z * 0.008f;
+            put(3, frame_, f);
+            if (!frame_shown_ || frame_width_ != w) ov_->SetOverlayWidthInMeters(frame_, (frame_width_ = w) * (1 + 2 * FRAME));
+            const bool lit = pinched_ || frame_hot_;
+            if (!frame_shown_ || lit != frame_lit_) vku::submit(ov_, *gpu_, frame_image_[lit]), frame_lit_ = lit;
+        } else frame_hot_ = false;
+        if (frame != frame_shown_) frame ? ov_->ShowOverlay(frame_) : ov_->HideOverlay(frame_), frame_shown_ = frame;
     }
 
     // ---- the wrist buttons
@@ -1031,14 +1155,14 @@ private:
             if (other.has_ray && arm.valid) other.wrist_hit = fw::hit_panel(other.ray, chip, WRIST_W, wrist_.height_m(), other.wrist_aim.margin());
             if (other.wrist_aim.on && !other.wrist_hit.on && guessed(other) && t - wrist_mouse_ < SEEN)
                 other.wrist_hit.on = true, other.wrist_hit.dist = fw::len(chip.p - other.ray.p);
-            on = other.wrist_aim.update(other.wrist_hit, t < other.grace, t);
+            on = other.wrist_aim.update(other.wrist_hit, t < other.grace, t, game(chip.p, t));
         } else other.wrist_aim.reset();
         if (on && laser_on_[Laser::WRIST] < 0) {
             laser_.set(Laser::WRIST, true), laser_on_[Laser::WRIST] = t;
             log_("laser on: wrist buttons");
-        } else if (!on) laser_off(Laser::WRIST, other.has_ray ? fw::Why::LEFT_WRIST : other.valid ? fw::Why::NO_RAY : fw::Why::NOT_TRACKED);
-        if (other.no_wrist_laser.now(wrist_.shown && other.wrist_hit.on && !on, t))
-            log_("no laser: the %s hand points at the wrist buttons, but it has not rested there", btn::SIDE[1 - o_.wrist_side]);
+        } else if (!on) laser_off(Laser::WRIST, game_ && other.wrist_hit.on ? fw::Why::PLAYING : other.has_ray ? fw::Why::LEFT_WRIST : other.valid ? fw::Why::NO_RAY : fw::Why::NOT_TRACKED);
+        if (other.no_wrist_laser.now(wrist_.shown && other.wrist_hit.on && !on, t, game_ ? GAME_TELL : TELL))
+            log_("no laser: the %s hand points at the wrist buttons, but %s", btn::SIDE[1 - o_.wrist_side], other.wrist_aim.wait == fw::Aim::PLAYED ? PLAYED : "it has not rested there");
     }
     // Where on the arm they are, when they first show in a call and when that changes
     void say_wrist(double t) {

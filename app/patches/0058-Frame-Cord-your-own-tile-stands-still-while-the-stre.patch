@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:12:45 +0000
+Subject: [PATCH] Frame Cord: your own tile stands still while the stream runs
+ in hardware
+
+---
+ src/renderer/frame/hwStream.ts  | 13 ++++++++
+ src/renderer/frame/stillTile.ts | 55 +++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+ create mode 100644 src/renderer/frame/stillTile.ts
+
+diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
+index 26be1a9..2484849 100644
+--- a/src/renderer/frame/hwStream.ts
++++ b/src/renderer/frame/hwStream.ts
+@@ -16,6 +16,7 @@
+ 
+ import { uncoverGoLive } from "./goLiveCover";
+ import { drawLiveCard } from "./liveCard";
++import { holdTiles } from "./stillTile";
+ import { getConnections, hardwareSenders } from "./streamStats";
+ import { frameToast } from "./toast";
+ 
+@@ -248,6 +249,8 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     let changing = false;
+     let deadline = 0;
+     let unsubscribe: () => void = () => {};
++    /** set while the streamer's own tile stands still */
++    let playTiles: (() => void) | null = null;
+     let monitor: ReturnType<typeof setTimeout> | null = null;
+     // progress bookkeeping for the stall check
+     let lastAuAt = 0;
+@@ -281,6 +284,14 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+             colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false }
+         });
+         writer.write(frame).catch(() => frame.close());
++        // from the first card on every picture is the same
++        if (mode === "hardware") playTiles ??= holdTiles(generator);
++    };
++
++    /** The own tile is a video again: before the camera's picture comes, or before the track ends. */
++    const releaseTiles = () => {
++        playTiles?.();
++        playTiles = null;
+     };
+ 
+     const stopHardware = () => {
+@@ -293,6 +304,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+     /** Everything this stream registered, so a failed or finished stream leaves nothing behind. */
+     const release = () => {
+         mode = "stopped";
++        releaseTiles();
+         firstFrame?.(false);
+         sentSizes.delete(generator);
+         changers.delete(generator);
+@@ -308,6 +320,7 @@ export async function startHardwareStream(o: HwStreamOptions): Promise<MediaStre
+         if (mode === "fallback" || mode === "stopped") return;
+         log(`falling back to software encoding: ${reason}`, extra);
+         mode = "fallback";
++        releaseTiles();
+         firstFrame?.(false);
+         stopHardware();
+         sentSizes.delete(generator);
+diff --git a/src/renderer/frame/stillTile.ts b/src/renderer/frame/stillTile.ts
+new file mode 100644
+index 0000000..e175916
+--- /dev/null
++++ b/src/renderer/frame/stillTile.ts
+@@ -0,0 +1,55 @@
++/*
++ * Vesktop, a desktop app aiming to give you a snappier Discord Experience
++ * Copyright (c) 2026 Frame Cord contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++// The streamer's own tile shows the same card for the whole hardware stream (liveCard.ts), but its track gets a picture
++// for every one of the encoder's, and a playing <video> draws the whole window again for each of them: 30 times a second
++// for nothing. So the elements that show this very track stand still. The track itself runs on, for WebRTC.
++
++/** So long an element plays before it is stopped: what it shows then is the card, not a picture from before it. */
++const SETTLE_MS = 500;
++
++/** Stops every <video> of the page that plays this track, also those that Discord makes later. Returns how to undo it. */
++export function holdTiles(track: MediaStreamTrack) {
++    const held = new WeakSet<HTMLVideoElement>();
++    const timers = new Set<ReturnType<typeof setTimeout>>();
++
++    const shows = (v: unknown): v is HTMLVideoElement =>
++        v instanceof HTMLVideoElement &&
++        v.srcObject instanceof MediaStream &&
++        v.srcObject.getVideoTracks().includes(track);
++    const tiles = () => Array.from(document.querySelectorAll("video")).filter(shows);
++
++    const hold = () => {
++        for (const v of tiles()) {
++            if (v.paused || v.readyState < v.HAVE_CURRENT_DATA) continue;
++            held.add(v);
++            v.pause();
++        }
++    };
++    const holdSoon = () => {
++        const timer = setTimeout(() => {
++            timers.delete(timer);
++            hold();
++        }, SETTLE_MS);
++        timers.add(timer);
++    };
++
++    // The events of an element do not bubble, but they pass here first
++    const onPlaying = (e: Event) => void (shows(e.target) && holdSoon());
++    // Discord's video component plays again as soon as it hears that its element was paused
++    const onPause = (e: Event) => void (shows(e.target) && e.stopImmediatePropagation());
++    document.addEventListener("playing", onPlaying, true);
++    document.addEventListener("pause", onPause, true);
++    holdSoon();
++
++    return () => {
++        document.removeEventListener("playing", onPlaying, true);
++        document.removeEventListener("pause", onPause, true);
++        timers.forEach(clearTimeout);
++        // now Discord hears of it, and plays unless it has paused this tile itself (its window without focus)
++        for (const v of tiles()) if (held.has(v)) v.dispatchEvent(new Event("pause"));
++    };
++}

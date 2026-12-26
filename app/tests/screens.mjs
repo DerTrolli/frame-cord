@@ -15,10 +15,8 @@ const stubs = path.join(here, "screens/vencord.tsx");
 const out = tmpdir();
 const shots = process.env.FC_SHOTS;
 
-await esbuild.build({
-    entryPoints: [path.join(here, "screens/entry.tsx")],
+const parts = {
     bundle: true, format: "iife", platform: "browser", target: "chrome120", logLevel: "silent",
-    outfile: path.join(out, "bundle.js"),
     jsx: "transform", jsxFactory: "React.createElement", jsxFragment: "React.Fragment",
     inject: [path.join(here, "screens/inject.ts")],
     alias: {
@@ -33,15 +31,38 @@ await esbuild.build({
         renderer: path.join(src, "src/renderer"),
         shared: path.join(src, "src/shared")
     }
+};
+await esbuild.build({ ...parts, entryPoints: [path.join(here, "screens/entry.tsx")], outfile: path.join(out, "bundle.js") });
+// the page's real start, for what it does to Vencord's settings: without the parts that need all of Discord
+const start = path.join(src, "src/renderer/index.ts");
+const wanted = /^\.\/(components|frame\/(settingsSection|sources)|logger|settings)\b/;
+await esbuild.build({
+    ...parts, entryPoints: [start], outfile: path.join(out, "start.js"),
+    plugins: [{
+        name: "only-the-settings",
+        setup(b) {
+            b.onResolve({ filter: /^(\.\/|__patches__)/ }, a => (a.importer === start && !wanted.test(a.path) ? { path: a.path, namespace: "empty" } : undefined));
+            b.onLoad({ filter: /.*/, namespace: "empty" }, () => ({ contents: "" }));
+        }
+    }]
 });
 const css = fs.readFileSync(path.join(here, "screens/discord.css"), "utf8") + fs.readFileSync(path.join(out, "bundle.css"), "utf8");
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div id="app"></div></body></html>`;
 const bundle = fs.readFileSync(path.join(out, "bundle.js"), "utf8");
+const startBundle = fs.readFileSync(path.join(out, "start.js"), "utf8");
+const vencordSettings = fs.readFileSync(path.join(here, "screens/vencord-settings.js"), "utf8");
 
 /** What Vesktop's preload gives the page, and what Vencord has ready by then. */
 function preload({ frame, stored }) {
     window.premiumType = 2;
-    window.Vencord = { Plugins: { addPatch() {} }, Webpack: {} };
+    const kept = { autoUpdate: true, autoUpdateNotification: true, plugins: { NoTrack: { enabled: true } }, cloud: { authenticated: false } };
+    window.Vencord = { Plugins: { addPatch() {} }, Webpack: {}, PlainSettings: kept };
+    window.vencordStored = { settings: JSON.parse(JSON.stringify(kept)), quickCss: ".a { color: red }" };
+    window.VencordNative = {
+        settings: { get: () => window.vencordStored.settings, set: async s => { window.vencordStored.settings = JSON.parse(JSON.stringify(s)); } },
+        quickCss: { get: async () => window.vencordStored.quickCss, set: async css => { window.vencordStored.quickCss = css; } }
+    };
+    window.backups = []; // the Downloads folder: { name, time, text }, newest first
     if (stored) localStorage.setItem("VesktopState", JSON.stringify(stored));
     else localStorage.removeItem("VesktopState");
     window.saved = [];
@@ -73,6 +94,11 @@ function preload({ frame, stored }) {
         framePower: { get: async () => ({ profile: "lite", text: "On battery, 64 %. Lite is on." }), onChange: () => () => {} },
         frameWindow: { get: async () => ({ available: true, running: false, env: null, trouble: null, layout: "en" }), reset: async () => {} },
         frameDetail: { get: async () => window.detail ?? null, onChange: () => () => {} },
+        frameBackup: {
+            save: async text => { window.backups.unshift({ name: "frame-cord-backup-2026-12-26-1803.json", time: new Date(2026, 11, 26, 18, 3).getTime(), text }); return window.backups[0].name; },
+            list: async () => window.backups.map(({ name, time }) => ({ name, time })),
+            read: async name => window.backups.find(b => b.name === name).text
+        },
         frameUpdate: { get: async () => ({ supported: true, running: "0.26.0", version: null, percent: null, error: null, checking: false, checkFailed: false, offer: true, phase: "current" }), onChange: () => () => {} },
         autostart: { isEnabled: () => false, enable() {}, disable() {} },
         arrpc: {}, fileManager: {}, debug: {}, capturer: {},
@@ -90,7 +116,7 @@ const eq = (a, b, m) => {
     if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`);
 };
 
-async function open({ frame = true, stored, width = 760, height = 900 } = {}) {
+async function open({ frame = true, stored, width = 760, height = 900, bundle: parts = true } = {}) {
     const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2 });
     const page = await context.newPage();
     const errors = [];
@@ -100,7 +126,7 @@ async function open({ frame = true, stored, width = 760, height = 900 } = {}) {
     await page.route("http://localhost/", r => r.fulfill({ contentType: "text/html", body: html }));
     await page.goto("http://localhost/");
     await page.evaluate(preload, { frame, stored });
-    await page.addScriptTag({ content: bundle });
+    if (parts) await page.addScriptTag({ content: bundle });
     page.done = async () => {
         eq(errors, [], "no page errors");
         await context.close();
@@ -196,12 +222,12 @@ test("settings on the Frame: with the window running, buttons show and unlock it
     await page.done();
 });
 
-test("settings on the Frame: only what works there, in six groups", async () => {
+test("settings on the Frame: only what works there, in seven groups", async () => {
     const page = await open({ height: 1100 });
     await page.evaluate(() => window.t.show("settings"));
     await page.waitForFunction(() => document.body.textContent.includes("Lite is on"));
     await picture(page, "settings-frame");
-    eq(await texts(page, ".vcd-settings-category-title"), ["SteamVR window (beta)", "Power", "While you play", "Logging", "Advanced", "About"], "groups");
+    eq(await texts(page, ".vcd-settings-category-title"), ["SteamVR window (beta)", "Power", "While you play", "Logging", "Backup", "Advanced", "About"], "groups");
     eq(await texts(page, ".vc-form-title"), ["SteamVR window", "Show what you play", "Detailed logging", "Launch screen", "Smooth scrolling", "Hardware acceleration", "Hardware video decoding"], "switches");
     eq(await page.$eval("section > :first-child .vc-heading", e => e.textContent), "Frame Cord updates", "the update card is on top");
     const all = await page.evaluate(() => document.body.textContent);
@@ -210,6 +236,7 @@ test("settings on the Frame: only what works there, in six groups", async () => 
     }
     assert(all.includes("Frame Cord 0.26.0, by Trolli Tools."), "about");
     assert(all.includes("Based on Vesktop 1.7.3, with Vencord. Free software with no warranty."), "credits");
+    assert(all.includes("Plugins and themes come from Vencord, which keeps itself up to date."), "who updates Vencord");
     // the About window cannot be opened in gamescope: its licence and source links are here
     eq(await page.$$eval(".vcd-settings-category a", a => a.map(x => [x.textContent, x.href])), [
         ["Frame Cord", "https://github.com/DerTrolli/frame-cord"],
@@ -249,6 +276,190 @@ test("settings on the Frame: detailed logging is off, and says what it does and 
         await again.done();
     }
     await page.done();
+});
+
+/** The page's real start next to Vencord's Settings plugin. `before` runs in the page between the two. */
+async function started({ frame = true, before = () => {} } = {}) {
+    const page = await open({ frame, bundle: false });
+    await page.evaluate(() => { window.ready = new Promise(r => { window.discordReady = r; }); });
+    await page.addScriptTag({ content: vencordSettings });
+    await page.evaluate(before);
+    await page.addScriptTag({ content: startBundle });
+    return page;
+}
+const sections = page => page.evaluate(() => window.sections());
+const around = section => [["User Settings", []], section, ["Billing Settings", []]];
+
+test("Discord's settings on the Frame: one section with Frame Cord's name, our page first and Vencord's last", async () => {
+    const page = await started();
+    const arranged = around(["Frame Cord Settings", ["Frame Cord", "Plugins", "Themes", "Vencord"]]);
+    eq(await sections(page), arranged, "no Updater, Cloud and Backup & Restore of Vencord's");
+    eq(await page.evaluate(() => {
+        const { Settings } = window.Vencord.Plugins.plugins;
+        const layout = Settings.buildLayout({ key: "$Root", buildLayout: () => [] });
+        const again = Settings.buildLayout({ key: "$Root", buildLayout: () => layout });
+        return [again.length, again[0].buildLayout().map(e => e.key)];
+    }), [1, ["vesktop", "vencord_plugins", "vencord_themes", "vencord_main"]], "a second look at the same list changes nothing");
+    eq(await page.evaluate(() => window.Vencord.Plugins.plugins.Settings.getInfoRows()),
+        ["Frame Cord v0.26.0", "Vencord 39263b0", "Electron 45.8.2", "Chromium 152.0.7444.60"], "versions");
+    await page.done();
+});
+
+test("Discord's settings on the Frame: Vencord's Cloud shows while it is on, and a page of a plugin always", async () => {
+    const page = await started({ before: () => {
+        window.Vencord.PlainSettings.cloud.authenticated = true;
+        window.vencordPages.push({ key: "vencord_new", title: "New page" });
+    } });
+    eq(await sections(page), around(["Frame Cord Settings", ["Frame Cord", "Plugins", "Themes", "Cloud", "New page", "Vencord"]]), "on");
+    await page.evaluate(() => { window.Vencord.PlainSettings.cloud.authenticated = false; });
+    eq((await sections(page))[1][1], ["Frame Cord", "Plugins", "Themes", "New page", "Vencord"], "gone once it is off");
+    await page.done();
+});
+
+test("Discord's settings on the Frame: what Vencord renames shows again, and nothing breaks", async () => {
+    const all = ["Frame Cord", "Plugins", "Themes", "Updater", "Cloud", "Backup & Restore"];
+    const renamed = await started({ before: () => { for (const p of window.vencordPages) p.key = p.key.replace("vencord_", "vc_"); } });
+    eq(await sections(renamed), around(["Frame Cord Settings", ["Frame Cord", "Vencord", ...all.slice(1)]]), "other names for the pages");
+    await renamed.done();
+    // without the settings behind them our replacements cannot work, so Vencord's own pages have to be there
+    const settings = await started({ before: () => {
+        const { PlainSettings } = window.Vencord;
+        delete PlainSettings.autoUpdate;
+        delete PlainSettings.cloud;
+        delete window.VencordNative.quickCss.set;
+    } });
+    eq(await sections(settings), around(["Frame Cord Settings", [...all, "Vencord"]]), "other names for the settings");
+    eq(await settings.evaluate(() => "autoUpdate" in window.Vencord.PlainSettings), false, "and nothing is added to them");
+    await settings.done();
+    const other = await started({ before: () => {
+        const { Settings } = window.Vencord.Plugins.plugins;
+        const { buildLayout } = Settings;
+        Settings.buildLayout = function (b) {
+            const layout = buildLayout.call(this, b);
+            for (const s of layout) if (s.key === "vencord_section") { s.items = s.buildLayout(); delete s.buildLayout; }
+            return layout;
+        };
+        window.sections = () => Settings.buildLayout({ key: "$Root", buildLayout: () => [] }).map(s => [s.useTitle(), s.items.length]);
+        Settings.getInfoRows = () => [{ name: "Vencord" }];
+    } });
+    eq(await sections(other), [["Vencord Settings", 7]], "another way to build the section: it stays as Vencord made it");
+    assert(other.said.some(l => l.startsWith("[FrameCord] settings: Vencord's section stays as it is")), "and the log says so: " + other.said);
+    eq(await other.evaluate(() => window.Vencord.Plugins.plugins.Settings.getInfoRows()), [{ name: "Vencord" }], "other version rows too");
+    await other.done();
+    const gone = await started({ before: () => {
+        const { Settings } = window.Vencord.Plugins.plugins;
+        delete Settings.buildLayout;
+        delete Settings.getInfoRows;
+        delete window.Vencord.PlainSettings;
+        delete window.VencordNative;
+    } });
+    await gone.done(); // no page errors
+});
+
+test("off the Frame Vencord's section and its updates are as Vencord made them", async () => {
+    const page = await started({ frame: false, before: () => { window.Vencord.PlainSettings.autoUpdate = false; } });
+    eq(await sections(page), around(["Vencord Settings", ["Vencord", "Plugins", "Themes", "Updater", "Cloud", "Backup & Restore", "Frame Cord"]]), "section");
+    eq(await page.evaluate(() => window.Vencord.Plugins.plugins.Settings.getInfoRows()[0]), "Vencord 39263b0 (Frame Cord v0.26.0)", "version");
+    await page.evaluate(() => window.discordReady());
+    eq(await page.evaluate(() => [window.Vencord.PlainSettings.autoUpdate, window.Vencord.PlainSettings.autoUpdateNotification]), [false, true], "updates");
+    await page.done();
+});
+
+test("on the Frame Vencord always updates itself at the start, once, and does not report it", async () => {
+    // what Vencord's own start does (Vencord.ts, init): its answers here are what decides
+    const page = await started({ before: () => {
+        Object.assign(window.Vencord.PlainSettings, { autoUpdate: false, autoUpdateNotification: false }); // stored before
+        window.ready.then(async () => {
+            const s = window.Vencord.PlainSettings;
+            window.vencordDid = { everyHalfHour: s.autoUpdate && !s.autoUpdateNotification };
+            await new Promise(r => setTimeout(r, 20)); // it asks GitHub
+            Object.assign(window.vencordDid, { updated: s.autoUpdate, told: s.autoUpdateNotification });
+        });
+    } });
+    await page.evaluate(() => window.discordReady());
+    await page.waitForFunction(() => window.vencordDid?.told !== undefined);
+    eq(await page.evaluate(() => window.vencordDid), { everyHalfHour: false, updated: true, told: false }, "at the start");
+    eq(await page.evaluate(() => window.vencordStored.settings.autoUpdateNotification), true, "nothing is stored for it");
+    await page.done();
+});
+
+test("settings on the Frame: a backup holds Vencord's settings, QuickCSS and Frame Cord's, and restores them", async () => {
+    const page = await open({ height: 1100 });
+    await page.evaluate(() => { window.t.Settings.store.frameProfile = "full"; window.t.show("settings"); });
+    await page.getByRole("button", { name: "Save a backup" }).click();
+    await page.getByText("Saved in your Downloads folder as frame-cord-backup-2026-12-26-1803.json.").waitFor();
+    await picture(page, "settings-backup");
+    const backup = JSON.parse(await page.evaluate(() => window.backups[0].text));
+    eq(Object.keys(backup), ["settings", "quickCss", "frameCord", "keyboard"], "Vencord's own format with ours added");
+    eq([backup.settings.plugins, backup.quickCss, backup.frameCord.frameProfile], [{ NoTrack: { enabled: true } }, ".a { color: red }", "full"], "what is in it");
+    // everything changes, and an older file of Vencord's is there as well
+    await page.evaluate(() => {
+        window.t.Settings.store.frameProfile = "lite";
+        window.vencordStored = { settings: { plugins: {} }, quickCss: "" };
+        window.Vencord.PlainSettings.plugins = {};
+        window.Vencord.PlainSettings.cloud = { authenticated: true, settingsSyncVersion: 2 };
+        window.t.Settings.store.frameDetailedLog = true;
+        window.backups.push({ name: "vencord-settings-backup-2026-11-02.json", time: new Date(2026, 10, 2, 9, 30).getTime(), text: "{}" });
+        window.VesktopNative = { ...window.VesktopNative, frameWindow: { get: async () => null, setLayout: async v => { window.layoutNow = v; }, restart: async () => { window.restarted = true; } }, frameBackup: window.VesktopNative.frameBackup, frame: window.VesktopNative.frame, settings: window.VesktopNative.settings };
+    });
+    await page.getByRole("button", { name: "Restore a backup" }).click();
+    await page.waitForFunction(() => document.querySelector(".vc-modal .vc-select")?.dataset.options);
+    const options = await page.$eval(".vc-modal .vc-select", e => e.dataset.options.split("|"));
+    assert(options.length === 2 && /^Dec 26, 2026/.test(options[0]) && /^Nov 2, 2026.*, from Vencord$/.test(options[1]), "newest first, and whose it is: " + options);
+    await picture(page, "settings-backup-restore");
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await page.getByText("Backup restored").waitFor();
+    await picture(page, "settings-backup-restored");
+    eq(await page.evaluate(() => [window.vencordStored.settings.plugins, window.vencordStored.quickCss, window.saved.at(-1).frameProfile]), [{ NoTrack: { enabled: true } }, ".a { color: red }", "full"], "stored again");
+    eq(await page.evaluate(() => window.Vencord.PlainSettings.plugins), { NoTrack: { enabled: true } }, "also in the page, which stores its own copy with every change");
+    eq(await page.evaluate(() => [window.vencordStored.settings.cloud, window.saved.at(-1).frameDetailedLog, window.layoutNow]), [{ authenticated: true, settingsSyncVersion: 2 }, true, "en"], "the Cloud and detailed logging stay as they are, the keyboard's language comes back");
+    assert(!(await page.evaluate(() => window.restarted)), "no restart by itself");
+    await page.getByRole("button", { name: "Restart now" }).last().click();
+    eq(await page.evaluate(() => window.restarted), true, "the launcher's restart");
+    await page.done();
+});
+
+test("settings on the Frame: a file from a PC's Vencord leaves Frame Cord's settings, a wrong one changes nothing", async () => {
+    const page = await open({ height: 1100 });
+    await page.evaluate(() => { window.t.Settings.store.frameProfile = "lite"; window.t.show("settings"); });
+    const restore = async text => {
+        await page.evaluate(text => { window.saved = []; window.backups = [{ name: "vencord-settings-backup-2026-12-20.json", time: 1, text }]; }, text);
+        await page.getByRole("button", { name: "Restore a backup" }).click();
+        await page.waitForFunction(() => document.querySelector(".vc-modal .vc-select")?.dataset.options);
+        await page.getByRole("button", { name: "Restore", exact: true }).click();
+        await page.waitForFunction(() => /Backup restored|could not be restored/.test(document.body.textContent));
+        const title = await page.$eval(".vc-modal header", e => e.textContent);
+        const now = await page.evaluate(() => [window.vencordStored.settings.plugins, window.vencordStored.quickCss, window.saved.length]);
+        await page.evaluate(() => window.t.show("settings")); // closes the dialog
+        return [title, ...now];
+    };
+    const before = [{ NoTrack: { enabled: true } }, ".a { color: red }", 0];
+    const good = JSON.stringify({ settings: { plugins: { P: { enabled: true } } }, quickCss: "b" });
+    for (const [what, text] of [["no JSON", "PK..."], ["something else", "[1]"], ["empty", "null"], ["settings only", '{"settings":{}}'], ["no settings", '{"settings":[],"quickCss":""}'],
+        ["Frame Cord's part is wrong", good.replace("}}},", '}}},"frameCord":3,')], ["a key that changes every object", '{"settings":{"__proto__":{"a":1}},"quickCss":""}']]) {
+        eq(await restore(text), ["Restore a backup", ...before], what);
+    }
+    eq(await restore(good), ["Backup restored", { P: { enabled: true } }, "b", 0], "a PC's file");
+    await page.done();
+});
+
+test("settings on the Frame: no backup to restore, one that cannot be saved, and no group when Vencord changed", async () => {
+    const page = await open({ height: 1100 });
+    await page.evaluate(() => {
+        window.VesktopNative = { ...window.VesktopNative, frame: window.VesktopNative.frame, frameWindow: window.VesktopNative.frameWindow, frameBackup: { list: async () => [], save: async () => { throw new Error("Error: ENOSPC: no space left on device, open '/home/steamos/Downloads/x'"); } } };
+        window.t.show("settings");
+    });
+    await page.getByRole("button", { name: "Save a backup" }).click();
+    await page.getByText("The backup could not be saved.").waitFor();
+    assert(page.said.includes("[FrameCord] backup: not saved ENOSPC"), "why, without the path: " + page.said);
+    await page.getByRole("button", { name: "Restore a backup" }).click();
+    await page.getByText("There is no backup in your Downloads folder.").waitFor();
+    assert(await page.getByRole("button", { name: "Restore", exact: true }).isDisabled(), "nothing to press");
+    await page.done();
+    const changed = await open();
+    await changed.evaluate(() => { delete window.VencordNative.settings.set; window.t.show("settings"); });
+    assert(!(await texts(changed, ".vcd-settings-category-title")).includes("Backup"), "Vencord's own page is there instead");
+    await changed.done();
 });
 
 test("settings on the Frame: opening links in the app can be turned off where it is on", async () => {

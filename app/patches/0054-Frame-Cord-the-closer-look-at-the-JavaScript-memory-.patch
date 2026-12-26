@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:35:19 +0000
+Subject: [PATCH] Frame Cord: the closer look at the JavaScript memory ends on
+ Discord's real page
+
+In the first recording from the headset it never got its answer, so no later look came either: Electron drops an answer
+of the debugger that is nested deeper than 200 levels, without a word, and Discord nests its calls deeper than that.
+Now 64 calls are kept, and no step of a look waits longer than 20 s. A stream that nobody watches counts as a stream.
+---
+ src/main/frameDetail.ts      | 23 ++++++++++++++++++++---
+ src/renderer/frame/detail.ts |  5 ++++-
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/main/frameDetail.ts b/src/main/frameDetail.ts
+index a081f4c..e333673 100644
+--- a/src/main/frameDetail.ts
++++ b/src/main/frameDetail.ts
+@@ -51,10 +51,27 @@ const LOOK_MS = 5 * EVERY_MS;
+ const SAMPLE_US = 1000;
+ /** JavaScript memory is followed with one sample per this many bytes. */
+ const HEAP_SAMPLE = 128 * 1024;
++/**
++ * And with this many calls above it. Electron drops an answer that is nested deeper than 200 levels, without
++ * a word, and each call takes two. Discord's page nests deeper than V8's usual 128: in 0.28.0 the look at the
++ * JavaScript memory never ended on the headset.
++ */
++const HEAP_DEPTH = 64;
++/** No step of a closer look takes longer, so the next look comes whatever happens to this one. */
++const ANSWER_MS = 20_000;
+ const WHO = "detail";
+ 
+ const wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms).unref());
+ 
++/** Asks the page's debugger. */
++const asking =
++    (wc: WebContents) =>
++    (method: string, params = {}): Promise<any> =>
++        Promise.race([
++            wc.debugger.sendCommand(method, params),
++            wait(ANSWER_MS).then(() => Promise.reject(new Error(`no answer to ${method}`)))
++        ]);
++
+ /** One recording, from switching it on until it is switched off or the app ends. */
+ class Recording {
+     private worker: Worker;
+@@ -160,7 +177,7 @@ class Recording {
+             const quietly = (method: string, params = {}) =>
+                 void wc.debugger.sendCommand(method, params).catch(() => {}); // the page went away
+             quietly("Performance.enable");
+-            quietly("HeapProfiler.startSampling", { samplingInterval: HEAP_SAMPLE });
++            quietly("HeapProfiler.startSampling", { samplingInterval: HEAP_SAMPLE, stackDepth: HEAP_DEPTH });
+         } catch (e) {
+             this.write({ k: "error", what: "follow", text: String(e) });
+         }
+@@ -223,7 +240,7 @@ class Recording {
+     }
+ 
+     private async lookAtCpu(wc: WebContents, situation: string) {
+-        const send = (method: string, params = {}) => wc.debugger.sendCommand(method, params);
++        const send = asking(wc);
+         const session = new Session();
+         const ask = (method: string, params = {}) =>
+             new Promise<any>((resolve, reject) => session.post(method, params, (e, r) => (e ? reject(e) : resolve(r))));
+@@ -249,7 +266,7 @@ class Recording {
+     }
+ 
+     private async lookAtMemory(wc: WebContents, situation: string) {
+-        const send = (method: string, params = {}) => wc.debugger.sendCommand(method, params);
++        const send = asking(wc);
+         const parts: Buffer[] = [];
+         let complete = (_stream?: string) => {};
+         const all = new Promise<string | undefined>(r => (complete = r));
+diff --git a/src/renderer/frame/detail.ts b/src/renderer/frame/detail.ts
+index 82d1080..94a5e50 100644
+--- a/src/renderer/frame/detail.ts
++++ b/src/renderer/frame/detail.ts
+@@ -240,7 +240,10 @@ export function installDetail(native: Native, V: () => Any = () => (globalThis a
+                 // closed just now
+             }
+         }
+-        const sending = streams.some(s => s.way === "out" && s.kind === "video" && Number(s.kbps) > 0);
++        // Discord sends nothing while nobody watches, but the pictures are made all the same
++        const sending = streams.some(
++            s => s.way === "out" && s.kind === "video" && (Number(s.kbps) > 0 || Number(s.fps) > 0)
++        );
+         if (streams.length || sent) send({ k: "rtc", sending, streams });
+         sent = streams.length > 0;
+     }

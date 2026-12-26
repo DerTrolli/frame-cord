@@ -43,7 +43,8 @@
 //                                                                   that hand to the head. ROLL degrees about the device's
 //                                                                   x (the arm turns), TURN about its z (away from the face)
 //   trigger left|right 0|1        presses what the laser is on. SteamVR has one laser: a press with the other hand only moves it.
-//   stick DX DY                   a scroll on what the laser is on
+//   stick DX DY [left|right]      a scroll on what the laser is on, if it asked for smooth scrolling. With a hand: that
+//                                 hand's stick, which scrolls only while the laser is that hand's
 //   btn left show 1, actions 0|1 as below; tips 0|1: the pose actions; model 0|1: the render models know a tip
 //   silent 0|1                    1: SteamVR's actions say nothing while one of our overlays has the laser
 //   modeltip DEG                  the render model's tip points DEG degrees beside the pose action's
@@ -52,8 +53,10 @@
 //   type left|right NAME          controller type
 //   menu 0|1                      1: the open menu is in front of everything, the laser is on that
 //   level N                       EDeviceActivityLevel of the headset
+//   scene PID                     the process of the running game (IVRApplications), 0: none
 //   zero X Y Z [YAW]              the tracking origin in the room. The devices stay where they are in the real room.
-//   stall MS                      the next pose call takes that long; hang MS: the next SetOverlayFlag(.., false) does
+//   stall MS                      the next pose call takes that long; hang MS: the next SetOverlayFlag(.., false) does,
+//                                 hangmouse MS: the next SetOverlayInputMethod
 //   win|wbar|corner|chip move|down|up X Y [button]                  events for the window's own overlays, sent as they are
 // The laser reaches an overlay when it is shown, takes the mouse, and either the dashboard is open or some shown overlay
 // has MakeOverlaysInteractiveIfVisible. "LASER on|off" is logged for that flag; "CLICK LOST" when a release finds no laser.
@@ -186,7 +189,7 @@ struct World {
     bool tips = true, model = true, handgrip = true, menu = false, silent = false;
     float modeltip = 0, glitch[3] = {};
     int level = k_EDeviceActivityLevel_UserInteraction, laser = 1;  // laser: the hand that has it
-    std::atomic<int> stall{0}, hang{0};
+    std::atomic<int> stall{0}, hang{0}, hangmouse{0};
     VROverlayHandle_t on = 0, pressed = 0;
     float x = -1, y = -1;
     Mat room(int i) const { return zero * inv(zero0) * dev[i]; }  // in today's numbers
@@ -196,7 +199,7 @@ const Mat TIP = turned(0, -0.02f, -0.06f, 0, -40);
 // Where a hand holds the controller: behind and below the device's own point
 const Mat GRIP = turned(0, -0.03f, 0.06f, 0, -20);
 struct Place {
-    bool shown = false, interactive = false, takes_mouse = false, in_dashboard = false;
+    bool shown = false, interactive = false, takes_mouse = false, in_dashboard = false, scrolls = false;
     int device = -1;  // attached to it
     Mat at;
 };
@@ -384,7 +387,8 @@ bool world_line(const std::string &line) {
     if (c == "stick") {
         VREvent_t e = ev(VREvent_ScrollSmooth);
         is >> e.data.scroll.xdelta >> e.data.scroll.ydelta;
-        if (g_world.on && laser_works()) send(g_world.on, e);
+        const bool mine = !(is >> a) || (a == "right") == g_world.laser;
+        if (mine && g_world.on && laser_works() && g_place[g_world.on].scrolls) send(g_world.on, e);
         return true;
     }
     if (c == "tips") return is >> g_world.tips, true;
@@ -399,6 +403,7 @@ bool world_line(const std::string &line) {
     if (c == "level") return is >> g_world.level, true;
     if (c == "stall" && is >> v) return g_world.stall = v, true;
     if (c == "hang" && is >> v) return g_world.hang = v, true;
+    if (c == "hangmouse" && is >> v) return g_world.hangmouse = v, true;
     if (c == "zero") {
         float x = 0, y = 0, z = 0, yaw = 0;
         is >> x >> y >> z >> yaw;
@@ -806,6 +811,7 @@ public:
         std::lock_guard<std::recursive_mutex> l(g_mu);
         rec("SetOverlayFlag handle=%llu flag=%d on=%d", (unsigned long long)h, (int)f, (int)on);
         if (f == VROverlayFlags_VisibleInDashboard) g_place[h].in_dashboard = on;
+        if (f == VROverlayFlags_SendVRSmoothScrollEvents) g_place[h].scrolls = on;
         if (f == VROverlayFlags_MakeOverlaysInteractiveIfVisible) {
             g_place[h].interactive = on;
             if (world_mode()) rec("LASER %s %s", on ? "on" : "off", g_ov[h].key.c_str()), laser();
@@ -818,6 +824,7 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayInputMethod(VROverlayHandle_t h, VROverlayInputMethod m) override {
+        sleep_once(g_world.hangmouse, "HANGMOUSE");
         rec("SetOverlayInputMethod handle=%llu method=%d", (unsigned long long)h, (int)m);
         g_place[h].takes_mouse = m == VROverlayInputMethod_Mouse && h != g_fc_dash;
         return VROverlayError_None;

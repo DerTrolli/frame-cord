@@ -63,6 +63,11 @@ function fakeEncoder() {
             const au = units[fe.i++ % units.length];
             fe.sent++;
             fe.onUnit?.(au.data.slice(), au.key, take);
+            // the main process puts a fresh encoder in the place of one that has lost the camera
+            if (fe.lostAfter && fe.sent === fe.lostAfter) {
+                clearInterval(fe.timer);
+                fe.timer = setTimeout(() => fe.play(o, take), 400);
+            }
         }, 1000 / 30);
     };
     fe.end = (code, err) => { clearInterval(fe.timer); fe.onEnded(code, err); };
@@ -86,11 +91,12 @@ function look(video) {
 }
 const nonBlack = l => l.w > 0 && l.mean > 40 && l.spread > 30;
 
-async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {}, units } = {}) {
+async function setup({ codec = "H264", worker = true, webcam = true, confirmTimeoutMs = 8000, gumFromStart = 0, hwOpts = {}, units, lostAfter } = {}) {
     gumCalls.length = 0; logs.length = 0;
     const S = { msgs: [], cleanup: [] };
     S.fe = fakeEncoder();
     S.fe.units = units;
+    S.fe.lostAfter = lostAfter;
     window.VesktopNative = { frameEncoder: S.fe.api };
     const devs = await navigator.mediaDevices.enumerateDevices();
     S.camId = devs.find(d => d.kind === "videoinput").deviceId;
@@ -233,6 +239,18 @@ test("encoder ends mid-stream: falls back to the camera, receiver leaves the inj
         assert(b.frames - a.frames >= 10, `frames flowing ${a.frames} -> ${b.frames}`);
         assert(S.fe.stops >= 1, "encoder stop requested");
         assert(logs.some(l => l.includes("encoder stopped (exit 1)")), "reason logged");
+    } finally { S.close(); }
+});
+test("the encoder loses the camera after 2 pictures and a fresh one goes on: hardware all the same, and no notice", async () => {
+    const S = await setup({ lostAfter: 2 });
+    try {
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "the encoder's picture at the viewer");
+        await sleep(1500);
+        const a = look(S.hwVideo()); await sleep(1000); const b = look(S.hwVideo());
+        assert(b.frames - a.frames >= 10, `pictures flowing ${a.frames} -> ${b.frames}`);
+        eq([S.fallbackGum().length, S.fe.stops, S.fe.starts.length], [0, 0, 1], "camera opened, encoder stopped, starts asked");
+        assert(!logs.some(l => l.includes("falling back")), "no fallback: " + logs.join("|"));
     } finally { S.close(); }
 });
 test("no encryption worker registered: times out and falls back to the camera", async () => {
@@ -432,6 +450,72 @@ test("own stream: blank until the swap works, then a still card that says so; vi
     } finally { T.close(); }
 });
 
+/** A tile as Discord's web video component makes it (build 701370): it plays again as soon as it hears of a pause. */
+function discordTile(stream) {
+    const v = Object.assign(document.createElement("video"), { autoplay: true, muted: true, heard: 0 });
+    v.addEventListener("pause", () => { v.heard++; v.play().catch(() => {}); });
+    document.body.append(v);
+    v.srcObject = stream;
+    return v;
+}
+/** How many new pictures an element shows in this time. */
+async function pictures(v, ms = 1000) {
+    let n = 0, on = true;
+    const next = () => v.requestVideoFrameCallback(() => { if (on) { n++; next(); } });
+    next();
+    await sleep(ms);
+    on = false;
+    return n;
+}
+
+test("own tile: stands still with the card on it, however often Discord makes one; viewers and other tiles play on", async () => {
+    const S = await setup();
+    try {
+        const own = discordTile(S.stream), cam = discordTile(S.cam);
+        await waitFor(() => S.has("frameCordConfirmed"), 15000, "confirmed");
+        await waitFor(() => own.paused, 3000, "the tile stands still");
+        const card = look(own);
+        assert(card.w === 288 && card.mean < 60 && card.spread > 100, "it shows the card, not the blank picture from before: " + JSON.stringify(card));
+        await waitFor(() => S.hwVideo()?.videoWidth === INJ.w, 10000, "viewer");
+        const sent = S.fe.sent, seen = look(S.hwVideo()).frames;
+        eq(await pictures(own), 0, "pictures drawn for the own tile");
+        assert(look(S.hwVideo()).frames - seen >= 20 && S.fe.sent - sent >= 20, "the viewer's picture runs on");
+        assert(await pictures(cam) >= 10, "another tile plays");
+        eq([own.heard, cam.heard, cam.paused], [0, 0, false], "Discord hears nothing of it");
+
+        const again = discordTile(S.stream);  // the channel left and opened again
+        await waitFor(() => again.videoWidth && again.paused, 3000, "a later tile too");
+        own.play();                           // Discord starts it again by itself
+        await waitFor(() => !own.paused, 1000, "plays");
+        await waitFor(() => own.paused, 3000, "and stands still again");
+        again.srcObject = null; again.load();
+        again.srcObject = S.cam;              // the same element, now for somebody else
+        await sleep(1000);
+        assert(!again.paused && await pictures(again) >= 10, "somebody else in that element plays");
+    } finally { S.close(); }
+});
+test("own tile: plays again when the camera takes over; Discord hears of pauses again after the stream", async () => {
+    const S = await setup({ webcam: false });
+    try {
+        const own = discordTile(S.stream);
+        await waitFor(() => own.paused && S.has("frameCordConfirmed"), 15000, "the tile stands still");
+        S.fe.end(1, "gone");
+        await waitFor(() => !own.paused && own.videoWidth && own.videoWidth !== 288, 10000, "the camera's picture in the own tile");
+        assert(await pictures(own) >= 10, "it plays");
+        eq(own.heard, 1, "Discord hears of it once, and plays it");
+        own.pause();
+        await waitFor(() => own.heard === 2 && !own.paused, 1000, "as Discord has it");
+    } finally { S.close(); }
+    const T = await setup({ webcam: false });
+    try {
+        const own = discordTile(T.stream);
+        await waitFor(() => own.paused && T.has("frameCordConfirmed"), 15000, "the tile stands still");
+        T.stream.getVideoTracks()[0].stop();
+        const later = discordTile(T.stream);
+        later.dispatchEvent(new Event("pause"));
+        eq(later.heard, 1, "nothing of it is left after the stream");
+    } finally { T.close(); }
+});
 test("a placeholder never reaches viewers, also when the worker knows another SSRC than the sender has", async () => {
     const S = await setup({ hwOpts: { pollMs: 60000 } });
     try {
