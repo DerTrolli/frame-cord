@@ -6,7 +6,8 @@
 // same client in Python is tools/game-probe.py.
 //
 // One thread does all of it and sleeps in poll(). Only changes of the buttons we use reach the helper: take() hands them
-// over and wake_fd() becomes readable. Nothing here logs a device path, it can hold a serial number.
+// over and wake_fd() becomes readable. A stick never stands still, so it wakes nobody: stick() is asked while it matters.
+// Nothing here logs a device path, it can hold a serial number.
 #pragma once
 #include "buttons.hpp"
 #include "json.hpp"
@@ -71,8 +72,14 @@ public:
         std::lock_guard<std::mutex> l(m_);
         return std::exchange(events_, {});
     }
+    // This hand's stick, as far as it is known at time t
+    btn::Stick::Web stick(int side, double t) {
+        std::lock_guard<std::mutex> l(m_);
+        return t - heard_[side] < SILENT ? stick_[side] : btn::Stick::Web();
+    }
 
 private:
+    static constexpr double SILENT = 1.5;                      // seconds: a stick counts this long after its controller fell silent. ASK is shorter, and its answer holds the whole state
     static constexpr double ASK = 1, LOOK = 5, LOOK_SOON = 2;  // seconds: ask a silent controller again; look for other controllers, sooner while one is missing
     static constexpr size_t MOST = 4u << 20;                   // bytes of one message or answer; more is not SteamVR
     struct Device {
@@ -88,6 +95,8 @@ private:
     std::thread thread_;
     std::mutex m_;
     std::vector<Event> events_;
+    btn::Stick::Web stick_[2];
+    double heard_[2] = {-10, -10};  // when the controller that has it last said anything
     std::atomic<bool> live_[2] = {{false}, {false}};
     std::map<std::string, Device> devices_;  // by device path
     int fd_ = -1;
@@ -309,6 +318,14 @@ private:
             }
             set(dev, b, down, t);
         }
+        const std::string stick = btn::stick_name(dev.type);
+        if (stick.empty()) return;
+        const json::Value *x = parts->get(("/input/" + stick + "/x").c_str()), *y = parts->get(("/input/" + stick + "/y").c_str());
+        std::lock_guard<std::mutex> l(m_);
+        heard_[dev.side] = t;
+        btn::Stick::Web &w = stick_[dev.side];  // a message holds only what changed
+        if (y && y->type == json::Value::NUMBER) w.y = (float)std::clamp(y->num, -1.0, 1.0);
+        if (x || y) w.at = t;
     }
     void set(Device &d, int b, bool down, double t) {
         if (d.down[b] == down) return;
@@ -321,6 +338,11 @@ private:
     }
     void release(Device &d) {
         for (int b = 0; b < btn::COUNT; b++) set(d, b, false, now_());
+        if (d.heard >= 0 && !btn::stick_name(d.type).empty()) forget_stick(d.side);
+    }
+    void forget_stick(int side) {
+        std::lock_guard<std::mutex> l(m_);
+        stick_[side] = {};
     }
 
     // One connection, until it breaks or stop() is called
@@ -355,6 +377,7 @@ private:
             }
             if (fd_ >= 0) close(fd_), fd_ = -1;
             devices_.clear();
+            forget_stick(0), forget_stick(1);
             show_live();  // whoever reads the buttons lets go of what was held
             signal(wake_fd_);
             ready(-1, 0, (int)(wait * 1000));

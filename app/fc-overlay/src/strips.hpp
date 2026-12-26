@@ -261,4 +261,19 @@ inline void render_corner(Canvas &cv, bool right, bool bottom, bool hot) {
         }
 }
 
+// The frame around the window that a hand can take it by, on a see-through picture that reaches `band` pixels past the
+// window on every side. The line runs where the corner marks have theirs. hot: a laser is on it, or it is being held.
+constexpr int FRAME = 512;  // pixels wide
+inline void render_frame(Canvas &cv, float band, bool hot) {
+    const float t = hot ? 5 : 3, in = band * 0.72f;  // thickness, the line's middle from the outer edge
+    const uint32_t c = hot ? ACCENT : TEXT;
+    for (int y = 0; y < cv.h; y++)
+        for (int x = 0; x < cv.w; x++) {
+            const float d = std::fabs(Canvas::rr_sd(x + 0.5f, y + 0.5f, in, in, cv.w - 2 * in, cv.h - 2 * in, 2 * (band - in)));
+            uint8_t *p = &cv.px[((size_t)y * cv.w + x) * 4];
+            for (int i = 0; i < 3; i++) p[i] = (uint8_t)((c >> (8 * i)) & 0xFF);
+            p[3] = (uint8_t)(std::fmin(std::fmax(0.5f + t / 2 - d, 0), 1) * 255.0f + 0.5f);
+        }
+}
+
 }  // namespace strips

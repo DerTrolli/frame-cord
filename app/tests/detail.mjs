@@ -53,7 +53,8 @@ const HTML = `<!doctype html><title>${SECRET[2]} | ${SECRET[1]}</title><body sty
 const SCRIPT = `
 history.pushState(0, "", "/channels/${IDS[0]}/${IDS[1]}?token=${SECRET[6]}");
 const messages = []; function keepMessages() { for (let i = 0; i < 60000; i++) messages.push({ i, author: "${SECRET[0]}", text: "${SECRET[3]} " + i }); }
-keepMessages(); localStorage.setItem("${SECRET[0]}", "${SECRET[6]}");
+// Discord nests its calls deeper than Electron can pass on an answer about them
+(function nested(n) { n ? nested(n - 1) : keepMessages(); })(300); localStorage.setItem("${SECRET[0]}", "${SECRET[6]}");
 // a function named after a person, as code made from data has it
 const byUser = { ["${SECRET[0]} ${IDS[2]}"]: () => { let x = 0; for (let i = 0; i < 3e6; i++) x += Math.sqrt(i); return x; } };
 setInterval(function countUnread() { byUser["${SECRET[0]} ${IDS[2]}"](); }, 60);
@@ -158,6 +159,7 @@ check("a look at the CPU names the functions", flat(cpuPage?.tree).some(b => b.n
 check("a look at the memory names who holds it", flat(heap?.tree).some(b => b.n.startsWith("keepMessages · web.") && b.v > 500), JSON.stringify(heap)?.slice(0, 900));
 check("Chromium's own memory list, with the process each part belongs to", memory?.processes?.some(p => p.name === "page") && memory.events.some(e => e.args?.dumps?.allocators?.malloc?.attrs?.size && memory.processes.some(p => p.inner === e.pid || p.pid === e.pid)), JSON.stringify(memory)?.slice(0, 900));
 check("switched off: the last line says so", log.at(-1)?.k === "stop" && log.at(-1).why === "switched off", JSON.stringify(log.slice(-2)));
+check("every closer look comes to its end, without a fault", events.filter(e => e === "look ends").length === events.filter(e => e === "look begins").length && !of("error").length, JSON.stringify([of("error"), of("event").filter(e => e.what.startsWith("look"))]).slice(0, 900));
 check("on again while the app runs: records, and ends with the app", again.some(l => l.k === "counters" && l.heap > 1) && again.at(-1)?.k === "stop" && again.at(-1).why === "quit", JSON.stringify(again.slice(-2)));
 check("one recording per folder", runs.every(r => read(r).filter(l => l.k === "start").length === 1), JSON.stringify(runs));
 check("the app still ends at once", endedAfter !== null && endedAfter < 3000, `${endedAfter} ms`);
@@ -180,6 +182,13 @@ check("only the headset's own user can read it", modes.every(m => (m & 0o077) ==
 const python = (...args) => spawnSync("python3", ["-I", path.join(path.dirname(fileURLToPath(import.meta.url)), "../../tools/detail-log.py"), ...args], { encoding: "utf8" });
 const tables = python("tables", path.join(folder, runs[0]));
 check("the reader makes tables of it", /\| Renderer \| [\d.]+ \| [\d.]+ \|/.test(tables.stdout) && /\| \| quiet \| call\+stream \|/.test(tables.stdout) && /my voice, kbit\/s \|  \| [\d.]+ \|/.test(tables.stdout), tables.stdout.slice(0, 1200) + tables.stderr);
+// as 0.28.0 wrote it: the look only ended with the app, and a stream that nobody watches was no stream
+const old = path.join(work, "old"), end = log.at(-1)?.t ?? 0, atLook = of("event").find(e => e.what === "look begins")?.t ?? 0;
+fs.mkdirSync(old);
+fs.writeFileSync(path.join(old, "log.jsonl"), log.filter(l => !(l.what === "look begins" && l.t > atLook) && l.what !== "look ends" && !(l.k === "look" && l.t > atLook + 5))
+    .map(l => l.k === "rtc" ? { ...l, sending: false } : l).concat({ t: end, k: "event", what: "look ends", ms: 61_000 }).map(l => JSON.stringify(l)).join("\n"));
+const mended = python("tables", old);
+check("the reader keeps what came after a look that never ended", /\| \| quiet \| call\+stream \|/.test(mended.stdout) && /my voice, kbit\/s \|  \| [\d.]+ \|/.test(mended.stdout), mended.stdout.slice(0, 900) + mended.stderr);
 const graphs = python("flames", path.join(folder, runs[0]), "-o", path.join(work, "flames.html"));
 const html = fs.existsSync(path.join(work, "flames.html")) ? fs.readFileSync(path.join(work, "flames.html"), "utf8") : "";
 check("the reader makes flame graphs of it", html.includes('"scene":"quiet"') && html.includes('"scene":"call and stream"') && html.includes("keepMessages"), graphs.stderr + html.length);

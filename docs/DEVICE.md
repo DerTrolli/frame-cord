@@ -117,7 +117,7 @@ Still open from 0.27.0, only if there is time:
 Afterwards, before the app is started twice more:
 
 ```bash
-grep -E 'menu tab|aim:|laser|held by|let go|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
+grep -E 'menu tab|aim:|laser|held by|let go|the stick|wrist buttons|controller model|keyboard|go-live|hw-encode|stream-quality|stream-stats|camera ready' ~/.local/share/frame-cord/app.log
 ```
 
 And once, for the two entries on 0.27.0, before the app has been started five more times (the launcher keeps five runs):
@@ -137,26 +137,30 @@ If the colours are wrong **and** the check says right, the fault is behind the G
 
 If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.27.0.
 
-## Test round for 0.28.0
+## Test round for 0.29.0
 
-One round for 0.27.1 and 0.28.0: steps 3 and 5 are the two questions that 0.27.1 left open. Detailed logging runs all the time and writes everything else down ([what](DETAILED-LOG.md)). The owner does this after the release, one step at a time. **Stay in each situation for about five minutes:** the closer look comes 45 s after a change, and short ones say little. Leave the setting "SteamVR window (beta)" switched on, even if you do not open the window: only then does SteamVR say how the game runs.
+What the test of 0.28.0 found ([results](STATUS.md#0280-on-the-headset)) should be gone. The owner does this after the release, one step at a time, with detailed logging on: it says why, if something is still wrong. Leave the setting "SteamVR window (beta)" on.
 
-| # | Do this | Should happen | What it answers |
+| # | Do this | Should happen | It was |
 | --- | --- | --- | --- |
-| 1 | Start Frame Cord from Steam, press Update and Restart now | The card in the settings says version 0.28.0; before it does, do not go on | |
-| 2 | Discord's settings, Frame Cord Settings, Logging: switch **Detailed logging** on. Restart Frame Cord once | Under the switch: "Recording since ..." and a size that grows | The restart puts a whole start into the log |
-| 3 | Look at SteamVR's bar. Then leave Discord open for five minutes, a game or menu in front | One Frame Cord in the bar | What it costs while nothing goes on |
-| 4 | Join a call, five minutes. Mute for one of them | You hear each other | What a call costs, what Krisp costs |
-| 5 | Go Live, Headset view, 720p, a game for five minutes. **Ask the viewer to name colours:** what is blue, what is green, is anything white? | The same colours as in the headset. One short stop about a minute after the start is the closer look, any other stutter counts | What a stream costs beside a game |
-| 6 | Only if you use it: open the SteamVR window for five minutes in the call, without a stream, then hide it | | What the window costs |
-| 7 | End the stream and the call. Switch Detailed logging off | The line under the switch goes away | The recording is complete |
-| 8 | Hand it over (below), and say what felt slow and about when | | |
+| 1 | Start Frame Cord from Steam, press Update and Restart now | The card in the settings says version 0.29.0; before it does, do not go on. One Frame Cord in SteamVR's bar | |
+| 2 | Look at the list on the left in Discord's settings | One section, "Frame Cord Settings": Frame Cord, Plugins, Themes, Vencord. No Updater, no Backup & Restore. On the Frame Cord page: Save a backup, Restore a backup | Two sections, two updaters |
+| 3 | Switch **Detailed logging** on. Join a call and start Go Live **quickly**: pick the picture as soon as the dialog is there | No message about software encoding | The first Go Live fell back to software |
+| 4 | Hold the window with grab and push the stick forward and back. Once with each hand | It moves every time | Not always |
+| 5 | With your hands instead of controllers: point next to the window's edge until the thin line around it turns orange, pinch, move, let go | The window follows and stays | No gesture |
+| 6 | Beat Saber, window open beside you: play a song | No pause, every hit vibrates | It paused near the window |
+| 7 | The same with the window pinned and locked, without Block input | The same | Pauses, hits without vibration |
+| 8 | After the song hold still, look at the window and point at it. Click something | After about 5 s the laser comes. Playing on takes it away again | New rule: is the wait too long? |
+| 9 | Only with somebody in the call: **ask the viewer to name colours.** What is blue, what is green, is anything white? | The same colours as in the headset | Black, white and red up to 0.27.0 |
+| 10 | End the call, switch Detailed logging off, hand it over (below) | | |
 
 ```bash
 tar czf ~/frame-cord-detailed.tgz -C ~/.local/share/frame-cord detailed
 ```
 
-If something stutters or breaks with the switch on, switch it off and say so: then the recorder is the fault. If something else is wrong: `~/.local/share/frame-cord/install.sh --rollback`.
+What the log should say: `hw-encode waited ... ms for the page to let go of the camera` or no such line in step 3, and no `the encoder lost the camera`; `window: the stick (from the web socket) was pushed ...` in step 4; `window: held by the ... hand (pinch on the frame)` in step 5; `game: running` and no `laser on` during the songs in 6 and 7.
+
+If something is wrong: `~/.local/share/frame-cord/install.sh --rollback` goes back to 0.28.0.
 
 ## The next two sessions
 
@@ -233,10 +237,11 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 
 | What | Result | When, build |
 | --- | --- | --- |
+| Call + 1080p30 hardware stream + window shown, beside Beat Saber | Frame Cord 108 % of a core (page 39, main process 20, camera feed 18, GPU process 13, ffmpeg 9, sound 6), 1337 MB. Beat Saber 90 pictures a second. [More](PERFORMANCE.md#on-the-headset-first-recording-dec-26) | Dec 26, 0.28.0, 1.8 minutes |
 | Power, Frame Cord closed / idle / call + 720p30 hardware stream | 17.2 W / 17.6 W / 20.0 W | Dec 14 |
 | Go Live 720p30, Beat Saber, software encode | Frame Cord about 111 % of a core, about 20 fps reached, CPU to 88 °C within a minute | Dec 14, frame.3/4 |
 | Same with hardware encode | about 68 % (app 57 % + ffmpeg 11 %), hottest zone avg 91 °C against 94 | Dec 14, frame.6, a different song |
-| Renderer process while streaming | about 53 % of a core. **Out of date**: frame.7 changed what it processes, not measured since | Dec 14, frame.6 |
+| Renderer process while streaming | about 53 % of a core. **Out of date**: 39 % on 0.28.0 | Dec 14, frame.6 |
 | Encode pipeline alone, 720p30 2.5 Mbit, Vulkan scaler / CPU scaler | ffmpeg 7 % / 22 % of a core | Dec 20, no game |
 | Same while playing Beat Saber, two runs | no stutter noticed; GPU clock stayed at its 903 MHz maximum (one dip to 834); SoC 2 to 5 °C warmer with either scaler | Dec 20 |
 | SteamVR camera feed running unused | about 14 % of a core (why it is stopped when idle) | Dec 14 |
@@ -253,4 +258,5 @@ Each line is one run on one day unless it says otherwise. None of them measures 
 - The perf script's redaction once turned the word "frame" into "<host>". Read logs with that in mind.
 - The hardware encoder through ffmpeg sheared frames for a camera width of 1056, which is not a multiple of 128. 1280x720 works. The default 480p stream is 854x480, which is not aligned either and **has no recorded headset test**: see [STATUS](STATUS.md#known-bugs-and-risks). Do not pad or resize without reading [PERFORMANCE.md](PERFORMANCE.md#encoder-findings).
 - `fc-input-probe` run headless (hands not connected) could not read finger curls (IVRInput error 13). It has to be run while the headset is worn and hands are tracked before a gesture design is chosen.
+- **Two readers of `/dev/video99` get in each other's way.** On Dec 26 (0.28.0) the first Go Live lost the hardware encoder after 2 pictures: `ioctl(VIDIOC_DQBUF): Invalid argument`, exit 0. The dialog's preview was still closing. Reproduced here with Electron 45.8.2, a real ffmpeg and a stand-in for the driver ([why](ARCHITECTURE.md#hardware-encoder-path)). Which version of v4l2loopback the headset has was not read; ffmpeg's `does not permit changing the time per frame` says that it is older than 0.14.0 or changed by Valve. `modinfo v4l2loopback` would tell.
 - A CI release only happens if the whole `app` build passes. CI's `shellcheck` can be stricter than a local one; watch both the `app` and `ci` workflows.

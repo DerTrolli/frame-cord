@@ -39,7 +39,7 @@ inline float angle(V3 a, V3 b) { return std::acos(std::clamp(dot(norm(a), norm(b
 enum class Why {
     NONE, LEFT, LEFT_WRIST, LEFT_KEYBOARD, KEYBOARD_CLOSED, NOT_TRACKED, NO_RAY, CONTROLLER_LOST, HEAD_LOST, STANDBY, HIDDEN, LOCKED,
     BLOCKED, LOCK_CHANGED, CLOSING, LEAVING, SERVER_GONE, STALLED, PAUSED, LET_GO, TRIGGER_UP, RELEASE_LOST, HAND_LOST,
-    ROOM_MOVED, NO_FOLLOW, TAKEN_OVER, NO_CALL, TOO_LOW, TOO_HIGH, TOO_FAR, TURNED_AWAY, NOT_LOOKED_AT, BUTTONS_HIDDEN, COUNT
+    ROOM_MOVED, NO_FOLLOW, TAKEN_OVER, PLAYING, GAME_BACK, NO_CALL, TOO_LOW, TOO_HIGH, TOO_FAR, TURNED_AWAY, NOT_LOOKED_AT, BUTTONS_HIDDEN, COUNT
 };
 inline const char *why_text(Why w) {
     static const char *const T[] = {
@@ -69,6 +69,8 @@ inline const char *why_text(Why w) {
         "the room has a new origin",
         "the hand came back pointing where the window cannot follow",
         "a grab took over",
+        "a game runs and the hands move fast",
+        "a game got the controllers back",
         "there is no call",
         "the wrist is too low",
         "the wrist is too high",
@@ -194,8 +196,46 @@ inline Pose keyboard_pose(const Pose &win, float h) {
     return r;
 }
 
+// What a running game means for our laser. While the laser is on, the game has no controllers: it gets no input, which
+// some games answer with a pause, and its vibration does not reach the hands.
+enum class Game {
+    NONE,        // no game, or the open Steam menu has taken the controllers from it already
+    CALM,        // the laser may come on, by the strict rule of Aim
+    LOOKS_AWAY,  // the wearer does not look where the hand points
+    PLAYED,      // the hands moved as they do while playing: never
+};
+// Whether the hands are busy with the game: one of them moved fast a moment ago. A song has short rests in which a sabre
+// points at the window for a while, so a calm hand alone is no sign that the window is meant. The numbers are from
+// recorded play (docs/OVERLAY-WINDOW.md, section 9). A hand that turns to the window in no great hurry stays under them.
+struct Playing {
+    static constexpr double QUIET = 4;              // seconds both hands have to be without a fast move
+    static constexpr float MOVE = 3, TURN = 600;    // m/s, degrees per second
+    static constexpr float LOOK = 40;               // degrees between where the head looks and where the hand points
+    static constexpr double SPAN = 0.1, GAP = 0.5;  // the speed is taken over SPAN as in Aim; no update for longer than GAP: start over
+    struct Past {
+        Pose ref, next;
+        double ref_t = -1, next_t = -1;
+    } hand[2];
+    double fast = -QUIET;  // the last fast move
+    // Every loop, for each hand. A hand that is not tracked is not playing, and where it comes back is no move.
+    void update(int s, bool valid, const Pose &p, double t) {
+        Past &h = hand[s];
+        if (!valid) return void(h = Past());
+        if (h.ref_t < 0 || t - h.next_t > GAP) h.ref = h.next = p, h.ref_t = h.next_t = t;
+        else if (t - h.next_t >= SPAN) h.ref = h.next, h.ref_t = h.next_t, h.next = p, h.next_t = t;
+        const float age = (float)(t - h.ref_t);
+        if (age >= SPAN && (len(p.p - h.ref.p) > MOVE * age || angle(p.z, h.ref.z) > TURN * age)) fast = t;
+    }
+    Game now(const Pose &head, bool head_valid, V3 at, double t) const {
+        if (t - fast < QUIET) return Game::PLAYED;
+        return head_valid && angle(head.z * -1, at - head.p) < LOOK ? Game::CALM : Game::LOOKS_AWAY;
+    }
+};
+
 // Whether a panel may take the laser (and with it the controllers) from the game. Turning it on needs a laser that
 // rests on the panel: one that sweeps across it, as in a rhythm game, does not count. A held button keeps it.
+// While a game runs the rest is longer and in one spot, only calm hands count (Playing), and hands that start to play
+// again turn the laser off.
 // Pass one combined hit for everything that takes the laser (picture, active corner, window bar, question bar), with
 // x and y in the window's plane for all of them. With the picture alone, the corners and the X cannot be reached
 // directly: the laser would have to go off the picture while it is still on.
@@ -208,21 +248,24 @@ struct Aim {
     // Radians a resting hand may shake on top of that. An angle, because the same shake covers more metres on a panel
     // that is far away: without it a window moved to 2 m or more often never got the laser. A swing is far faster.
     static constexpr float SHAKE = 0.02f;
+    static constexpr double GAME_DWELL = 0.6;
+    static constexpr float SPOT = 0.1f, SPOT_MIN = 0.05f;  // in a game the rest stays this near to where it began: radians, but at least metres
     struct Sample {
         float x = 0, y = 0;
         double t = -1;  // below 0: none
     };
-    enum Wait { NEW, FAST, SLIPPED };  // what restarted the dwell last, for the log
+    enum Wait { NEW, FAST, SLIPPED, PLAYED, LOOKS_AWAY };  // what restarted the dwell last, for the log
     bool on = false;
     Wait wait = NEW;
     float speed = 0;  // m/s, when it was FAST
     double since = -1, last = -1, last_t = -1, gone = -1;  // gone: off the panel since
     Sample ref, next;  // where the laser was: ref is SPAN old or more, as soon as there was time for that
+    Sample rest;       // where it came to rest
     float margin() const { return on ? LEAVE : ARRIVE; }
     void reset() { *this = Aim(); }  // when the window hides or locks
-    bool update(const Hit &h, bool held, double t) {
+    bool update(const Hit &h, bool held, double t, Game game = Game::NONE) {
         const double pause = t - last_t;
-        if (on ? !held && pause > LINGER : pause > GAP + 1e-6) reset();
+        if (on ? !held && (pause > LINGER || game == Game::PLAYED) : pause > GAP + 1e-6) reset();
         last_t = t;
         if (!on && !h.on && gone < 0) gone = t;
         if (!on && h.on) {
@@ -234,9 +277,11 @@ struct Aim {
             const double age = t - ref.t;
             const float moved = std::hypot(h.x - ref.x, h.y - ref.y);
             const bool calm = age < SPAN || moved <= MAX_SPEED * (float)age + SHAKE * h.dist;
+            if (game != Game::NONE && since >= 0 && std::hypot(h.x - rest.x, h.y - rest.y) > std::max(SPOT * h.dist, SPOT_MIN)) since = -1, wait = NEW;
             if (!calm) since = -1, wait = FAST, speed = moved / (float)age;
-            else if (since < 0) since = t;
-            on = calm && t - since >= DWELL;
+            else if (game == Game::PLAYED || game == Game::LOOKS_AWAY) since = -1, wait = game == Game::PLAYED ? PLAYED : LOOKS_AWAY;
+            else if (since < 0) since = t, rest = {h.x, h.y, t};
+            on = since >= 0 && t - since >= (game == Game::NONE ? DWELL : GAME_DWELL);
         }
         if (h.on || held) last = t;
         if (on && t - last > LINGER) on = false, since = -1, ref.t = -1;
@@ -435,6 +480,10 @@ struct Open {
     bool wrist() const { return in_call; }  // and wrist_seen()
     bool controls() const { return window && !locked; }  // Pin, Block input, X, corners, moving
     bool clicks() const { return window && !(locked && block); }  // the laser may come on for the picture
+    // The owner's choice: a locked window without Block input can still be clicked while a game runs, by the strict rule
+    // of Aim. With false here it would leave the controllers alone until the game ends or the Steam menu opens.
+    static constexpr bool LOCKED_IN_GAME = true;
+    bool takes_laser(bool game) const { return clicks() && (LOCKED_IN_GAME || !game || !locked); }
     void double_press() {
         if (!window) show();
         else if (pinned) locked = !locked;

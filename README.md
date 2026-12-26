@@ -48,7 +48,7 @@ With Nitro, the picker also offers **1080p (test)** at 30 fps. It has not been t
 
 Discord in its own window in the room, also while a game runs. It is off until you switch it on: in Discord's settings, Frame Cord's section **SteamVR window (beta)**, then **Restart now**.
 
-- Press down on the left D-pad twice to hide or show it. Hold grab to move it. Pull a corner to resize it.
+- Press down on the left D-pad twice to hide or show it. Hold grab to move it; with tracked hands, pinch the frame around it and hold. Pull a corner to resize it.
 - Text fields ask for Steam's keyboard, or the one you installed instead. Frame Cord's own (English or German) is used when none comes, or when you choose it. Mute and Full mute appear on your wrist during a call.
 - Before you use it in the headset, run the start test in Konsole or over SSH, with SteamVR running: `~/.local/share/frame-cord/install.sh --window-check`
 
