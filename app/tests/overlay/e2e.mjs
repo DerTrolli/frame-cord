@@ -28,7 +28,7 @@ await esbuild.build({
     bundle: true, platform: "node", format: "cjs", outfile: path.join(work, "preload.cjs"), external: ["electron", "electron/renderer"], logLevel: "silent"
 });
 await esbuild.build({
-    stdin: { contents: `import "./src/renderer/frame/overlayKeyboard"; import "./src/renderer/frame/overlayScreenKeyboard"; import "./src/renderer/frame/overlayCallBar";`, resolveDir: src, loader: "ts" },
+    stdin: { contents: `import "./src/renderer/frame/overlayKeyboard"; import "./src/renderer/frame/overlayScreenKeyboard"; import "./src/renderer/frame/overlayCallBar"; import { holdTiles } from "./src/renderer/frame/stillTile"; Object.assign(window, { holdTiles });`, resolveDir: src, loader: "ts" },
     bundle: true, platform: "browser", format: "iife", outfile: path.join(work, "renderer.js"), logLevel: "silent"
 });
 const fakeLauncher = path.join(work, "fake-launcher.sh");

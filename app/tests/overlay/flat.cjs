@@ -84,6 +84,36 @@ module.exports = async ({ cfg, test, sleep, waitFor, assert, eq, read, logs, ren
         await waitFor(() => status().visible && status().painting && status().framesSent > n, 4000, "shown: pictures again");
     });
 
+    // Every picture of a playing <video> makes Chromium hand over the whole window again, also when it is the same one.
+    await test("the streamer's own tile standing still: the window gets no picture for it, and does again when it plays", async () => {
+        const pictures = async () => { const n = () => status().framesSent + status().framesSkipped, from = n(); await sleep(1000); return n() - from; };
+        await js(`{
+            tick.style.display = "none";
+            const track = new MediaStreamTrackGenerator({ kind: "video" }), out = track.writable.getWriter();
+            const card = new Uint8Array(288 * 162 * 1.5).fill(90);
+            let t = 0;
+            window.feed = setInterval(() => out.write(new VideoFrame(card, { format: "I420", codedWidth: 288, codedHeight: 162, timestamp: t += 33333 })), 33);
+            window.ownTile = Object.assign(document.createElement("video"), { autoplay: true, muted: true, style: "position:fixed;left:500px;top:300px" });
+            ownTile.onpause = () => ownTile.play();  // as Discord's component does
+            ownTile.srcObject = new MediaStream([track]);
+            document.body.append(ownTile);
+            window.ownTrack = track; 0;
+        }`);
+        try {
+            await waitFor(() => js("ownTile.videoWidth"), 5000, "the tile plays");
+            await sleep(700);
+            assert(await pictures() >= 15, "a playing tile: many pictures");
+            await js("window.letGo = holdTiles(ownTrack); 0");
+            await waitFor(() => js("ownTile.paused"), 3000, "the tile stands still");
+            await sleep(300);
+            const still = await pictures();
+            assert(still <= 1, "none for a tile that stands still, got " + still);
+            await js("letGo()");
+            await sleep(300);
+            assert(await pictures() >= 15, "plays again");
+        } finally { await js("clearInterval(feed); ownTrack.stop(); ownTile.remove(); tick.style.display = ''; 0"); }
+    });
+
     await test("keyboard in the window: pressing a field opens it, Discord gets the upper half, SteamVR's is not asked", async () => {
         await press(100, 320);  // #inp
         await waitFor(panel, 5000, () => "page keyboard\n" + lines.slice(-10).join("\n"));
