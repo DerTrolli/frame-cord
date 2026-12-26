@@ -2,6 +2,18 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## 0.29.0 (Dec 26)
+Fixes for what the first test of 0.28.0 in the headset found, and what its recording showed. Tested here with recorded Beat Saber play and stand-ins for the headset. **Not tried on a Frame yet.**
+
+- **The SteamVR window leaves the controllers to the game you play.** Beat Saber paused or lost its vibration when a hand came near the window, also when it was locked. While a game runs the laser now comes only to calm hands: after about four seconds without a fast move, when you look at the window and point at it. It goes away as soon as you play on. The same holds for Mute and Full mute on the wrist.
+- **The stick always moves the window you hold.** Before, it did nothing while SteamVR's laser was somewhere else.
+- **Tracked hands can move the window:** point next to its edge until the thin line around it turns orange, pinch and hold.
+- **One place for all settings.** "Frame Cord Settings" has Frame Cord, Plugins, Themes and Vencord's own page. Vencord's Updater button is gone: Vencord keeps itself current without asking, and Frame Cord's update button is the only one. Cloud shows only if you already use it. (Patch 0055.)
+- **Backups on the Frame Cord page.** Save and restore the settings of Frame Cord and your plugins as one file in Downloads. Backups made with Vencord or Vesktop on a PC work too. (Patch 0055.)
+- **The first Go Live keeps the hardware encoder.** It could fall back to software when you picked the picture quickly, because the dialog's preview still held the camera. If the camera is lost all the same, the encoder starts once more. (Patch 0056.)
+- **Less work while you stream.** Your own "You are live" tile made the headset draw the whole window 30 times a second. It stands still now; viewers notice nothing. (Patch 0058.)
+- **Detailed logging** no longer gets stuck in its first look at Discord's memory, and `tools/detail-log.py` reads recordings of 0.28.0 to their end. (Patch 0054.)
+
 ## 0.28.0 (Dec 26)
 Detailed logging for tests, and the tools that read it. Everything of 0.27.1 is in it. Tested here only. **Not tried on a Frame.**
 

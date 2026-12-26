@@ -66,12 +66,13 @@ Good to know when reading:
 - The page's CPU recording counts clock time, also while the page waited for a core. `threads` has the real CPU; the reader scales to it.
 - In the main process the recording sees JavaScript only. "Idle" there means that no JavaScript ran, not that the thread did nothing.
 - A thread that began or ended within the 10 s is missing in `threads`, but its time is in `cpu`.
+- **0.28.0 only:** on Discord's real page the closer look at the JavaScript memory never ended, so the first look of a recording says "look begins" and nothing follows. Electron drops an answer of Chromium's debugger without a word when it is nested deeper than 200 levels, and Discord's calls go deeper. Since 0.29.0 the look asks for 64 levels, and every step of a look ends after 20 s at the latest. The reader ends such a look at the last file it wrote and counts the time after it again.
 - If the recorder ever hung in a read that never returns, the app would not end by itself; the launcher ends it at the next start. Only made up in a test, not seen.
 - Battery watts have no sign: `status` says whether it charges.
 
 ## What it costs
 
-Measured in the test container (x64, 4 cores), **not on the headset**:
+Measured in the test container (x64, 4 cores), **not on the headset**. In the first recording there (Dec 26) Beat Saber kept its 90 pictures a second:
 
 - The recorder: 0.1 to 0.3 % of one core.
 - Disk: about 4 to 6 MB an hour, estimated from what a run with 250 threads wrote. Each closer look adds 40 to 100 KB.

@@ -30,9 +30,10 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 | 17 | **Steam's keyboard, or the one installed instead, in the window** ([step 6](OVERLAY-WINDOW.md#step-6-steams-keyboard-in-the-window)). Asked for by the owner on Dec 24. Also the first update that the update button can show | 15 | | **In 0.27.0** (Dec 24). Tested against the mock only; to try on the headset |
 | 18 | **What the first test of 0.26.0 found:** black own view, slow and repeated Go Live dialog, unsteady laser, wrist buttons in the wrong place, quality changes that do nothing, second Frame Cord in the menu; and a loading screen for Go Live ([results](STATUS.md#0260-on-the-headset)) | 3 | The next log for what is only likely | **In 0.27.0** (Dec 24). Open: is the cursor in the floating window an arrow or only a highlight |
 | 19 | **What the first test of 0.27.0 found:** red stream, a preview nobody wants, two Frame Cords in SteamVR's bar, wrist buttons that move ([results](STATUS.md#0270-on-the-headset)) | 18 | | **In 0.27.1** (Dec 25). To confirm on the headset: colours by somebody who watches, one entry in the bar |
-| 20 | **Flame graphs: where RAM and CPU go, for every process** ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). Asked for by the owner on Dec 26 | | One recording on the headset, logged in: owner's go-ahead | Tools and page built, measured on ARM64 at the login page. The savings to build are chosen after the recording, which now comes from 21 |
-| 21 | **Detailed logging**: a switch that writes down what everything uses while the owner tests in a real call ([DETAILED-LOG](DETAILED-LOG.md)). Asked for by the owner on Dec 26 | | The owner: the [test round](DEVICE.md#test-round-for-0280) | **In 0.28.0** (Dec 26, patch 0053), tested here only. After the test: read the recording, answer to-do 11 to 16 in [PERFORMANCE](PERFORMANCE.md#ranked-to-do-list), then choose what to build |
-| 22 | **Moving the window with tracked hands**: a pinch on a frame around it. Asked for by the owner on Dec 26 | | Headset, worn, with hand tracking | Built, tested against the mock only. In Touch mode the window cannot be used before 16 |
+| 20 | **Flame graphs: where RAM and CPU go, for every process** ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). Asked for by the owner on Dec 26 | | One recording on the headset, logged in: owner's go-ahead | **Recorded on Dec 26** through 21 ([numbers](PERFORMANCE.md#on-the-headset-first-recording-dec-26)). The window that was drawn 30 times a second is fixed in 0.29.0; the other savings are in the [to-do list](PERFORMANCE.md#ranked-to-do-list) |
+| 21 | **Detailed logging**: a switch that writes down what everything uses while the owner tests in a real call ([DETAILED-LOG](DETAILED-LOG.md)). Asked for by the owner on Dec 26 | | | **In 0.28.0** (Dec 26, patch 0053). Used the same day: it named the cause of nearly everything the owner reported. One look hung, fixed in 0.29.0 (patch 0054) |
+| 22 | **Moving the window with tracked hands**: a pinch on a frame around it. Asked for by the owner on Dec 26 | | Headset, worn, with hand tracking | **In 0.29.0**, tested against the mock only. In Touch mode the window cannot be used before 16 |
+| 23 | **What the first test of 0.28.0 found:** the window takes the controllers from a game, the stick does not always move it, two updaters in the settings, the first Go Live in software, 30 pictures a second for nothing ([results](STATUS.md#0280-on-the-headset)) | 21 | The owner: the [test round](DEVICE.md#test-round-for-0290) | **In 0.29.0** (patches 0054 to 0058). To confirm on the headset |
 | 16 | Touch and Gaze select know the window and leave a locked one alone ([step 3](OVERLAY-WINDOW.md#step-3-touch-and-gaze-select-in-frame-hand-tests)) | 12 | The hand-tracking project | To do |
 | 12 | Window on the headset (steps 9 and 10 of the test round), then default | 11 | Headset, worn | |
 | 13 | Own capture helper `fc-stream` | 6 | Owner, after the trial's numbers | Only if the trial shows a clear gain |
@@ -43,7 +44,7 @@ Within the owner's projects, hand tracking comes first and Frame Cord after it.
 
 The owner decided on Dec 24: everything in one update, tested on the headset afterwards. PR 4, 8 and 9 were merged into PR 10, Vesktop 1.7.3 added, and that reached `main` as one merge, so `main` never held a half of it.
 
-- **Patch numbers:** `main` has 0001 to 0033 and 0035 to 0043. The next one is 0044.
+- **Patch numbers:** 0001 to 0058 are used, without 0034. The next one is 0059.
 - **Easy to take back:** the 480p limit on battery (commit `3698f1b` took it out).
 - If the picture or the colours are wrong on the headset: take 0036 or 0037 out and release a fix. On one headset `install.sh --rollback` goes back to the version before.
 
@@ -70,6 +71,7 @@ The owner decided on Dec 24: everything in one update, tested on the headset aft
 | 10 | Holding the window with a controller and pushing the hand away moves it 3 times as far as the hand, besides the stick. The owner decided on the stick only; the push is from us (found Dec 24) | Ask whether it bothers. For tracked hands it has to stay, they have no stick |
 | 11 | The window took the laser, and with it the controllers from the game, also when it is outside the view (found Dec 24, from the code) | **Done for games on Dec 26:** only calm hands, and only while the head looks there ([rule](OVERLAY-WINDOW.md#a-game-that-is-being-played)). Without a game it is as before |
 | 12 | May a locked window without Block input be clicked while a game runs? | Yes, by the strict rule, as decided on Dec 23. Never would be one constant (`LOCKED_IN_GAME`); then locking would be enough to be safe in every game, and Block input would only matter without one |
+| 13 | Vencord's Cloud page (keeps plugin settings on Vencord's server) | Hidden, unless it was already in use. Vencord's own page stays, last in the section, because its options are nowhere else |
 
 ## Speed and load: research results
 
@@ -101,9 +103,9 @@ Checked Dec 23 by reading the sources and running what runs without a headset. T
 | Assumption | Decides | Verdict |
 | --- | --- | --- |
 | 480p is garbled today, padding fixes it and does not break 720p | PR 9 | **Very likely, only testable on the headset** (session A). The driver and ffmpeg sources agree with it, and the hand-recording work saw the same fault and the same cure at a width of 1056 |
-| The stream's colours are right | A new patch | **Refuted** by running the filter here. That the headset shows it too: session A |
+| The stream's colours are right | A new patch | **Refuted** up to 0.27.0. Since 0.27.1 the GPU has to prove its colours on the device; on Dec 26 (0.28.0) it did. A viewer has not said so yet |
 | framecorder's capture path is clearly cheaper than camera plus ffmpeg | Whether to build our own capture helper | **Only testable on the headset** (session A). Its 5 to 7 % is for another source, with sound |
-| Where the renderer's cost is today | What to slim | **Only testable on the headset**, worn, with PR 9's usage log |
+| Where the renderer's cost is today | What to slim | **Measured on Dec 26** ([table](PERFORMANCE.md#on-the-headset-first-recording-dec-26)) |
 | An overlay can read the D-pad and grab button during a game | The window's controls | **Web socket: confirmed in Frametop's code**, which relies on it in games. SteamVR actions: sources disagree. Both: session B |
 | The laser can be aimed from the `pose/tip` action during a game | Using the window in a game | **Only testable on the headset** (session B). With controllers there is a second way (the model's tip), with tracked hands there is none |
 | SteamVR's laser works on our window in a game, and the game gets its controllers back | The whole window | **Confirmed in two other projects' code**, not by us. Session B |

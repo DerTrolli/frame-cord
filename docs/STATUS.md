@@ -4,23 +4,23 @@ Checked Dec 26, 2026 against the code and the pull requests. The older dated log
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.27.0 on Dec 24** ([results](#0270-on-the-headset)): the update button works, but Go Live was **black, white and red**, there were still two Frame Cords in SteamVR's bar, and the wrist buttons could be moved by accident. **0.27.1 fixes these three, 0.28.0 adds detailed logging for the next test. Neither has been tried on a headset yet** (one [test round](DEVICE.md#test-round-for-0280) for both). Tested with stand-ins only. **Still open: does a viewer see the right colours?** After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.28.0 on Dec 26, with detailed logging on** ([results](#0280-on-the-headset)): the window took the controllers from Beat Saber, the stick did not always move it, tracked hands had no gesture for it, and Vencord's own updater and backups were still in the settings. The recording added three faults nobody had seen: the first Go Live fell back to software, the window was drawn 30 times a second for nothing, and one of the closer looks never ended. **0.29.0 fixes all of them. It has not been tried on a headset yet** ([test round](DEVICE.md#test-round-for-0290)). **Still open: does a viewer see the right colours?** The headset's own check says yes, no person has. After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
 
 ## Releases and what is installed
 
 | Item | State |
 | --- | --- |
 | Newest version | [`app-v0.28.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.28.0) (Dec 26), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.27.1](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
-| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 52 patches (51 in 0.27.1). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
-| On the owner's headset | **0.27.0** (Dec 24, through the update notice and Restart now). |
+| Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 57 patches (52 in 0.28.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
+| On the owner's headset | **0.28.0** (Dec 26, from the recording). |
 
 ## Pull requests
 
-**Nothing waits for a decision.** What the test round for 0.28.0 finds goes into the next pull request.
+**[PR 17](https://github.com/DerTrolli/frame-cord/pull/17) is 0.29.0**, everything from the test of 0.28.0 in one update. It waits for the owner's go-ahead. Two choices in it are the owner's to change ([12 and 13 in the list](ROADMAP.md#open-choices-for-the-owner)).
 
-0.28.0 is [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), merged on Dec 26 with the owner's go-ahead:
+0.28.0 is [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), merged on Dec 26:
 
-- **Detailed logging** ([what it writes](DETAILED-LOG.md)), a switch in the settings, off by default. The owner asked for it to test in a real call and have everything written down. Patch 0053, two small additions to the SteamVR helper, `tools/detail-log.py`. Tested in the real Electron with a made-up Discord page and against the mock of SteamVR. **Never run on a headset:** which of the headset's sensors and driver figures come out is not known.
+- **Detailed logging** ([what it writes](DETAILED-LOG.md)), a switch in the settings, off by default. The owner asked for it to test in a real call and have everything written down. Patch 0053, two small additions to the SteamVR helper, `tools/detail-log.py`. It ran on the headset on Dec 26 and wrote everything it should but one memory look ([results](#0280-on-the-headset)).
 - Tools that show where RAM and CPU go for every process, and what was found ([PERFORMANCE](PERFORMANCE.md#flame-graphs-where-ram-and-cpu-go)). Measured on ARM64 at Discord's login page. The recording on the headset now comes from detailed logging.
 
 0.27.1 is one pull request, 0.27.0 is [PR 14](https://github.com/DerTrolli/frame-cord/pull/14), 0.26.0 is one pull request as well. Before them, everything went into frame.25 through [PR 10](https://github.com/DerTrolli/frame-cord/pull/10), one merge that contains [PR 4](https://github.com/DerTrolli/frame-cord/pull/4) (installer, launcher, welcome screen), [PR 8](https://github.com/DerTrolli/frame-cord/pull/8) (window rules) and [PR 9](https://github.com/DerTrolli/frame-cord/pull/9) (Go Live quality and colours). The work of PR 1, 2 and 3 came in with PR 4. [PR 6](https://github.com/DerTrolli/frame-cord/pull/6) is an old status table, replaced by this file. It can be closed.
@@ -95,16 +95,39 @@ What was found, and what 0.27.1 does about it:
 - **Two entries: likely** the helper's tab again. The app left it out only when it could tell that Steam had started it. After Restart now from 0.26.0 it could not, because the older launcher had not passed that on. 0.26.0 always had the tab and showed exactly two entries, so without it one should be left. Now there is never a tab while there is a flat window (patch 0051). The log of the run with two entries would prove it (`menu tab: on`). If it says `off`, the second entry has another cause and 0.27.1 does not remove it.
 - **Wrist buttons: fixed to the hand.** Nothing moves them. A place saved by 0.27.0 is ignored. Of the same kind, found in the code: until the grab button had been used once, holding the trigger near the window's edge carried the window away. Gone too.
 
-### 0.28.0 on the headset: the window during a game
+### 0.28.0 on the headset
 
-What the owner reported on Dec 26, playing Beat Saber.
+What the owner reported on Dec 26, and what the recording of the same test says (two recordings, 4.6 and 3.4 minutes, the first with Beat Saber and Go Live). Nobody else was in the call.
 
-| What | Result | Cause |
+| What the owner saw | What it was | How sure |
 | --- | --- | --- |
-| Window open | The game pauses when a hand comes near the window and the corner mark appears | **From the code:** the mark only shows while our laser is on, and that takes the controllers from the game. 0.15 s of rest was enough for it. That the game pauses because of it is likely |
-| Window pinned, then locked, maybe with Block input | The game pauses now and then, and hits do not vibrate while the hand points at the window. No laser to be seen | **Likely:** the same laser, and SteamVR's own, because our panels took the mouse all the time. With Block input on neither explains it: **not known** |
+| **Beat Saber pauses** when a hand comes near the open window and its corner marks appear | Our laser. While Beat Saber ran it came on by itself three times, for 0.6, 0.9 and 2.5 s; 0.15 s of rest was enough for it. While it is on, the game has no controllers | The laser: measured. That the game pauses because of it: very likely |
+| **It pauses now and then with the window pinned and locked**, and hits do not vibrate while a hand points at the window | The same laser, twice for 0.5 s. The window was locked **without** Block input, which let the laser through. Block input was on for one second in the whole test. Besides that, our panels took SteamVR's own laser all the time | The two times: measured. The missing vibration: from the code and SteamVR's own header, not measured |
+| **The stick does not always move the held window** | It only arrived while SteamVR's one laser was on our window and came from that hand. In at least 4 of the 7 longer grabs it was not | Measured, except which of the causes it was each time |
+| **No gesture to move the window with tracked hands** | A fist was meant to do it, but nothing said so | Certain |
+| **Vencord's Updater, Backup & Restore, Cloud** in the settings although everything is Frame Cord | Vencord puts them there | Certain |
+| Resizing "works great" | In the second recording 4 of 5 resizes ended because the release got lost, not because it was seen. It works, but only through that safety net | Measured |
 
-Changed after 0.28.0, tested with recorded play and against the mock, **not tried on a headset**: hands that play never get the laser, and without it nothing of ours takes the mouse ([rule and numbers](OVERLAY-WINDOW.md#a-game-that-is-being-played)). The recording can tell more: a pause or a hit without vibration while no `laser on` line is open, or while the last `window:` line says `locked, input blocked`, is not our laser.
+What only the recording showed:
+
+| What | Cause |
+| --- | --- |
+| **The first Go Live fell back to software** after 2 pictures. The page then used about 75 % of a core for it. The second one ran on the hardware encoder at 1080p, 4202 pictures without a stop | The dialog's preview gave the camera back while ffmpeg was already reading it. On this driver that ends every other reader ([why](ARCHITECTURE.md#hardware-encoder-path)) |
+| **The window was drawn 30 times a second** with nothing moving on it: 103 % of a core for all of Frame Cord with the window shown, 77 % hidden | The still card in the streamer's own tile was played as a video ([details](PERFORMANCE.md#what-was-found-on-the-way)) |
+| **The closer look at the JavaScript memory never ended**, and our reader threw away everything after it | Electron silently drops an answer that is nested too deeply, and Discord's page has such deep calls |
+| **The camera sends `RGB3` (24 bit), and the colour check on the GPU came back right** in 182 ms | The very format that made the stream red up to 0.27.0. With 0.28.0 the GPU gives the right colours back on the device. That a viewer sees them is still for a person to say |
+| **No tab in SteamVR's menu** (`menu tab: off, started from Steam`) | As planned for one Frame Cord in the bar. Whether the owner saw one or two was not said |
+| Beat Saber: 90 pictures a second, about 15 dropped in the 2.4 minutes it ran | Beside the call, the stream and the window |
+
+What 0.29.0 does about it. **Tested here with recorded Beat Saber play, stand-ins and the mock of SteamVR, not tried on a headset:**
+
+- **While a game runs**, hands that play never get our laser. It comes to calm hands only: four seconds without a fast move, then the hand rests on the window for 0.6 s and the wearer looks at it. It goes off at once when the hands move fast again. Without the laser none of our panels takes the mouse at all. 14 public recordings of Beat Saber, each played through with window and laser in 540 different positions: the old rule switched it on 7347 times, the new one 27 times ([rule and numbers](OVERLAY-WINDOW.md#a-game-that-is-being-played)).
+- **The stick** comes from the hand that holds the window, wherever SteamVR's laser is. The log says after each move what the stick did.
+- **Tracked hands** get a thin frame around the window. A pinch on it moves the window.
+- **One section, "Frame Cord Settings"**: our page, Plugins, Themes and last Vencord's own page. No Updater: Vencord still updates itself once per start, without a word. Backup and restore are on our page.
+- **Go Live** waits until the preview has let go of the camera, and an encoder that loses it all the same gets one fresh try before the stream goes to software.
+- **The streamer's own tile stands still** while the stream runs in hardware. Measured here: 30 pictures of the window a second before, none after.
+- **Detailed logging:** no look can hang any more, and the reader reads recordings of 0.28.0 to their end.
 
 ### frame.25 on the headset
 
@@ -126,7 +149,7 @@ The owner's wishes from it: 30 fps for everybody (a stored 60 stays today), reso
 | --- | --- | --- |
 | Voice call, mic, speakers | Tested (Dec 13, frame.25 on Dec 24) | |
 | Discord camera (headset view) | Tested (Dec 13) | Colours correct. |
-| Go Live, hardware encode, 720p30 | Used (Dec 14 and Dec 24). **Colours wrong up to 0.27.0** | A full Beat Saber song on frame.6. On 0.27.0 with somebody in the call: only black, white and red ([details](#0270-on-the-headset)). Fixed in 0.27.1, **to confirm on the headset**. |
+| Go Live, hardware encode, 720p30 | Used (Dec 14 and Dec 24). **Colours wrong up to 0.27.0** | A full Beat Saber song on frame.6. On 0.27.0 with somebody in the call: only black, white and red ([details](#0270-on-the-headset)). Fixed in 0.27.1; on 0.28.0 the device's own colour check was right, **a viewer has yet to confirm it**. |
 | Go Live at 480p, at 60 fps and at 1080p30 | 1080p30 "seems to be smooth" (Dec 24, 0.27.0). 480p gave a picture. 60 fps: **no recorded test** | 1080p is offered to Nitro accounts as a test. |
 | Taking the headset off while streaming | **Not verified** | The stream waits for the camera and gets a fresh encoder (0.26.0). Seen only with a stand-in camera. |
 | Game audio in Go Live | Partly | The app's audio source can be picked; a game-only source was not listed in one test. |
@@ -156,7 +179,7 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 4. **Started from Steam, Go Live never got the hardware encoder.** Steam passes its own `LD_LIBRARY_PATH` (`~/.local/share/Steam/steamrtarm64`) to the launcher and everything after it. The system's ffmpeg then loads Steam's smaller `libavformat.so.62` and dies with `undefined symbol: avpriv_mpegts_parse_close`. Found on Dec 24 on SteamOS 0.5.12 and reproduced by hand there; with a clean environment ffmpeg works, so SteamOS is fine. Fixed twice: launcher v7 drops `LD_LIBRARY_PATH` and `LD_PRELOAD` (reaches installed headsets by itself), and the app starts ffmpeg without them (patch 0039, in 0.26.0). **To confirm on the headset**, started from Steam.
    **It also stayed hidden:** Go Live fell back to software encoding and said so only in `app.log`. From 0.26.0 it says so on screen. And up to frame.25, when ffmpeg stopped giving pictures in the middle of a stream, viewers kept a frozen picture; 0.26.0 restarts it.
 5. A GPU that gives no picture in the colour check is asked again at every Go Live (up to 3 s). One that passes the check and then gives none in the stream still costs 6 s each time, as up to 0.27.0. The installer's self-update comes from `main` without a checksum.
-6. **The renderer's current cost is unknown.** The often quoted 53 % of a core was measured on frame.6; frame.7 then shrank what it processes, and nobody has measured since.
+6. **The renderer's cost, measured on Dec 26 (0.28.0):** about 39 % of a core in a call with a hardware stream and the window shown, 626 MB of RAM ([table](PERFORMANCE.md#on-the-headset-first-recording-dec-26)). The often quoted 53 % was frame.6.
 7. **Release integrity:** the `.sha256` comes from the same release as the tarball, so it catches damage, not tampering.
 8. A start on Dec 20 failed five times with "Missing X server or $DISPLAY" and could not be reproduced; frame.24 logs the start environment so a repeat can be diagnosed.
 9. The bump pull requests that CI opens get no checks of their own (GitHub does not start workflows for them); run `app/build.sh --check` on the branch.
@@ -164,8 +187,8 @@ Found by reading code or from device runs; "not verified" means nobody has repro
 11. Frame Cord is a modified Discord client. That is against Discord's Terms of Service; no bans for Vesktop were found on Dec 13.
 12. **Up to 0.26.0, changing the quality of a running hardware stream does nothing** (from the code; the log of Dec 24 fits). 0.27.0 restarts the encoder. The owner changed the quality on 0.27.0, but it was not reported whether during a stream. To confirm.
 13. 1080p30: an unpadded 1080p hung ffmpeg on Dec 14. The padded one streamed on 0.27.0 (Dec 24, the owner: "smooth"). If it gives no picture on another headset, the stream starts at 720p after 10 s and says so.
-14. The SteamVR window: 0.26.0 had a laser that comes and goes and wrist buttons at the thumb ([details](#0260-on-the-headset)); 0.27.0 put the buttons in the right place, its laser was not reported on. The second Frame Cord in the bar was still there in 0.27.0, 0.27.1 should end it. In 0.28.0 the window took the controllers from Beat Saber ([details](#0280-on-the-headset-the-window-during-a-game)), changed since. Whether the laser gives the controllers back to a game, also after a crash of the helper, is tested against a mock only. Hence off by default and the start check.
+14. The SteamVR window: 0.26.0 had a laser that comes and goes and wrist buttons at the thumb ([details](#0260-on-the-headset)); 0.27.0 put the buttons in the right place, its laser was not reported on. The second Frame Cord in the bar was still there in 0.27.0, 0.27.1 should end it. In 0.28.0 the window took the controllers from Beat Saber ([details](#0280-on-the-headset)), changed in 0.29.0. Whether the laser gives the controllers back to a game, also after a crash of the helper, is tested against a mock only. Hence off by default and the start check.
 15. The keyboard of the tab in the SteamVR menu may type nothing up to 0.26.0 (from the comments in `openvr.h`, [details](ARCHITECTURE.md#phase-2-keyboard-call-bar-restart-same-opt-in)). Changed in 0.27.0, to confirm on the headset.
-16. **One settings section instead of Vencord's.** Up to 0.28.0 Discord's settings had a section "Vencord Settings" with Vencord's own Updater (which tells people to install Vesktop), Cloud and Backup & Restore, and Frame Cord last. The owner asked for one place on Dec 26. Changed in the version after 0.28.0 ([how](ARCHITECTURE.md#frame-cords-own-screens)), tested with Vencord's real files and a stand-in for Discord. **Not seen in the real Discord or on the headset.**
+16. **One settings section instead of Vencord's.** Up to 0.28.0 Discord's settings had a section "Vencord Settings" with Vencord's own Updater (which tells people to install Vesktop), Cloud and Backup & Restore, and Frame Cord last. The owner asked for one place on Dec 26. Changed in 0.29.0 ([how](ARCHITECTURE.md#frame-cords-own-screens)), tested with Vencord's real files and a stand-in for Discord. **Not seen in the real Discord or on the headset.**
 17. Vencord updates itself only after Discord has loaded and logged in, from its own code in the page. If Discord changes so much that Vencord no longer gets there, a fixed Vencord does not arrive by itself; `~/.local/bin/frame-cord --repair` loads it again. From the code, never seen.
 18. "Relaunch Discord" on Vencord's page and the restart that Vencord offers after a plugin was switched do not go through our launcher (`src/main/utils/relaunch.ts`). The launcher sees a normal exit and ends, so a later crash is not caught. From the code, not tried on the headset. Our own Restart buttons go through the launcher.

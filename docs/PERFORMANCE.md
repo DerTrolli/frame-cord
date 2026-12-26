@@ -222,6 +222,30 @@ ssh frame 'python3 -I /tmp/cost-map.py record --scene "logged in, idle" -o /tmp/
 - Graphics memory is listed on its own. On the Frame's driver it is not part of PSS (from the kernel source).
 - Never take a heap snapshot (`.heapsnapshot`): it holds messages and the login.
 
+### On the headset, first recording (Dec 26)
+
+0.28.0, logged in, [detailed logging](DETAILED-LOG.md) on, the owner in a call without anybody else. CPU is percent of **one** core of eight, RAM is PSS. Averages without 20 s after each change and without the closer looks; the times say how much is left, so read the short ones as a hint.
+
+| | Window shown, no call | Call, window shown | Call, 720p stream **in software** | Call, 1080p30 in hardware, window shown, Beat Saber running |
+| --- | --- | --- | --- | --- |
+| Length | 1.8 min | 0.2 min | 0.1 min | 1.8 min |
+| Discord's page | 17 % | 33 % | 90 % | 39 % |
+| Main process | 7 % | 7 % | 5 % | 20 % |
+| GPU process | 6 % | 4 % | 16 % | 13 % |
+| SteamVR's camera feed | | | 12 % | 18 % |
+| ffmpeg, Go Live | | | | 9 % |
+| Capture of the camera in Chromium | | | 8 % | 1 % |
+| Sound | 0 % | 5 % | 5 % | 6 % |
+| SteamVR helper | 1 % | 1 % | 0 % | 3 % |
+| **All of Frame Cord** | **33 %** | **50 %** | **136 %** | **108 %** |
+| RAM | 871 MB | 1010 MB | | 1337 MB |
+
+- RAM with the stream: page 626 MB, ffmpeg 190, main process 188, GPU process 139, camera feed 59, the rest 134. The JavaScript of the page holds 130 to 160 MB of it.
+- **With the window hidden** the same stream took 78 % instead of 105 % in all (10 s and 48 s in the middle of the same game): the main process 3 instead of 21 %, the GPU process 10 instead of 13 %, the helper 0.5 instead of 2.6 %. That was the still card in the own tile ([below](#what-was-found-on-the-way)), gone since 0.29.0. The new figure is **not measured** on the headset.
+- The game: 90 pictures a second in the 2.4 minutes it ran, 17 dropped, 989 of 13072 shown twice by SteamVR (reprojected).
+- The headset: hottest sensor 96 °C on average with the game, 19 W from the battery, 2.9 GB of RAM still free.
+- Not in it: a long quiet time, a call with somebody, Krisp off, the page out of sight. The memory look at the JavaScript hung (fixed in 0.29.0), so which script holds the memory is not known yet.
+
 ### Result on ARM64, Discord's login page (Dec 26)
 
 | Process | RAM idle | of it Linux could throw out | CPU idle | RAM right after loading | CPU while loading (15 s) |
@@ -392,9 +416,9 @@ Ranked by expected benefit against effort and risk.
 | 9 | Fewer keyframes, on request | Better picture at the same bitrate | With ffmpeg if the device has the control, else with 5 | After step 1 |
 | 10 | Memory switches | Small: 13 MB for the network service, next to nothing for the others (measured on ARM64) | Tiny | Owner's choice |
 | 10a | **Pack the text of the scripts, let go of used script files** ([what was found](#what-was-found-on-the-way)) | 39 MB less RAM at the login page | Small: one switch in `main.ts`, one line after the start. A pause of some ms when a packed script is needed | Best saving so far. Owner's choice, then a check logged in |
-| 11 | **Flame graphs on the headset**, logged in: idle, in a call, with Go Live. With [detailed logging](DETAILED-LOG.md), no open port; `cost-map.py` ([how](#on-the-headset)) only if that leaves a question open | Decides 12 to 16 | Small | Next: the [test round for 0.28.0](DEVICE.md#test-round-for-0280) |
-| 12 | The still card in the own tile is not played as a video | CPU in every stream with the window in view | Small, low: `stillTile.ts`, no patch of Discord's code | Built, headset check open |
-| 13 | Floating window: compare rows, send only what changed. Compare with what is in the **same** slot, there are two | CPU while the window is open | Small, low | After 11, or right away |
+| 11 | **Flame graphs on the headset**, logged in: idle, in a call, with Go Live. With [detailed logging](DETAILED-LOG.md), no open port; `cost-map.py` ([how](#on-the-headset)) only if that leaves a question open | Decides 12 to 16 | Small | **First recording done** ([numbers](#on-the-headset-first-recording-dec-26)), more with the [test round for 0.29.0](DEVICE.md#test-round-for-0290) |
+| 12 | The still card in the own tile is not played as a video | CPU in every stream with the window in view | Small, low: `stillTile.ts`, no patch of Discord's code | **In 0.29.0** (patch 0058), headset check open |
+| 13 | Floating window: compare rows, send only what changed. Compare with what is in the **same** slot, there are two | Little, since 12: Electron's own two copies of each picture stay. Tried here: one changing line of text costs 0.12 instead of 3.9 MB per picture, the helper 0.9 instead of 4.1 % of a core, the main process about the same | Small, low. The helper's partial upload has never been seen on the Frame's GPU | Built and tested on Dec 26, left out of 0.29.0 |
 | 14 | Tell Discord when nobody sees it (visibility only, never focus), and stop drawing while hidden | CPU in calls with video, and RAM | Medium: must come back at once | After 11 |
 | 15 | Krisp off or lighter, also while muted | CPU in every call | Small, but friends may hear more noise | Try by hand first: change it in Discord's voice settings, then join the call again |
 | 16 | Small clean-ups: lean list, badge counting, statistics in calls without video, PSS instead of RSS in the log | Next to nothing | Small, low | Together with other work |
