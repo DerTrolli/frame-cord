@@ -121,11 +121,11 @@ What only the recording showed:
 
 What 0.29.0 does about it. **Tested here with recorded Beat Saber play, stand-ins and the mock of SteamVR, not tried on a headset:**
 
-- **While a game runs**, hands that play never get our laser. It comes to calm hands only: four seconds without a fast move, then the hand rests on the window for 0.6 s and the wearer looks at it. It goes off at once when the hands move fast again. Without the laser none of our panels takes the mouse at all. 14 public recordings of Beat Saber, each played through with window and laser in 540 different positions: the old rule switched it on 7347 times, the new one 27 times ([rule and numbers](OVERLAY-WINDOW.md#a-game-that-is-being-played)).
+- **While a game runs**, hands that play never get our laser. It comes to calm hands only: four seconds without a fast move, then the hand rests on the window for 0.6 s and the wearer looks at it. It goes off at once when the hands move fast again, when a game starts and when the Steam menu closes over a game. Without the laser none of our panels takes the mouse at all. 14 public recordings of Beat Saber, each played through with window and laser in 540 different positions: the old rule switched it on 7347 times, the new one 27 times ([rule and numbers](OVERLAY-WINDOW.md#a-game-that-is-being-played)).
 - **The stick** comes from the hand that holds the window, wherever SteamVR's laser is. The log says after each move what the stick did.
 - **Tracked hands** get a thin frame around the window. A pinch on it moves the window.
 - **One section, "Frame Cord Settings"**: our page, Plugins, Themes and last Vencord's own page. No Updater: Vencord still updates itself once per start, without a word. Backup and restore are on our page.
-- **Go Live** waits until the preview has let go of the camera, and an encoder that loses it all the same gets one fresh try before the stream goes to software.
+- **Go Live** waits until the preview has let go of the camera, and an encoder that loses it all the same is started afresh. Only one that loses it again within 4 s leaves the stream to software.
 - **The streamer's own tile stands still** while the stream runs in hardware. Measured here: 30 pictures of the window a second before, none after.
 - **Detailed logging:** no look can hang any more, and the reader reads recordings of 0.28.0 to their end.
 
@@ -162,7 +162,7 @@ The owner's wishes from it: 30 fps for everybody (a stored 60 stays today), reso
 | Lite profile on battery | Unplugged behaviour not verified | Battery detection reads sysfs. |
 | Rollback (`install.sh --rollback`) | Not verified on the device | Covered by installer tests. |
 | Welcome screen, installer with `--check`, `--version`, `--yes` | **Not seen on the headset** | Built and tested offline. [What to check](TESTING.md#what-only-the-device-can-check). |
-| SteamVR window and wrist buttons | **Used (Dec 24, 0.26.0 and 0.27.0), with faults** | Off until switched on in the settings. [Results](#0270-on-the-headset). During a game: not reported. |
+| SteamVR window and wrist buttons | **Used (Dec 24 and 26, 0.26.0 to 0.28.0), with faults** | Off until switched on in the settings. [Results](#0270-on-the-headset). During a game it took the controllers (0.28.0, [details](#0280-on-the-headset)), changed in 0.29.0. |
 | Moving that window with tracked hands | **The owner found no gesture for it** (Dec 26, 0.28.0) | A fist was meant to do it, but nothing said so. Now a pinch on a frame around the window does it too ([how](OVERLAY-WINDOW.md#2-what-it-should-look-like)). Tested against the mock only. |
 | Fist-to-face mute, controller menu | Not built | `fc-input-probe` ships to decide the design. |
 | Quit fix of frame.24 | Not tried on the device | |

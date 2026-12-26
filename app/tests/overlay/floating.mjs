@@ -880,6 +880,13 @@ test("watchdog: the loop hangs with the laser on: it goes off within a second, a
         h.event("hang 30000"); h.event("stall 30000");
         eq((await Promise.race([h.exited, sleep(8000).then(() => "timeout")])), { code: 8, sig: null }, "SteamVR does not answer at all: the process ends");
     } finally { await h.close(); }
+    const m = await world();
+    try {
+        await m.clickBar(PIN); await m.look("open, pinned");
+        await m.clickBar(BLOCK); await m.look("open, pinned, will block input");
+        m.event("hangmouse 30000"); m.show();
+        eq((await Promise.race([m.exited, sleep(8000).then(() => "timeout")])), { code: 8, sig: null }, "nor when the window takes no mouse any more");
+    } finally { await m.close(); }
 });
 
 test("SteamVR moves its room: the window stays where it is in the real room", async () => {
@@ -1042,7 +1049,33 @@ test("a pinch on the frame whose release gets lost: the web socket ends it, or t
         n.event("hand right lost");
         await waitFor(() => /let go after \d+\.\d s: the hand was lost/.test(n.out), 2500, "hand lost\n" + n.out);
         await n.lit(false);
+        // the other way out: a controller in that hand, which has no fingers to open
+        n.event("hand right back"); await sleep(100);
+        await take(n);
+        n.event("type right frame_controller"); n.event("hand right back");
+        await waitFor(() => (n.out.match(/let go after \d+\.\d s: the hand was lost/g) ?? []).length === 2, 1000, "a controller\n" + n.out);
+        await free(n, "a controller");
     } finally { await n.close(); }
+});
+
+test("tracked hands: a window pulled close, where it turns away from the laser, stays held until the fingers open", async () => {
+    const s = await world({ before: ["model 0", "silent 1", "type right hand_of_tomorrow"] });
+    try {
+        const from = s.hands.right = [0.2, 1.3, -0.45], to = s.at(WIN, -0.54, 0);
+        await sleep(100);
+        s.aim("right", to); await s.lit(); await sleep(200);
+        s.event("trigger right 1"); await sleep(300);
+        for (let i = 1; i <= 50; i++) {  // 25 cm along the laser
+            const back = 0.25 * i / 50 / Math.hypot(...to.map((v, k) => v - from[k]));
+            s.event("hand right " + [from, to].flatMap(p => p.map((v, k) => v - (to[k] - from[k]) * back)).join(" ")); await sleep(14);
+        }
+        await sleep(1800);
+        const p = s.pose(WIN).p;
+        assert(Math.hypot(p[0], p[1] - 1.6, p[2]) < 0.6, "close: " + p);
+        assert(s.on() && !/let go/.test(s.out), "held\n" + s.out);
+        s.event("trigger right 0");
+        await waitFor(() => /let go after \d+\.\d s: the trigger was let go/.test(s.out), 1000, "let go\n" + s.out);
+    } finally { await s.close(); }
 });
 
 test("settings: size, distance and the button come from the file; another button works", async () => {
@@ -1710,7 +1743,7 @@ test("--no-tab with the window closed at the start: it has a picture and shows w
 
 // ---- while a game runs: it keeps the controllers for as long as it is played --------------------------------------
 
-const OURS = [WIN, WBAR, CORNER, CHIP];
+const OURS = [WIN, WBAR, CORNER, CHIP, FRAME];
 /** Which of our overlays take the mouse, as SteamVR was told last. */
 const takers = s => OURS.filter(h => [...s.mocklog().matchAll(new RegExp(`^SetOverlayInputMethod handle=${h} method=(\\d)$`, "gm"))].at(-1)[1] === "1");
 /** The same all the time from a place in the log on: whether one was shown and took the mouse with no laser of ours on. */
@@ -1732,7 +1765,7 @@ const exposed = (s, from) => {
 const game = async (s, on) => {
     s.event("scene " + (on ? 1234 : 0));
     await waitFor(() => s.out.includes("game: running") && [...s.out.matchAll(/game: (\w+)$/gm)].at(-1)[1] === (on ? "running" : "none"), 2000, "game " + on + "\n" + s.out);
-    await waitFor(() => takers(s).length === (on ? 0 : 4), 1000, "the mouse, game " + on);
+    await waitFor(() => takers(s).length === (on ? 0 : OURS.length), 1000, "the mouse, game " + on);
 };
 /** Both sabres (or one) up and down, about 900 degrees per second in the middle of a swing. */
 const swing = async (s, ms, hands = ["left", "right"]) => {
@@ -1767,6 +1800,7 @@ test("a game that is played keeps the controllers: no laser for sabres that swin
         await reach(s, "right", s.at(WIN, 0.52, 0.33));
         await sleep(1000);
         eq(s.laser(), [], "a corner alone");
+        await waitFor(() => /no laser: the right hand points at the window, but during a game only the picture turns it on/.test(s.out), 2500, "the log says why\n" + s.out);
         await reach(s, "right", s.at(WIN, 0.1, 0.05), s.at(WIN, 0.52, 0.33));
         await s.lit();
         eq(takers(s), OURS, "takes the mouse with the laser on");
@@ -1828,6 +1862,29 @@ test("a game and the Steam menu, and a locked window: with the menu open it is u
         await reach(s, "right", s.at(WIN, 0, 0)); await sleep(1200);
         s.event("shown"); await sleep(400);
         eq([s.laser().length, takers(s).includes(WIN)], [n, false], "Block input: nothing, also with the menu open");
+    } finally { await s.close(); }
+});
+
+test("a laser from before the game started, or from the open Steam menu, does not stay in the game; what is held stays held", async () => {
+    const s = await world();
+    try {
+        const lost = n => waitFor(() => (s.out.match(/laser off after \d+\.\d s: a game got the controllers back/g) ?? []).length === n, 1000, "off " + n + "\n" + s.out);
+        s.point("right", 0, 0); await s.lit(); await sleep(4300);
+        s.event("head 0 1.6 0 90"); await sleep(100);
+        s.event("scene 1234"); await lost(1);
+        await sleep(1500);
+        assert(!s.on() && !takers(s).length, "it stays with the game while the head looks away\n" + s.out);
+        s.event("shown"); await s.lit();
+        s.event("hidden"); await lost(2);
+        await sleep(1500);
+        assert(!s.on() && !takers(s).length, "the same after the menu\n" + s.out);
+        s.event("head 0 1.6 0"); await s.lit();  // looked at: the strict rule
+        s.event("shown"); await sleep(300);
+        s.event("btn right grab 1"); await sleep(300);
+        const n = s.laser().length;
+        s.event("hidden"); await sleep(900);
+        assert(s.laser().length === n && !/let go/.test(s.out), "held through the end of the menu\n" + s.out);
+        s.event("btn right grab 0");
     } finally { await s.close(); }
 });
 

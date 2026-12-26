@@ -51,13 +51,13 @@ public:
     void game(bool on) {
         std::lock_guard<std::mutex> l(m_);
         game_ = on;
-        mouse();
+        alarm(3), mouse(), alarm(0);  // the watchdog cannot get past m_ either
     }
     // Block input: the laser of an open menu passes the window by too, and Touch can see that it takes nothing
     void block(bool on) {
         std::lock_guard<std::mutex> l(m_);
         blocked_ = on;
-        mouse();
+        alarm(3), mouse(), alarm(0);
     }
     bool on(Panel p) {
         std::lock_guard<std::mutex> l(m_);

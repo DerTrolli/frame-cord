@@ -502,9 +502,9 @@ test("own tile: plays again when the camera takes over; Discord hears of pauses 
         S.fe.end(1, "gone");
         await waitFor(() => !own.paused && own.videoWidth && own.videoWidth !== 288, 10000, "the camera's picture in the own tile");
         assert(await pictures(own) >= 10, "it plays");
-        eq(own.heard, 0, "Discord heard nothing");
+        eq(own.heard, 1, "Discord hears of it once, and plays it");
         own.pause();
-        await waitFor(() => own.heard === 1 && !own.paused, 1000, "as Discord has it");
+        await waitFor(() => own.heard === 2 && !own.paused, 1000, "as Discord has it");
     } finally { S.close(); }
     const T = await setup({ webcam: false });
     try {

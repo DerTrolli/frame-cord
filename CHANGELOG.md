@@ -5,7 +5,7 @@ Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#rel
 ## 0.29.0 (Dec 26)
 Fixes for what the first test of 0.28.0 in the headset found, and what its recording showed. Tested here with recorded Beat Saber play and stand-ins for the headset. **Not tried on a Frame yet.**
 
-- **The SteamVR window leaves the controllers to the game you play.** Beat Saber paused or lost its vibration when a hand came near the window, also when it was locked. While a game runs the laser now comes only to calm hands: after about four seconds without a fast move, when you look at the window and point at it. It goes away as soon as you play on. The same holds for Mute and Full mute on the wrist.
+- **The SteamVR window leaves the controllers to the game you play.** Beat Saber paused or lost its vibration when a hand came near the window, also when it was locked. While a game runs the laser now comes only to calm hands: after about four seconds without a fast move, when you look at the window and point at it. It goes away as soon as you play on, when a game starts, and when you close the Steam menu over a game. The same holds for Mute and Full mute on the wrist.
 - **The stick always moves the window you hold.** Before, it did nothing while SteamVR's laser was somewhere else.
 - **Tracked hands can move the window:** point next to its edge until the thin line around it turns orange, pinch and hold.
 - **One place for all settings.** "Frame Cord Settings" has Frame Cord, Plugins, Themes and Vencord's own page. Vencord's Updater button is gone: Vencord keeps itself current without asking, and Frame Cord's update button is the only one. Cloud shows only if you already use it. (Patch 0055.)

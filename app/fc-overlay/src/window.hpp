@@ -39,7 +39,7 @@ inline float angle(V3 a, V3 b) { return std::acos(std::clamp(dot(norm(a), norm(b
 enum class Why {
     NONE, LEFT, LEFT_WRIST, LEFT_KEYBOARD, KEYBOARD_CLOSED, NOT_TRACKED, NO_RAY, CONTROLLER_LOST, HEAD_LOST, STANDBY, HIDDEN, LOCKED,
     BLOCKED, LOCK_CHANGED, CLOSING, LEAVING, SERVER_GONE, STALLED, PAUSED, LET_GO, TRIGGER_UP, RELEASE_LOST, HAND_LOST,
-    ROOM_MOVED, NO_FOLLOW, TAKEN_OVER, PLAYING, NO_CALL, TOO_LOW, TOO_HIGH, TOO_FAR, TURNED_AWAY, NOT_LOOKED_AT, BUTTONS_HIDDEN, COUNT
+    ROOM_MOVED, NO_FOLLOW, TAKEN_OVER, PLAYING, GAME_BACK, NO_CALL, TOO_LOW, TOO_HIGH, TOO_FAR, TURNED_AWAY, NOT_LOOKED_AT, BUTTONS_HIDDEN, COUNT
 };
 inline const char *why_text(Why w) {
     static const char *const T[] = {
@@ -70,6 +70,7 @@ inline const char *why_text(Why w) {
         "the hand came back pointing where the window cannot follow",
         "a grab took over",
         "a game runs and the hands move fast",
+        "a game got the controllers back",
         "there is no call",
         "the wrist is too low",
         "the wrist is too high",

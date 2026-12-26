@@ -6,8 +6,8 @@ Subject: [PATCH] Frame Cord: your own tile stands still while the stream runs
 
 ---
  src/renderer/frame/hwStream.ts  | 13 ++++++++
- src/renderer/frame/stillTile.ts | 54 +++++++++++++++++++++++++++++++++
- 2 files changed, 67 insertions(+)
+ src/renderer/frame/stillTile.ts | 55 +++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
  create mode 100644 src/renderer/frame/stillTile.ts
 
 diff --git a/src/renderer/frame/hwStream.ts b/src/renderer/frame/hwStream.ts
@@ -64,10 +64,10 @@ index 26be1a9..2484849 100644
          sentSizes.delete(generator);
 diff --git a/src/renderer/frame/stillTile.ts b/src/renderer/frame/stillTile.ts
 new file mode 100644
-index 0000000..7344351
+index 0000000..e175916
 --- /dev/null
 +++ b/src/renderer/frame/stillTile.ts
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -119,6 +119,7 @@ index 0000000..7344351
 +        document.removeEventListener("playing", onPlaying, true);
 +        document.removeEventListener("pause", onPause, true);
 +        timers.forEach(clearTimeout);
-+        for (const v of tiles()) if (held.has(v)) v.play().catch(() => {});
++        // now Discord hears of it, and plays unless it has paused this tile itself (its window without focus)
++        for (const v of tiles()) if (held.has(v)) v.dispatchEvent(new Event("pause"));
 +    };
 +}

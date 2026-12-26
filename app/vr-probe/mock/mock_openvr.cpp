@@ -55,7 +55,8 @@
 //   level N                       EDeviceActivityLevel of the headset
 //   scene PID                     the process of the running game (IVRApplications), 0: none
 //   zero X Y Z [YAW]              the tracking origin in the room. The devices stay where they are in the real room.
-//   stall MS                      the next pose call takes that long; hang MS: the next SetOverlayFlag(.., false) does
+//   stall MS                      the next pose call takes that long; hang MS: the next SetOverlayFlag(.., false) does,
+//                                 hangmouse MS: the next SetOverlayInputMethod
 //   win|wbar|corner|chip move|down|up X Y [button]                  events for the window's own overlays, sent as they are
 // The laser reaches an overlay when it is shown, takes the mouse, and either the dashboard is open or some shown overlay
 // has MakeOverlaysInteractiveIfVisible. "LASER on|off" is logged for that flag; "CLICK LOST" when a release finds no laser.
@@ -188,7 +189,7 @@ struct World {
     bool tips = true, model = true, handgrip = true, menu = false, silent = false;
     float modeltip = 0, glitch[3] = {};
     int level = k_EDeviceActivityLevel_UserInteraction, laser = 1;  // laser: the hand that has it
-    std::atomic<int> stall{0}, hang{0};
+    std::atomic<int> stall{0}, hang{0}, hangmouse{0};
     VROverlayHandle_t on = 0, pressed = 0;
     float x = -1, y = -1;
     Mat room(int i) const { return zero * inv(zero0) * dev[i]; }  // in today's numbers
@@ -402,6 +403,7 @@ bool world_line(const std::string &line) {
     if (c == "level") return is >> g_world.level, true;
     if (c == "stall" && is >> v) return g_world.stall = v, true;
     if (c == "hang" && is >> v) return g_world.hang = v, true;
+    if (c == "hangmouse" && is >> v) return g_world.hangmouse = v, true;
     if (c == "zero") {
         float x = 0, y = 0, z = 0, yaw = 0;
         is >> x >> y >> z >> yaw;
@@ -822,6 +824,7 @@ public:
         return VROverlayError_None;
     }
     EVROverlayError SetOverlayInputMethod(VROverlayHandle_t h, VROverlayInputMethod m) override {
+        sleep_once(g_world.hangmouse, "HANGMOUSE");
         rec("SetOverlayInputMethod handle=%llu method=%d", (unsigned long long)h, (int)m);
         g_place[h].takes_mouse = m == VROverlayInputMethod_Mouse && h != g_fc_dash;
         return VROverlayError_None;

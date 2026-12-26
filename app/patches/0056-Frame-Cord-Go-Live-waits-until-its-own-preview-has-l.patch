@@ -5,10 +5,10 @@ Subject: [PATCH] Frame Cord: Go Live waits until its own preview has let go of
  the camera
 
 ---
- src/main/frameCameraCore.ts  | 36 +++++++++++------------
- src/main/frameEncoder.ts     | 56 ++++++++++++++++++++++++++++++++----
- src/main/frameEncoderCore.ts |  8 +++++-
- 3 files changed, 74 insertions(+), 26 deletions(-)
+ src/main/frameCameraCore.ts  | 36 +++++++++++-----------
+ src/main/frameEncoder.ts     | 58 ++++++++++++++++++++++++++++++++----
+ src/main/frameEncoderCore.ts |  8 ++++-
+ 3 files changed, 76 insertions(+), 26 deletions(-)
 
 diff --git a/src/main/frameCameraCore.ts b/src/main/frameCameraCore.ts
 index ffa4ebf..ee57405 100644
@@ -65,7 +65,7 @@ index ffa4ebf..ee57405 100644
          try {
              if (PRODUCER.test(readFileSync(join(procRoot, pid, "cmdline"), "utf8"))) list = producers;
 diff --git a/src/main/frameEncoder.ts b/src/main/frameEncoder.ts
-index adc1c72..4dc8f80 100644
+index adc1c72..fd1077f 100644
 --- a/src/main/frameEncoder.ts
 +++ b/src/main/frameEncoder.ts
 @@ -16,10 +16,12 @@ import { app, WebContents } from "electron";
@@ -140,7 +140,7 @@ index adc1c72..4dc8f80 100644
      const args = buildFfmpegArgs(device, o);
      console.log(`[FrameCord] hw-encode start ${FFMPEG} ${args.join(" ")}`);
      console.log(`[FrameCord] hw-encode camera ${device} delivers ${cameraFormat(device) ?? "an unknown format"}`);
-@@ -335,6 +366,23 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+@@ -335,6 +366,24 @@ export function start(target: WebContents, o: HwEncodeOptions) {
          clearInterval(stallCheck);
          splitter.flush();
          console.log(`[FrameCord] hw-encode stopped (exit ${code}, ${units} frames) ${errTail.trim()}`);
@@ -148,7 +148,8 @@ index adc1c72..4dc8f80 100644
 +        // scaler that has not given a picture yet keeps its own retry.
 +        const lost = current === me && cameraLost(errTail);
 +        if (lost) console.log(`[FrameCord] hw-encode the encoder lost the camera${spent ? " again" : ""}`);
-+        if (lost && !spent) {
++        // after pictures for a while it is a new loss, not a start that keeps failing
++        if (lost && (!spent || lastUnitAt - firstUnitAt > stallMs())) {
 +            current = null;
 +            const token = startToken;
 +            const worked = units > 0;
@@ -164,7 +165,7 @@ index adc1c72..4dc8f80 100644
          // GPU scaling didn't work on this system: try again with CPU scaling
          if (current === me && units === 0 && o.scaler === "vulkan" && !o.restarted) {
              current = null;
-@@ -350,13 +398,10 @@ export function start(target: WebContents, o: HwEncodeOptions) {
+@@ -350,13 +399,10 @@ export function start(target: WebContents, o: HwEncodeOptions) {
      });
  }
  
@@ -178,16 +179,17 @@ index adc1c72..4dc8f80 100644
      stop();
  }
  
-@@ -399,7 +444,7 @@ export function registerFrameEncoder() {
+@@ -399,7 +445,8 @@ export function registerFrameEncoder() {
              }
              holdsCamera = true;
          }
 -        const gpu = take ? true : await gpuMayScale();
-+        const [gpu] = await Promise.all([take ? true : gpuMayScale(), cameraLetGo()]);
++        // a change comes from Discord's menu: no preview is closing then, and Discord's own webcam stays open
++        const [gpu] = take ? [true] : await Promise.all([gpuMayScale(), cameraLetGo()]);
          if (token !== startToken) return false;
          const size = { width: o.width, height: o.height, fps: o.fps };
          const run: HwEncodeOptions = {
-@@ -419,7 +464,6 @@ export function registerFrameEncoder() {
+@@ -419,7 +466,6 @@ export function registerFrameEncoder() {
      handle(IpcEvents.FRAME_HWENC_STOP, (_e, id?: string) => {
          // a late stop from an older stream must not end the one that replaced it
          if (id !== undefined && id !== currentId) return;

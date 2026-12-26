@@ -189,7 +189,7 @@ General reference: [Valve's overlay overview](https://github.com/ValveSoftware/o
 - **What the wiring must keep to**, or the fixes of Dec 23 in PR 8 do not work (each rule is commented and tested there): give `Aim` one combined hit for picture, corners and button row, or it flickers between them, and call its `reset()` when the window hides or locks; ask `Grab::alive()` in every loop and call `carry()` only while the hand is tracked; use the free functions `double_press()` and `put_back()`, which also take the X question away; the menu button calls `Open::show()` while the window is hidden or locked. Two limits stay: leaning only the head toward a held window brings it closer until the head is back, and a wide window held far from its middle leaves the laser when that points steeply up or down.
 - The labels are pictures of a font (Inter). Its licence ships as `LICENSE.inter.txt`.
 - The laser serves one hand or both, sources disagree. The first press with the other hand may only move the laser there.
-- A locked window can still stop the fingers of our Touch feature. With Block input the helper sets the window's input method to None, which any program can read with `GetOverlayInputMethod`. Touch has to respect that (step 3).
+- A locked window can still stop the fingers of our Touch feature. With Block input the helper sets the window's input method to None, which any program can read with `GetOverlayInputMethod`. Touch has to respect that (step 3). During a game None alone does not mean Block input: all our panels have it while our laser is off ([section 9](#a-game-that-is-being-played)).
 - Options: `--no-window`, `--no-wrist`, `--wrist left|right`, `--window-hidden`, `--state PATH`. Settings are kept in `~/.config/frame-cord/overlay-window.conf`.
 - The mock has a "world" mode for this: `OPENVR_MOCK_WORLD`, described at the top of `app/vr-probe/mock/mock_openvr.cpp`.
 
@@ -206,7 +206,7 @@ General reference: [Valve's overlay overview](https://github.com/ValveSoftware/o
 - No entry of its own in SteamVR's app list: finding J says the desktop entry the installer already makes is what SteamVR lists. One look in the headset settles it.
 
 ### Step 3: Touch and Gaze select (in `frame-hand-tests`)
-Both find overlays through a fixed list of keys (`touch/touchd/touchd.cpp` and `gazehit`). Add `framecord.dashboard`, `framecord.callbar`, `framecord.window`, `framecord.windowbar`, `framecord.corner`, `framecord.wrist` and `framecord.frame`. Skip an overlay whose input method is None: that is a window with Block input. Corners and the frame must answer to a pinch only, never to touch. Until then Touch cannot use the window at all: it parks the hand's laser far away and does not know our overlays (from its source, Dec 26).
+Both find overlays through a fixed list of keys (`touch/touchd/touchd.cpp` and `gazehit`). Add `framecord.dashboard`, `framecord.callbar`, `framecord.window`, `framecord.windowbar`, `framecord.corner`, `framecord.wrist` and `framecord.frame`. An overlay whose input method is None takes nothing: a window with Block input, which has to be skipped, or during a game any of ours while our laser is off (section 9). How Touch tells the two apart is open; one that skips both cannot use the window in a game. Corners and the frame must answer to a pinch only, never to touch. Until then Touch cannot use the window at all: it parks the hand's laser far away and does not know our overlays (from its source, Dec 26).
 
 ### Step 4: tests on the headset
 See section 7.
@@ -439,13 +439,13 @@ On Dec 26 the owner played Beat Saber with the window open. It paused when a han
 What the helper does now:
 
 - **A game runs** when SteamVR names a process that draws the scene (`GetCurrentSceneProcessId`), looked up five times a second. By Frametop's account there is none in the Frame's home, and flat games count as none, so for those the old rule stays. With the Steam menu open the game has lost the controllers anyway, and the window is used as without a game.
-- **Without our laser nothing of ours takes the mouse:** window, bar, corner and wrist buttons get `VROverlayInputMethod_None` and are plain pictures. They take it again just before our laser goes on. Frame Dock switches its panel in the same way.
+- **Without our laser nothing of ours takes the mouse:** window, bar, corner, frame and wrist buttons get `VROverlayInputMethod_None` and are plain pictures. They take it again just before our laser goes on. Frame Dock switches its panel in the same way.
 - **The laser comes on** when all of this holds (`Playing` and `Aim` in `window.hpp`), for the wrist buttons too:
   - neither hand moved faster than 3 m/s or turned faster than 600 degrees per second in the last 4 s;
   - the hand rests for 0.6 s in one spot (0.1 rad, at least 5 cm). Without a game it is 0.15 s anywhere;
   - the head looks within 40 degrees of that spot;
   - the spot is on the picture. Corners, bar and the edge around it are there once the laser is on, but do not turn it on.
-- **It goes off at once** when a hand moves that fast again, unless a button is held.
+- **It goes off at once** when a hand moves that fast again, and when a game starts or the Steam menu closes over it: what was enough for the laser before is not enough for the game. Not while a button is held.
 - **A locked window without Block input** follows the same rule. `Open::LOCKED_IN_GAME` set to false would leave the controllers alone until the game ends or the Steam menu opens.
 
 **Checked with recorded play** (Dec 26): 14 public Beat Saber replays, 58 minutes, different players and headsets. The real rules ran over each with the window in 180 places (0.8 to 2.5 m away, left to right, 35 cm lower to 70 cm higher than the eyes, 0.6 to 1.6 m wide) and the laser 0, 20 and 40 degrees below the controller's axis, 7560 runs. The replays are not in the repository.
@@ -473,7 +473,7 @@ Each button of each hand takes the first source that answers. The web socket cou
 
 The default bindings are written to `$XDG_RUNTIME_DIR/frame-cord-overlay/` at every start. The button of the Frame's controller can be changed with `button = NAME` in `~/.config/frame-cord/overlay-window.conf`, with SteamVR's name for it (`dpad_up`, `x`, ...). This changes both sources.
 
-Nothing but the grab button moves the window, and for everything that is not a known controller a pinch on the frame around it (`framecord.frame`, `by_frame()` in `floating.hpp`). The trigger or a pinch in the picture clicks and drags in Discord, everywhere in it. The frame lies 8 mm behind the window and 4 mm behind the corner mark, so SteamVR gives it only a press that misses both. It ends with SteamVR's release; if that gets lost, with the web socket's, with the next pinch, or when the hand is gone for 1 s.
+Nothing but the grab button moves the window, and for everything that is not a known controller a pinch on the frame around it (`framecord.frame`, `by_frame()` in `floating.hpp`). The trigger or a pinch in the picture clicks and drags in Discord, everywhere in it. The frame lies 8 mm behind the window and 4 mm behind the corner mark, so SteamVR gives it only a press that misses both. It ends with SteamVR's release; if that gets lost, with the web socket's, with the next pinch, when the hand is gone for 1 s, or when it becomes a controller.
 
 ### What the log says
 
@@ -488,6 +488,7 @@ laser on: the right hand is at the window
 laser off after 4.1 s: the hand left the window, aimed with the last known offset
 game: running                                             (or: running, the Steam menu is open; none)
 laser off after 0.9 s: a game runs and the hands move fast, aimed with the last known offset
+laser off after 1.6 s: a game got the controllers back, aimed with the pose action
 no laser: the right hand points at the window, but a game runs and the hands moved fast a moment ago
 window: held by the right hand (grab button, from the web socket)
 window: let go after 2.3 s: the grab button was let go, 1.4 m from the head

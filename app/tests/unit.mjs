@@ -640,6 +640,14 @@ test("lost camera: after a while of healthy pictures it gets a fresh try again",
         await t.flowing("pictures");
         eq(t.ended().length, 0, "not ended");
     }, { FRAME_CORD_HWENC_HEALTHY_MS: "300" }));
+test("lost camera: every few seconds is not a start that keeps failing: the hardware encoder goes on", () =>
+    lostScenario(["lost", "late", "late", "ok"], async t => {
+        await t.start();
+        await until(() => t.spawns().length === 4, 8000, "a fresh one each time");
+        await t.flowing("pictures");
+        eq(t.ended().length, 0, "not ended");
+    }, { FRAME_CORD_HWENC_STALL_MS: "600" }));
+
 test("lost camera: an encoder that stops for another reason goes straight to the page, as before", () =>
     lostScenario(["broken", "ok"], async t => {
         await t.start();
@@ -656,6 +664,20 @@ test("lost camera: while the quality changes, the new setting gets the fresh try
         const [, second, third] = t.spawns();
         eq([third, t.ended().length], [second, 0], "the new setting twice, nothing reported");
     }));
+test("webcam: a quality change does not wait for Discord's own camera, which stays open", () =>
+    lostScenario(["ok"], async t => {
+        await t.start();
+        await t.flowing("first setting");
+        t.preview(true);
+        const at = Date.now();
+        eq(await t.start({ width: 640, height: 360, take: 1 }), true, "change");
+        await until(() => t.spawns().length === 2, 3000, "the new setting's encoder");
+        assert(t.times()[1] - at < 500, "at once: " + (t.times()[1] - at) + " ms");
+        t.preview(false);
+        await t.flowing("the new setting's pictures", 1);
+        eq(t.ended().length, 0, "not ended");
+    }));
+
 test("preview: Go Live waits until our own page has let go of the camera, and no longer", () =>
     lostScenario(["ok"], async t => {
         t.preview(true);
@@ -2070,7 +2092,7 @@ test("worker: a placeholder is never sent to viewers, whether or not the swap is
 });
 
 // ---- backups of the settings (Downloads folder) --------------------------------------------
-test("backup: saved under a name of its day and minute, listed newest first, read back; nothing else can be read", async () => {
+test("backup: saved under a name of its day and time, listed newest first, read back; nothing else can be read", async () => {
     const c = load(), home = tmpdir(), folder = path.join(home, "Downloads"); // the folder is missing at first
     Object.assign(c.paths, { home, downloads: home }); // Electron's answer without a user-dirs.dirs
     c.registerFrameBackup(e => e.ok);
@@ -2078,7 +2100,7 @@ test("backup: saved under a name of its day and minute, listed newest first, rea
     const refused = p => p.then(() => false, () => true);
     eq(await ask("LIST"), [], "no folder");
     const name = await ask("SAVE", '{"a":"\u00e4"}');
-    assert(/^frame-cord-backup-\d{4}-\d\d-\d\d-\d{4}\.json$/.test(name), "name: " + name);
+    assert(/^frame-cord-backup-\d{4}-\d\d-\d\d-\d{6}\.json$/.test(name), "name: " + name);
     eq(fs.readFileSync(path.join(folder, name), "utf8"), '{"a":"\u00e4"}', "written");
     // what a browser or a person makes of a second file, one from a PC, and things that are no backup
     const add = (n, seconds, text = "{}") => { fs.writeFileSync(path.join(folder, n), text); fs.utimesSync(path.join(folder, n), seconds, seconds); };

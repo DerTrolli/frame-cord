@@ -449,6 +449,7 @@ private:
                 h.changed |= h.had_ray;
                 h.model_tip = h.model_grip = h.last_tip = h.had_ray = false, h.ray_from = "", h.model_said = -1;
                 h.steady = fw::Offset();
+                if (pinched_ && grab_.hand == s && btn::rigid(type)) end_grab(fw::Why::HAND_LOST), let_go();  // no fingers any more that could let go
                 if (there) log_("%s hand: device %u, type %s", btn::SIDE[s], dev[s], type.c_str());  // no serial number: people share these logs
             }
             h.dev = dev[s], h.type = type;
@@ -554,7 +555,14 @@ private:
         const bool runs = vr::VRApplications() && vr::VRApplications()->GetCurrentSceneProcessId() != 0, menu = runs && ov_->IsDashboardVisible();
         const char *now = !runs ? "none" : menu ? "running, the Steam menu is open" : "running";
         if (now != game_was_) log_("game: %s", now), game_was_ = now;
+        const bool had = game_;
         laser_.game(game_ = runs && !menu);
+        if (!game_ || had) return;
+        // What was enough without the game, or with the menu open, is not enough to keep the controllers from it
+        for (int s = 0; s < 2; s++)
+            if (!busy(s)) hands_[s].aim.reset(), hands_[s].wrist_aim.reset();
+        if (!busy(0) && !busy(1)) laser_off(Laser::WINDOW, fw::Why::GAME_BACK);
+        laser_off(Laser::WRIST, fw::Why::GAME_BACK);
     }
     // What the game means for a hand that points at this place
     fw::Game game(fw::V3 at, double t) const { return game_ ? playing_.now(head_, head_valid_, at, t) : fw::Game::NONE; }
@@ -926,7 +934,7 @@ private:
             if (press_.on && (press_.hand == s || press_.hand < 0)) {
                 // A window that cannot get any larger or smaller lets the laser run ahead of its corner
                 if (!h.has_ray) press_.near_t = std::max(press_.near_t, last_mouse_);
-                else if (combined(h, resize_.on ? 1.0f : 0.3f).on) press_.near_t = t;
+                else if (pinched_ || combined(h, resize_.on ? 1.0f : 0.3f).on) press_.near_t = t;  // held close, the window can turn away from the laser
             }
             on |= h.aim.update(h.hit, (busy(s) && (!press_.on || t - press_.near_t < LOST)) || t < h.keep || t < h.grace, t,
                                game(win_.p + win_.x * h.hit.x + win_.y * h.hit.y, t));
@@ -982,6 +990,7 @@ private:
                      away_                               ? "the headset is in standby"
                      : !open_.clicks()                   ? "it is locked with Block input"
                      : !open_.takes_laser(game_)         ? "it is locked and a game runs"
+                     : !h.hit.on                         ? "during a game only the picture turns it on"
                      : h.aim.wait == fw::Aim::PLAYED     ? PLAYED
                      : h.aim.wait == fw::Aim::LOOKS_AWAY ? "a game runs and the head looks elsewhere"
                      : h.aim.wait == fw::Aim::FAST       ? fast

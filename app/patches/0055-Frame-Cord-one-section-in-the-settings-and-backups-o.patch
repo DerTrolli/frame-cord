@@ -5,16 +5,16 @@ Subject: [PATCH] Frame Cord: one section in the settings, and backups on its
  own page
 
 ---
- src/main/frameBackup.ts                       |  72 ++++++++++
+ src/main/frameBackup.ts                       |  82 +++++++++++
  src/main/main.ts                              |   2 +
  src/preload/VesktopNative.ts                  |   9 ++
  .../components/settings/FrameBackup.tsx       | 131 ++++++++++++++++++
- src/renderer/frame/backup.ts                  |  52 +++++++
+ src/renderer/frame/backup.ts                  |  61 ++++++++
  src/renderer/frame/settingsPage.tsx           |  10 ++
- src/renderer/frame/settingsSection.ts         |  93 +++++++++++++
+ src/renderer/frame/settingsSection.ts         |  96 +++++++++++++
  src/renderer/index.ts                         |   7 +
  src/shared/IpcEvents.ts                       |   3 +
- 9 files changed, 379 insertions(+)
+ 9 files changed, 401 insertions(+)
  create mode 100644 src/main/frameBackup.ts
  create mode 100644 src/renderer/components/settings/FrameBackup.tsx
  create mode 100644 src/renderer/frame/backup.ts
@@ -22,10 +22,10 @@ Subject: [PATCH] Frame Cord: one section in the settings, and backups on its
 
 diff --git a/src/main/frameBackup.ts b/src/main/frameBackup.ts
 new file mode 100644
-index 0000000..9bbaec7
+index 0000000..0a2a0bc
 --- /dev/null
 +++ b/src/main/frameBackup.ts
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,82 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -36,7 +36,8 @@ index 0000000..9bbaec7
 +// Downloads folder. Without file dialogs, because nobody can count on seeing one next to gamescope or the SteamVR
 +// window. The page can only name files that the list would show.
 +
-+import { mkdir, readdir, readFile, stat, writeFile } from "fs/promises";
++import { mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
++import { readdir, readFile, stat } from "fs/promises";
 +import { join } from "path";
 +
 +import { app, IpcMainInvokeEvent } from "electron";
@@ -58,7 +59,8 @@ index 0000000..9bbaec7
 +    const now = new Date();
 +    const part = (n: number) => String(n).padStart(2, "0");
 +    const day = [now.getFullYear(), part(now.getMonth() + 1), part(now.getDate())].join("-");
-+    return `frame-cord-backup-${day}-${part(now.getHours())}${part(now.getMinutes())}.json`;
++    const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(part).join("");
++    return `frame-cord-backup-${day}-${time}.json`;
 +}
 +
 +/** Electron answers with the home folder itself where the system keeps no list of its folders (user-dirs.dirs). */
@@ -75,11 +77,19 @@ index 0000000..9bbaec7
 +            return run(arg);
 +        });
 +
-+    answer(IpcEvents.FRAME_BACKUP_SAVE, async text => {
++    answer(IpcEvents.FRAME_BACKUP_SAVE, text => {
 +        if (typeof text !== "string" || text.length > MAX_BYTES) throw new Error("not a backup");
 +        const name = newName();
-+        await mkdir(folder, { recursive: true });
-+        await writeFile(join(folder, name), text);
++        const unfinished = join(folder, `${name}.part`);
++        mkdirSync(folder, { recursive: true });
++        try {
++            // only for this user: plugins may keep passwords in their settings
++            writeFileSync(unfinished, text, { mode: 0o600 });
++            renameSync(unfinished, join(folder, name)); // a half one is never in the list
++        } catch (e) {
++            rmSync(unfinished, { force: true });
++            throw e;
++        }
 +        return name;
 +    });
 +
@@ -147,7 +157,7 @@ index 897efcc..17fbcff 100644
          get: () => invoke<{ profile: "full" | "lite"; text: string } | null>(IpcEvents.FRAME_POWER_GET),
 diff --git a/src/renderer/components/settings/FrameBackup.tsx b/src/renderer/components/settings/FrameBackup.tsx
 new file mode 100644
-index 0000000..e9dc3a3
+index 0000000..3cf2fd0
 --- /dev/null
 +++ b/src/renderer/components/settings/FrameBackup.tsx
 @@ -0,0 +1,131 @@
@@ -266,8 +276,8 @@ index 0000000..e9dc3a3
 +        <SimpleErrorBoundary>
 +            <Text size="sm">
 +                Saves the settings of Frame Cord and your plugins, your theme links and QuickCSS in one file in your
-+                Downloads folder. Theme files are not in it. Plugins may keep passwords in their settings, so do not
-+                share the file.
++                Downloads folder. Theme files and the size of the SteamVR window are not in it. Plugins may keep
++                passwords in their settings, so do not share the file.
 +            </Text>
 +            <Button variant="secondary" onClick={save}>
 +                Save a backup
@@ -284,10 +294,10 @@ index 0000000..e9dc3a3
 +}
 diff --git a/src/renderer/frame/backup.ts b/src/renderer/frame/backup.ts
 new file mode 100644
-index 0000000..9dd207d
+index 0000000..9b3bdd4
 --- /dev/null
 +++ b/src/renderer/frame/backup.ts
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,61 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -312,8 +322,10 @@ index 0000000..9dd207d
 +
 +export async function makeBackup() {
 +    const { settings, quickCss } = native();
++    // chosen on our page too, but kept apart from the settings (state.json)
++    const { layout } = await VesktopNative.frameWindow.get();
 +    return JSON.stringify(
-+        { settings: settings.get(), quickCss: await quickCss.get(), frameCord: Settings.plain },
++        { settings: settings.get(), quickCss: await quickCss.get(), frameCord: Settings.plain, keyboard: layout },
 +        null,
 +        4
 +    );
@@ -325,20 +337,27 @@ index 0000000..9dd207d
 +        if (["__proto__", "constructor", "prototype"].includes(key)) throw new Error("unsafe key");
 +        return value;
 +    });
-+    const { settings, quickCss, frameCord = null } = backup ?? {};
++    const { settings, quickCss, frameCord = null, keyboard } = backup ?? {};
 +    if (!isObject(settings) || typeof quickCss !== "string" || (frameCord !== null && !isObject(frameCord)))
 +        throw new Error("not a backup");
-+    return { settings, quickCss, frameCord };
++    return { settings, quickCss, frameCord, keyboard };
 +}
 +
 +/** Replaces the settings with those of the backup, for the next start. A file that is no backup changes nothing. */
 +export async function restoreBackup(text: string) {
-+    const { settings, quickCss, frameCord } = parse(text);
++    const { settings, quickCss, frameCord, keyboard } = parse(text);
++    // Vencord's Cloud stays as it is here. Its sign-in is not in a backup: "on" from a PC only brings a notice at every
++    // start. And with an old settingsSyncVersion the Cloud would replace what the backup has just brought back.
++    settings.cloud = Vencord.PlainSettings.cloud;
 +    // also in the page: until the restart Vencord stores this copy again with every change
 +    Object.assign(Vencord.PlainSettings, settings);
 +    await native().settings.set(settings);
 +    await native().quickCss.set(quickCss);
-+    if (frameCord) Settings.setData(frameCord as typeof Settings.plain);
++    if (!frameCord) return;
++    await VesktopNative.frameWindow.setLayout(keyboard); // takes only a layout it knows
++    // detailed logging stays as it is: a test of back then must not start recording again
++    const { frameDetailedLog } = Settings.plain;
++    Settings.setData({ ...(frameCord as typeof Settings.plain), frameDetailedLog });
 +}
 diff --git a/src/renderer/frame/settingsPage.tsx b/src/renderer/frame/settingsPage.tsx
 index 0ecf86b..f4624e0 100644
@@ -384,10 +403,10 @@ index 0ecf86b..f4624e0 100644
                      {" · "}
 diff --git a/src/renderer/frame/settingsSection.ts b/src/renderer/frame/settingsSection.ts
 new file mode 100644
-index 0000000..4126fe8
+index 0000000..8793d58
 --- /dev/null
 +++ b/src/renderer/frame/settingsSection.ts
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,96 @@
 +/*
 + * Vesktop, a desktop app aiming to give you a snappier Discord Experience
 + * Copyright (c) 2026 Frame Cord contributors
@@ -479,7 +498,10 @@ index 0000000..4126fe8
 +    settings.autoUpdate = true;
 +    settings.autoUpdateNotification = true;
 +    updatesItself = true;
-+    onceReady.then(() => (settings.autoUpdateNotification = false));
++    // not enumerable: Vencord stores this copy with every change, and "off" must not get into the file or a backup
++    onceReady.then(() =>
++        Object.defineProperty(settings, "autoUpdateNotification", { value: false, enumerable: false })
++    );
 +}
 diff --git a/src/renderer/index.ts b/src/renderer/index.ts
 index 46d4868..890f6dd 100644

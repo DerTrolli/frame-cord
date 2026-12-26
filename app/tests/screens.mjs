@@ -390,15 +390,17 @@ test("settings on the Frame: a backup holds Vencord's settings, QuickCSS and Fra
     await page.getByText("Saved in your Downloads folder as frame-cord-backup-2026-12-26-1803.json.").waitFor();
     await picture(page, "settings-backup");
     const backup = JSON.parse(await page.evaluate(() => window.backups[0].text));
-    eq(Object.keys(backup), ["settings", "quickCss", "frameCord"], "Vencord's own format with ours added");
+    eq(Object.keys(backup), ["settings", "quickCss", "frameCord", "keyboard"], "Vencord's own format with ours added");
     eq([backup.settings.plugins, backup.quickCss, backup.frameCord.frameProfile], [{ NoTrack: { enabled: true } }, ".a { color: red }", "full"], "what is in it");
     // everything changes, and an older file of Vencord's is there as well
     await page.evaluate(() => {
         window.t.Settings.store.frameProfile = "lite";
         window.vencordStored = { settings: { plugins: {} }, quickCss: "" };
         window.Vencord.PlainSettings.plugins = {};
+        window.Vencord.PlainSettings.cloud = { authenticated: true, settingsSyncVersion: 2 };
+        window.t.Settings.store.frameDetailedLog = true;
         window.backups.push({ name: "vencord-settings-backup-2026-11-02.json", time: new Date(2026, 10, 2, 9, 30).getTime(), text: "{}" });
-        window.VesktopNative = { ...window.VesktopNative, frameWindow: { get: async () => null, restart: async () => { window.restarted = true; } }, frameBackup: window.VesktopNative.frameBackup, frame: window.VesktopNative.frame, settings: window.VesktopNative.settings };
+        window.VesktopNative = { ...window.VesktopNative, frameWindow: { get: async () => null, setLayout: async v => { window.layoutNow = v; }, restart: async () => { window.restarted = true; } }, frameBackup: window.VesktopNative.frameBackup, frame: window.VesktopNative.frame, settings: window.VesktopNative.settings };
     });
     await page.getByRole("button", { name: "Restore a backup" }).click();
     await page.waitForFunction(() => document.querySelector(".vc-modal .vc-select")?.dataset.options);
@@ -410,6 +412,7 @@ test("settings on the Frame: a backup holds Vencord's settings, QuickCSS and Fra
     await picture(page, "settings-backup-restored");
     eq(await page.evaluate(() => [window.vencordStored.settings.plugins, window.vencordStored.quickCss, window.saved.at(-1).frameProfile]), [{ NoTrack: { enabled: true } }, ".a { color: red }", "full"], "stored again");
     eq(await page.evaluate(() => window.Vencord.PlainSettings.plugins), { NoTrack: { enabled: true } }, "also in the page, which stores its own copy with every change");
+    eq(await page.evaluate(() => [window.vencordStored.settings.cloud, window.saved.at(-1).frameDetailedLog, window.layoutNow]), [{ authenticated: true, settingsSyncVersion: 2 }, true, "en"], "the Cloud and detailed logging stay as they are, the keyboard's language comes back");
     assert(!(await page.evaluate(() => window.restarted)), "no restart by itself");
     await page.getByRole("button", { name: "Restart now" }).last().click();
     eq(await page.evaluate(() => window.restarted), true, "the launcher's restart");
