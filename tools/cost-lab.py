@@ -18,8 +18,8 @@ CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
 # The script elements of the page have done their work, but each one keeps its file and V8's code cache for it in memory
 LET_GO = "document.querySelectorAll('script[src]').forEach(s => s.remove())"
 PACKED = ["--disable-features=LessAggressiveParkableString"]
-# name: (switches, environment, JavaScript for the page once it is there or a message to Chromium after --settle, seconds to wait
-# after --settle, the variant to count against)
+# name: (switches, environment, for the page once it is there: JavaScript, or a list of files to load it again without; or a message
+# to Chromium after --settle, seconds to wait after --settle, the variant to count against)
 VARIANTS = {
     "as it is": ([], {}),
     "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
@@ -39,6 +39,12 @@ VARIANTS = {
     # Up to 15 MB of loaded files are kept for five minutes, for a next page that Discord hardly ever loads
     "loaded files not kept": (["--disable-features=MemoryCacheStrongReference"], {}, None, 60, "60 s later"),
     "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60, "60 s later"),
+    # What a kind of file costs: the page is loaded once more, without it
+    "loaded again": ([], {}, []),
+    "loaded again without fonts": ([], {}, ["*.woff*", "*.ttf*", "*.otf*"], 0, "loaded again"),
+    "loaded again without pictures": ([], {}, ["*.png*", "*.jp*g*", "*.webp*", "*.avif*", "*.gif*", "*.svg*"], 0, "loaded again"),
+    "loaded again without sound and video": ([], {}, ["*.mp3*", "*.ogg*", "*.wav*", "*.mp4*", "*.webm*"], 0, "loaded again"),
+    "loaded again without WebAssembly": ([], {}, ["*.wasm*"], 0, "loaded again"),
     "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
 }
 
@@ -98,6 +104,34 @@ def measure(dt, secs):
         for k, v in (("pss", m["pss"] / 1024), ("uss", m["uss"] / 1024), ("droppable", m["droppable"] / 1024), ("cpu", cpu / secs * 100), ("since_start", b[p] / 1e9), ("n", 1)):
             o[k] += v
     return out
+
+
+def without(dt, files):
+    """Loads the page again without some files."""
+    session = cm.attach(dt)
+    dt("Network.enable", session, maxTotalBufferSize=0, maxResourceBufferSize=0)
+    dt("Network.setBlockedURLs", session, urls=files)
+    dt("Runtime.evaluate", session, expression="window.frameCordOld = true")
+    dt("Page.reload", session)
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        time.sleep(1)
+        r = dt("Runtime.evaluate", session, expression="!window.frameCordOld && !!document.querySelector('#app-mount *')", returnByValue=True)
+        if r["result"].get("value"):
+            return dt
+    raise RuntimeError("Discord's page did not come back")
+
+
+FILES = """JSON.stringify(performance.getEntriesByType("resource").reduce((sum, e) => {
+  const kind = (e.name.split(/[?#]/)[0].match(/\\.([a-z0-9]{2,5})$/) || [, "other"])[1];
+  (sum[kind] ||= [0, 0])[0]++; sum[kind][1] += Math.round(e.decodedBodySize / 1024);
+  return sum;
+}, {}))"""
+
+
+def files(dt):
+    """Which kinds of files the page has loaded: how many, and KB when unpacked. No names."""
+    return json.loads(dt("Runtime.evaluate", cm.attach(dt), expression=FILES, returnByValue=True)["result"]["value"])
 
 
 def inside(dt):
@@ -161,12 +195,14 @@ def lab(o, exe, out, work, names):
                 message, wait, against = (*VARIANTS[name][2:], None, 0, None)[:3] if len(VARIANTS[name]) > 2 else (None, 0, None)
                 if isinstance(message, str):
                     dt("Runtime.evaluate", cm.attach(dt), expression=message)
+                elif isinstance(message, list):
+                    dt = without(dt, message)
                 time.sleep(o.settle)
                 if isinstance(message, tuple):
                     dt(message[0], **message[1])
                 time.sleep(wait)
                 m = measure(dt, o.secs)
-                runs.append({"variant": name, "round": r + 1, "processes": m, "page": inside(dt), **({"against": against} if against else {})})
+                runs.append({"variant": name, "round": r + 1, "processes": m, "page": inside(dt), "files": files(dt), **({"against": against} if against else {})})
                 s = lambda k: sum(v[k] for v in m.values())
                 print(f"{r + 1} {name:36} {s('pss'):6.0f} MB in {s('n')} processes, own {s('uss'):6.0f} MB, {s('cpu'):6.2f} % of a core, {s('since_start'):5.1f} s of CPU so far", flush=True)
                 if o.record and name == "as it is" and r == 0:

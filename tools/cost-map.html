@@ -31,7 +31,7 @@ section:nth-of-type(even) .flame{background:var(--bg)}
 .flame button{position:absolute;height:calc(var(--row) - 2px);border:0;padding:0 7px;border-radius:4px;font:600 13px/calc(var(--row) - 2px) Inter,system-ui,sans-serif;color:var(--ink);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 .flame button:hover,.flame button:focus-visible{outline:2px solid var(--text);outline-offset:-2px;z-index:2}
 .flame button.up{opacity:.55}
-.discord{background:var(--discord)}.ours{background:var(--ours)}.chromium{background:var(--chromium)}.linux{background:var(--linux)}
+.discord{background:var(--discord)}.ours{background:var(--ours)}.chromium{background:var(--chromium)}.linux{background:var(--linux)}.flame button.whole{background:var(--card);color:var(--text)}
 .read{min-height:78px;padding:10px 2px 0;font-size:15px;margin:0 auto;max-width:1240px}.read b{font-weight:600;overflow-wrap:anywhere}
 .keys{display:flex;flex-wrap:wrap;gap:6px 22px;margin-block:4px 0;padding:0;list-style:none;font-size:15px}
 .keys i{display:inline-block;width:13px;height:13px;border-radius:3px;margin-right:8px;vertical-align:-1px}
@@ -89,7 +89,7 @@ code{overflow-wrap:anywhere;font-size:.92em}
 const DATA = /*RECORDINGS*/[];
 const LAB = /*LAB*/[];
 const $ = id => document.getElementById(id), make = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const WHO = { discord: "Discord's page", ours: "Frame Cord, Vesktop, Vencord", chromium: "Chromium (Electron)", linux: "Linux libraries and drivers" };
+const WHO = { discord: "Discord's scripts and content", ours: "Frame Cord, Vesktop, Vencord", chromium: "Chromium (Electron)", linux: "Linux libraries and drivers" };
 const PROC = {
   main: ["Main process", "The boss: Electron, Vesktop and Frame Cord's own program. Opens the windows and starts every other process."],
   renderer: ["Discord's page", "The Discord website itself with Vencord and our part in it. All of Discord's code, messages and pictures live here."],
@@ -160,7 +160,7 @@ function ready(n, kind, what, up) {
   const own = who(kind, what, n.n, up);
   while (up != null && what === "cpu" && c.length === 1 && c[0].v >= n.v * .97 && who(kind, what, c[0].n, own) === own) { names.push(c[0].n); c = c[0].c || []; }
   if (up == null && PROC[kind] && what !== "heap") names = [PROC[kind][0]];
-  return { names, v: n.v, own, kind, c: c.map(k => ready(k, kind, what, own)) };
+  return { names, v: n.v, own, kind, box: up == null && what !== "heap" && "whole", c: c.map(k => ready(k, kind, what, own)) };
 }
 function shares(n, sum = {}) {
   sum[n.own] = (sum[n.own] || 0) + n.v - n.c.reduce((a, k) => a + k.v, 0);
@@ -186,7 +186,7 @@ function flame(root, what, rows, label, high = 28, zoomed) {
     const put = (n, x, width, row, up) => {
       if (width < 2.5 || row >= rows + top) return;
       deepest = Math.max(deepest, row);
-      const b = make("button", n.own + (up ? " up" : ""), width > 34 ? n.names.at(-1) : "");
+      const b = make("button", (n.box || n.own) + (up ? " up" : ""), width > 34 ? n.names.at(-1) : "");
       b.style.cssText = `left:${x}px;width:${Math.max(1.5, width - 2)}px;top:${row * high}px`;
       if (width <= 34) b.style.padding = 0;
       b.setAttribute("aria-label", `${n.names.join(", ")}: ${say[what](n.v)}`);
@@ -219,7 +219,7 @@ const nameOf = p => (PROC[p.kind] || [p.title])[0];
 function whole(r, w) {
   const seen = {};
   const c = r.processes.map(p => { const t = ready(p[w], p.kind, w); const n = nameOf(p); seen[n] = (seen[n] || 0) + 1; t.names = [n + (seen[n] > 1 ? " " + seen[n] : "")]; t.tell = (PROC[p.kind] || [])[1]; return t; }).sort((a, b) => b.v - a.v);
-  return { whole: "all processes", names: ["Frame Cord, all processes"], v: c.reduce((a, k) => a + k.v, 0), own: "linux", c };
+  return { whole: "all processes", names: ["Frame Cord, all processes"], v: c.reduce((a, k) => a + k.v, 0), own: "linux", box: "whole", c };
 }
 function draw() {
   const all = whole(now, what), first = all.c[0], m = now.machine;

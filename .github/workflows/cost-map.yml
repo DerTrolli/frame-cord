@@ -24,6 +24,8 @@ jobs:
             args: --rounds 3 --only "60 s later,script text packed,used script files let go,script text packed and used files let go"
           - name: clean-up
             args: --rounds 4 --only "60 s later,60 s after a clean-up signal"
+          - name: files
+            args: --rounds 2 --only "loaded again,loaded again without fonts,loaded again without pictures,loaded again without sound and video,loaded again without WebAssembly"
           - name: graphics
             args: --rounds 4 --only "low-end device mode,one raster thread,graphics driver in use (software)"
     steps:
