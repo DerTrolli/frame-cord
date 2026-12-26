@@ -10,13 +10,13 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 
 | Item | State |
 | --- | --- |
-| Newest version | [`app-v0.28.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.28.0) (Dec 26), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.27.1](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
+| Newest version | [`app-v0.29.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.29.0) (Dec 26), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.28.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.28.0) (Dec 26), [0.27.1](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
 | Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 57 patches (52 in 0.28.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
 | On the owner's headset | **0.28.0** (Dec 26, from the recording). |
 
 ## Pull requests
 
-**[PR 17](https://github.com/DerTrolli/frame-cord/pull/17) is 0.29.0**, everything from the test of 0.28.0 in one update. It waits for the owner's go-ahead. Two choices in it are the owner's to change ([12 and 13 in the list](ROADMAP.md#open-choices-for-the-owner)).
+**0.29.0** is [PR 17](https://github.com/DerTrolli/frame-cord/pull/17), everything from the test of 0.28.0 in one update, merged on Dec 26 with the owner's go-ahead. Not tried on a headset yet ([test round](DEVICE.md#test-round-for-0290)). Two choices in it are the owner's to change ([12 and 13 in the list](ROADMAP.md#open-choices-for-the-owner)).
 
 0.28.0 is [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), merged on Dec 26:
 
