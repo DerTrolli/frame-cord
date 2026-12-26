@@ -79,7 +79,7 @@ code{overflow-wrap:anywhere;font-size:.92em}
 </section>
 <section id="lab" hidden>
 <h2>What single switches change</h2>
-<p><span>The same app, started again and again with one thing changed. Dot: the middle result. Line: lowest to highest round. Left of zero is less RAM.</span></p>
+<p><span>The same app, started again and again with one thing changed. Dot: the middle result. Line: lowest to highest round. Left of zero is less RAM. "After a clean-up signal" is counted against a run that waited just as long without it.</span></p>
 <div id="labrows"></div>
 <p class="dim" id="labnote"></p>
 </section>
@@ -93,31 +93,33 @@ const WHO = { discord: "Discord's page", ours: "Frame Cord, Vesktop, Vencord", c
 const PROC = {
   main: ["Main process", "The boss: Electron, Vesktop and Frame Cord's own program. Opens the windows and starts every other process."],
   renderer: ["Discord's page", "The Discord website itself with Vencord and our part in it. All of Discord's code, messages and pictures live here."],
+  web: ["Another page", "A page from another site inside Discord, such as a video player, or another window."],
   gpu: ["GPU process", "Draws the windows. It talks to the graphics driver for all pages."],
   network: ["Network service", "Loads everything from the internet and keeps Discord's connection."],
-  audio: ["Audio service", "Microphone and sound. Starts with the first sound."],
+  audio: ["Audio service", "Microphone and sound. Starts when the page first asks for sound or for the list of devices."],
   zygote: ["Zygote", "A template: Chromium copies it to start new processes quickly. It sleeps the rest of the time."],
   broker: ["Sandbox helper", "Opens files for the GPU process, which may not do that itself."],
   launcher: ["Launcher", "The start script. It waits until the app ends."],
   ffmpeg: ["ffmpeg", "Turns the headset's picture into the Go Live video. Runs only while you stream."],
   overlay: ["SteamVR helper", "The floating window and the wrist buttons."],
-  camera: ["SteamVR's camera feed", "Hands the headset's picture to ffmpeg. Runs only while you stream."],
+  camera: ["SteamVR's camera feed", "The headset's picture as a camera. Frame Cord stops it while nobody uses it."],
   capture: ["Video capture service", "Reads cameras."],
 };
 const TELLS = [
   [/^Program \(Chromium\)$/, "Electron's program file, 200 MB on disk. Every process shows its share of the parts in use."],
   [/can be read again/, "Linux may throw this out when RAM gets short, because it can be read from disk again."],
-  [/changed at the start/, "Addresses that had to be adjusted at the start. Each process keeps its own copy."],
+  [/changed at the start/, "Addresses that had to be adjusted at the start. Linux cannot throw this out. Processes that come from the zygote share it."],
   [/^JavaScript \(V8\)$/, "Everything that JavaScript holds: code, messages, lists, settings."],
-  [/objects that stay/, "Data that is in use for a long time: Discord's modules, its stores, its messages."],
+  [/objects that stay/, { renderer: "Data that is in use for a long time: Discord's modules, its stores, its messages." }, "Data that is in use for a long time."],
   [/^young JavaScript/, "Room for new, short-lived objects. V8 lets it grow while there is much to do."],
-  [/bytecode/, "Discord's code, translated for V8."],
-  [/^compiled code/, "The parts of Discord's code that run often, translated for the processor."],
+  [/bytecode/, "The program's code, translated for V8."],
+  [/^compiled code/, "The parts of the code that run often, translated for the processor."],
   [/^Page elements/, "The page's elements with their styles and positions."],
   [/^C\+\+ objects/, "Chromium's own working memory."],
   [/free, kept/, "Empty, but not given back to Linux yet."],
-  [/^Page data/, "Strings, buffers and files that the page works with."],
-  [/^Pictures, files/, "Pictures ready to draw, loaded files and databases."],
+  [/^Page data/, "Strings and buffers that the page works with."],
+  [/^Loaded files/, "The page's scripts, styles and pictures as they came from the internet, and pictures ready to draw."],
+  [/^loaded files/, "Mostly the text of Discord's scripts. V8 needs it to translate functions that have not run yet."],
   [/^Shared with/, "Memory that two processes use together, mostly pictures on their way to the screen."],
   [/^Desktop libraries/, "GTK and X11, which Electron needs for windows on Linux."],
   [/^Graphics driver/, "The driver for the graphics chip."],
@@ -136,19 +138,20 @@ const TELLS = [
   [/Layout|StyleTree|UpdateLayoutTree|Recalc/, "Working out how the page looks and where everything goes."],
   [/small ones$/, "Many small things put together."],
 ];
-const tell = n => (TELLS.find(([r]) => r.test(n)) || [])[1] || "";
+const tell = (n, kind) => { const [, a = "", b] = TELLS.find(([r]) => r.test(n)) || []; return a[kind] || b || (typeof a === "string" ? a : ""); };
 const mb = kb => kb >= 102400 ? Math.round(kb / 1024) + " MB" : kb >= 1024 ? (kb / 1024).toFixed(1) + " MB" : Math.round(kb) + " KB";
 const core = v => (v / 10 >= 10 ? (v / 10).toFixed(0) : (v / 10).toFixed(v / 10 >= 1 ? 1 : 2)) + " % of a core";
 const say = { ram: mb, cpu: core, heap: mb };
 
 function who(kind, what, name, up) {
-  if (what === "heap") return /vencord/i.test(name) ? "ours" : up || "discord";
+  const our = /^(Vencord|Vesktop)|vencord|frame-cord|preload\.js/i.test(name.split(" · ").at(-1));
+  if (what === "heap") return our ? "ours" : up || "discord";
   if (["overlay", "ffmpeg", "launcher"].includes(kind)) return "ours";
   if (kind === "camera" || kind === "other") return "linux";
-  if (/ · /.test(name)) return kind === "main" || /vencord|frame-cord|vesktop/i.test(name) ? "ours" : "discord";
+  if (/ · /.test(name)) return kind === "main" || our ? "ours" : "discord";
   if (what === "ram" && up == null) return "chromium";
   if (/^(Desktop lib|Other lib|Graphics driver|Sound and video|Fonts|Other files|Stacks)/.test(name)) return "linux";
-  if (kind === "renderer" && /^(JavaScript|Page |Pictures, files|garbage collection)/.test(name)) return "discord";
+  if ((kind === "renderer" || kind === "web") && /^(JavaScript|Page |Loaded files|Databases|garbage collection)/.test(name)) return "discord";
   if (kind === "main" && /^JavaScript/.test(name)) return "ours";
   return up || "chromium";
 }
@@ -167,13 +170,13 @@ function shares(n, sum = {}) {
 }
 const sizes = new ResizeObserver(list => list.forEach(e => e.target.draw?.()));
 
-function flame(root, what, rows, label, high = 28) {
+function flame(root, what, rows, label, high = 28, zoomed) {
   const box = make("div"), pic = make("div", "flame"), read = make("p", "read");
   let way = [root], keep = null;
   pic.setAttribute("role", "group"); pic.setAttribute("aria-label", label); pic.style.setProperty("--row", high + "px");
   const show = n => {
-    read.replaceChildren(make("b", "", n.names.length > 3 ? n.names[0] + " › … › " + n.names.at(-1) : n.names.join(" › ")), ` ${say[what](n.v)}`, make("span", "dim", n === root ? "" : `, ${(n.v / root.v * 100).toFixed(1)} % of this graph`));
-    const t = n.tell || tell(n.names[0]) || tell(n.names.at(-1));
+    read.replaceChildren(make("b", "", n.names.length > 3 ? n.names[0] + " › … › " + n.names.at(-1) : n.names.join(" › ")), ` ${say[what](n.v)}`, make("span", "dim", n === root ? "" : `, ${(n.v / root.v * 100).toFixed(1)} % of ${root.whole || "this process"}`));
+    const t = n.tell || tell(n.names[0], n.kind) || tell(n.names.at(-1), n.kind);
     if (t) read.append(make("br"), make("span", "dim", t));
   };
   pic.draw = () => {
@@ -197,6 +200,7 @@ function flame(root, what, rows, label, high = 28) {
     way.slice(0, top).forEach((n, i) => put(n, 0, w, i, true));
     put(at, 0, w, top);
     pic.style.height = (deepest + 1) * high - 2 + "px";
+    zoomed?.(at);
   };
   const path = (from, to) => { for (const k of from.c) { if (k === to) return [k]; const p = path(k, to); if (p) return [k, ...p]; } return null; };
   pic.onpointerleave = () => show(way.at(-1));
@@ -216,16 +220,17 @@ const nameOf = p => (PROC[p.kind] || [p.title])[0];
 function whole(r, w) {
   const seen = {};
   const c = r.processes.map(p => { const t = ready(p[w], p.kind, w); const n = nameOf(p); seen[n] = (seen[n] || 0) + 1; t.names = [n + (seen[n] > 1 ? " " + seen[n] : "")]; t.tell = (PROC[p.kind] || [])[1]; return t; }).sort((a, b) => b.v - a.v);
-  return { names: ["Frame Cord, all processes"], v: c.reduce((a, k) => a + k.v, 0), own: "linux", c };
+  return { whole: "all processes", names: ["Frame Cord, all processes"], v: c.reduce((a, k) => a + k.v, 0), own: "linux", c };
 }
 function draw() {
   const all = whole(now, what), first = all.c[0], m = now.machine;
   $("ram").setAttribute("aria-pressed", what === "ram"); $("cpu").setAttribute("aria-pressed", what === "cpu");
-  if (!$("title").dataset.fixed) $("title").textContent = `${first.names[0]} takes ${Math.round(first.v / all.v * 100)} % of Frame Cord's ${what === "ram" ? "RAM" : "CPU time"}`;
+  if (!$("title").dataset.fixed) $("title").textContent = !all.v ? "Frame Cord used no CPU time" : `${first.names[0]} takes ${Math.round(first.v / all.v * 100)}\u00a0% of Frame Cord's ${what === "ram" ? "RAM" : "CPU time"}`;
   $("lead").textContent = `${say[what](all.v)} in ${now.processes.length} processes. Frame Cord ${now.app}, ${now.scene}. Measured ${now.made} on ${m.arch === "aarch64" ? "an ARM64" : "a " + m.arch} machine with ${m.cores} cores and ${Math.round(m.ram_mb / 1024)} GB.`;
-  $("all").replaceChildren(flame(all, what, 9, "All processes", 38));
-  const sum = {}; all.c.forEach(n => shares(n, sum));
-  $("keys").replaceChildren(...Object.keys(WHO).filter(k => sum[k] > 0).map(k => { const li = make("li"); li.append(make("i", k), `${WHO[k]}: ${say[what](sum[k])}`); return li; }));
+  $("all").replaceChildren(flame(all, what, 9, "All processes", 38, at => {
+    const sum = {}; (at === all ? all.c : [at]).forEach(n => shares(n, sum));
+    $("keys").replaceChildren(...Object.keys(WHO).filter(k => sum[k] > 0).map(k => { const li = make("li"); li.append(make("i", k), `${WHO[k]}: ${say[what](sum[k])}`); return li; }));
+  }));
 }
 function processes() {
   $("procs").replaceChildren(...[...now.processes].sort((a, b) => b.pss - a.pss).map(p => {
@@ -236,8 +241,11 @@ function processes() {
     right.append(make("h4", "", "RAM"), flame(ready(p.ram, p.kind, "ram"), "ram", 6, nameOf(p) + ", RAM"));
     if (p.cpu.v >= .3) right.append(make("h4", "", "CPU"), flame(ready(p.cpu, p.kind, "cpu"), "cpu", 9, nameOf(p) + ", CPU"));
     else right.append(make("h4", "", "CPU: asleep almost all the time"));
-    const heap = p.kind === "renderer" && (now.heap || DATA.find(d => d.heap)?.heap);
-    if (heap) right.append(make("h4", "", "Which script holds the JavaScript memory"), flame(ready(heap.tree, p.kind, "heap"), "heap", 6, "JavaScript memory by script"));
+    const from = p.kind === "renderer" && (now.heap ? now : DATA.find(d => d.heap));
+    if (from) {
+      const tree = ready(from.heap.tree, p.kind, "heap"); tree.whole = "this graph";
+      right.append(make("h4", "", "Which script holds the JavaScript memory" + (from === now ? "" : ` (from the recording “${from.scene}”)`)), flame(tree, "heap", 6, "JavaScript memory by script"));
+    }
     row.append(left, right);
     return row;
   }));
@@ -245,11 +253,11 @@ function processes() {
 
 // What relies on what: [id, name, when, needs, what happens without it]
 const MAP = [
-  [["renderer", "Discord's page", "always", ["zygote", "main", "gpu", "network", "audio"], "This is Discord. It cannot do anything alone: the network service brings its data, the GPU process draws it, the audio service gives it microphone and sound."],
+  [["renderer", "Discord's page", "always", ["zygote", "main", "gpu", "network", "audio", "camera"], "This is Discord. It cannot do anything alone: the network service brings its data, the GPU process draws it, the audio service gives it microphone and sound."],
    ["overlay", "SteamVR helper", "floating window, wrist", ["main", "steamvr", "driver"], "Shows Discord's picture in SteamVR. Without it only the flat window is left."]],
   [["gpu", "GPU process", "always", ["zygote", "driver", "main"], "Draws for every window. If it crashes, Chromium starts it again."],
    ["network", "Network service", "always", ["main"], "Every byte from the internet passes through it."],
-   ["audio", "Audio service", "with sound", ["main", "sound"], "Go Live finds it by its name to keep the call out of the stream's sound."],
+   ["audio", "Audio service", "with sound or a device list", ["main", "sound"], "Go Live finds it by its name to keep the call out of the stream's sound."],
    ["ffmpeg", "ffmpeg", "Go Live only", ["main", "camera", "driver"], "Scales the picture and hands it to the video chip. Its video goes through the main process to Discord's page."]],
   [["zygote", "Zygotes", "always", ["main"], "Templates that new processes are copied from. Their RAM is mostly shared."],
    ["main", "Main process", "always", ["launcher", "gamescope"], "If it ends, everything ends. Frame Cord's own program runs in here."],
@@ -257,7 +265,7 @@ const MAP = [
   [["driver", "Graphics driver", "SteamOS", [], "Mesa. Its memory shows up inside the processes that draw."],
    ["gamescope", "gamescope", "SteamOS", ["driver"], "Shows the flat window."],
    ["sound", "PipeWire", "SteamOS", [], "Microphone and speakers for all programs."],
-   ["camera", "SteamVR's camera feed", "Go Live only", ["steamvr"], "The headset's picture as a camera. Frame Cord starts it for a stream and stops it afterwards."],
+   ["camera", "SteamVR's camera feed", "Go Live or camera", ["steamvr"], "The headset's picture as a camera. SteamVR would run it all the time; Frame Cord stops it while nobody uses it. It runs for Go Live, its dialog and Discord's camera."],
    ["steamvr", "SteamVR", "SteamOS", ["driver"], "The headset itself."]],
 ];
 const PARTS = Object.fromEntries(MAP.flat().map(p => [p[0], p]));
@@ -291,9 +299,10 @@ const mapSize = new ResizeObserver(lines); mapSize.observe($("map"));
 // Every lab run has its own "as it is": a change is counted against the one of the same round
 const middle = l => { l = [...l].sort((a, b) => a - b); const i = l.length >> 1; return l.length % 2 ? l[i] : (l[i - 1] + l[i]) / 2; };
 const total = (r, k) => Object.values(r.processes).reduce((a, p) => a + p[k], 0);
+const cap = t => t ? t[0].toUpperCase() + t.slice(1) : "Recording";
 const signed = (v, digits, unit) => (Math.abs(v) < .5 * 10 ** -digits ? "±0" : (v > 0 ? "+" : "−") + Math.abs(v).toFixed(digits)) + unit;
-const rows = LAB.flatMap(({ runs }) => [...new Set(runs.map(r => r.variant))].filter(v => v !== "as it is").map(v => {
-  const change = k => runs.filter(r => r.variant === v).flatMap(r => { const b = runs.find(q => q.round === r.round && q.variant === "as it is"); return b ? [total(r, k) - total(b, k)] : []; });
+const rows = LAB.flatMap(({ runs }) => [...new Set(runs.map(r => r.variant))].filter(v => v !== "as it is" && !runs.some(r => r.against === v)).map(v => {
+  const change = k => runs.filter(r => r.variant === v).flatMap(r => { const b = runs.find(q => q.round === r.round && q.variant === (r.against || "as it is")); return b ? [total(r, k) - total(b, k)] : []; });
   return { v, pss: change("pss"), cpu: change("cpu"), start: change("since_start") };
 })).filter(r => r.pss.length).sort((a, b) => middle(a.pss) - middle(b.pss));
 if (rows.length) {
@@ -305,13 +314,13 @@ if (rows.length) {
     const a = Math.min(...r.pss), b = Math.max(...r.pss);
     put("zero", { left: x(0) }); put("span", { left: x(a), width: (b - a) / (hi - lo) * 96 + "%" }); put("dot", { left: x(middle(r.pss)) });
     text.append(make("b", "", signed(middle(r.pss), 0, " MB")), `${signed(a, 0, "")} to ${signed(b, 0, "")} MB. CPU at the start ${signed(middle(r.start), 1, " s")}, idle ${signed(middle(r.cpu), 1, " %")}`);
-    row.append(make("b", "", r.v[0].toUpperCase() + r.v.slice(1)), axis, text);
+    row.append(make("b", "", cap(r.v)), axis, text);
     return row;
   }));
 }
 
 if (now) {
-  $("scene").append(...DATA.map((r, i) => { const o = make("option", "", r.scene[0].toUpperCase() + r.scene.slice(1)); o.value = i; return o; }));
+  $("scene").append(...DATA.map((r, i) => { const o = make("option", "", cap(r.scene)); o.value = i; return o; }));
   $("scene").hidden = DATA.length < 2;
   $("scene").onchange = e => { now = DATA[e.target.value]; draw(); processes(); };
   $("ram").onclick = () => { what = "ram"; draw(); };

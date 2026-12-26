@@ -21,7 +21,7 @@ jobs:
           - name: javascript
             args: --rounds 4 --only "small young heap (2 MB),small young heap (4 MB),V8 optimizes for size"
           - name: clean-up
-            args: --rounds 4 --only "10 s after a clean-up signal,60 s after a clean-up signal"
+            args: --rounds 4 --only "60 s later,60 s after a clean-up signal"
           - name: graphics
             args: --rounds 4 --only "low-end device mode,one raster thread,graphics driver in use (software)"
     steps:

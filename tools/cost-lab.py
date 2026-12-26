@@ -7,7 +7,7 @@ For the build server (.github/workflows/cost-map.yml) and a PC, never for the he
 screen and Discord's login page. The variants take turns, so that slow changes of the machine hit all of them alike.
 --record also takes flame graphs of the app as it is (tools/cost-map.py). Needs xvfb and an internet connection.
 """
-import argparse, importlib.util, json, os, shutil, signal, socket, statistics, subprocess, sys, time
+import argparse, importlib.util, json, os, shutil, signal, socket, statistics, subprocess, sys, tempfile, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("cost_map", os.path.join(here, "cost-map.py"))
@@ -15,7 +15,7 @@ cm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cm)
 
 CLEAN_UP = ("Memory.simulatePressureNotification", {"level": "critical"})
-# name: (switches, environment, a message to Chromium after --settle, seconds to wait after it)
+# name: (switches, environment, a message to Chromium after --settle or None, seconds to wait after it, the variant to count against)
 VARIANTS = {
     "as it is": ([], {}),
     "without lean mode": ([], {"FRAME_CORD_LEAN": "0"}),
@@ -27,8 +27,8 @@ VARIANTS = {
     "V8 optimizes for size": (["--js-flags=--optimize-for-size"], {}),
     "low-end device mode": (["--enable-low-end-device-mode"], {}),
     "one raster thread": (["--num-raster-threads=1"], {}),
-    "10 s after a clean-up signal": ([], {}, CLEAN_UP, 10),
-    "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60),
+    "60 s later": ([], {}, None, 60),  # RAM falls by itself after a start, so the signal needs runs that wait as long
+    "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60, "60 s later"),
     "graphics driver in use (software)": (None, {}),  # without --disable-gpu: Mesa's software driver plays the GPU
 }
 
@@ -76,15 +76,16 @@ class App:
 def measure(dt, secs):
     main = next(p["id"] for p in dt("SystemInfo.getProcessInfo")["processInfo"] if p["type"] == "browser")
     pids = cm.family(main)
-    a, t = {p: cm.threads(p) for p in pids}, time.monotonic()
+    now = lambda: {p: cm.cpu_so_far(p, cm.threads(p)) for p in pids}
+    a, t = now(), time.monotonic()
     time.sleep(secs)
-    b, secs = {p: cm.threads(p) for p in pids}, time.monotonic() - t
+    b, secs = now(), time.monotonic() - t
     out = {}
     for p, (kind, _) in pids.items():
         m = cm.memory(p)
-        cpu = sum(v[1] - a[p].get(i, (0, 0))[1] for i, v in b[p].items()) / 1e9
+        cpu = (b[p] - a[p]) / 1e9
         o = out.setdefault(kind, {"pss": 0, "uss": 0, "droppable": 0, "cpu": 0, "since_start": 0, "n": 0})
-        for k, v in (("pss", m["pss"] / 1024), ("uss", m["uss"] / 1024), ("droppable", m["droppable"] / 1024), ("cpu", cpu / secs * 100), ("since_start", sum(v[1] for v in b[p].values()) / 1e9), ("n", 1)):
+        for k, v in (("pss", m["pss"] / 1024), ("uss", m["uss"] / 1024), ("droppable", m["droppable"] / 1024), ("cpu", cpu / secs * 100), ("since_start", b[p] / 1e9), ("n", 1)):
             o[k] += v
     return out
 
@@ -100,12 +101,20 @@ def main():
     p.add_argument("--record", action="store_true")
     o = p.parse_args()
     exe, out = os.path.join(os.path.abspath(o.app), "frame-cord"), os.path.abspath(o.out)
-    work = os.path.join(out, "work")
-    os.makedirs(work, exist_ok=True)
-    names = [n for n in VARIANTS if n == "as it is" or n in o.only.split(",")]
+    os.makedirs(out, exist_ok=True)
+    names = [n for n in VARIANTS if not o.only or n == "as it is" or n in o.only.split(",")]
     unknown = [n for n in o.only.split(",") if n and n not in VARIANTS]
     if unknown:
         sys.exit("unknown variant: " + ", ".join(unknown))
+    # Outside of OUTDIR: the build server publishes that one, and these homes hold the cookies of a browser
+    work = tempfile.mkdtemp(prefix="cost-lab-")
+    try:
+        lab(o, exe, out, work, names)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def lab(o, exe, out, work, names):
     # A used installation: Vencord and Discord's files are there already
     warm = work + "/warm"
     os.makedirs(warm + "/.config/frame-cord")
@@ -127,11 +136,12 @@ def main():
             try:
                 dt = app.ready()
                 time.sleep(o.settle)
-                for (method, params), wait in [VARIANTS[name][2:]] if VARIANTS[name][2:] else []:
-                    dt(method, **params)
-                    time.sleep(wait)
+                message, wait, against = (*VARIANTS[name][2:], None, 0, None)[:3] if len(VARIANTS[name]) > 2 else (None, 0, None)
+                if message:
+                    dt(message[0], **message[1])
+                time.sleep(wait)
                 m = measure(dt, o.secs)
-                runs.append({"variant": name, "round": r + 1, "processes": m})
+                runs.append({"variant": name, "round": r + 1, "processes": m, **({"against": against} if against else {})})
                 s = lambda k: sum(v[k] for v in m.values())
                 print(f"{r + 1} {name:36} {s('pss'):6.0f} MB in {s('n')} processes, own {s('uss'):6.0f} MB, {s('cpu'):6.2f} % of a core, {s('since_start'):5.1f} s of CPU so far", flush=True)
                 if o.record and name == "as it is" and r == 0:
@@ -147,16 +157,17 @@ def main():
                 app.stop()
     with open(os.path.join(out, "lab.json"), "w") as f:
         json.dump({"runs": runs}, f)
-    shutil.rmtree(work, ignore_errors=True)
     print(f"\n{'median of ' + str(o.rounds):38}{'RAM MB':>8}{'change':>8}{'own MB':>8}{'change':>8}{'CPU %':>8}{'start s':>9}   lowest to highest RAM")
-    base = None
+    middle = {}
     for name in names:
         t = {k: [sum(v[k] for v in r["processes"].values()) for r in runs if r["variant"] == name] for k in ("pss", "uss", "cpu", "since_start")}
         if not t["pss"]:
+            print(f"{name:38} no run worked")
             continue
-        m = {k: statistics.median(v) for k, v in t.items()}
-        base = base or m
-        print(f"{name:38}{m['pss']:8.0f}{m['pss'] - base['pss']:+8.0f}{m['uss']:8.0f}{m['uss'] - base['uss']:+8.0f}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}")
+        m = middle[name] = {k: statistics.median(v) for k, v in t.items()}
+        against = next((r["against"] for r in runs if r["variant"] == name and "against" in r), "as it is")
+        change = lambda k: f"{m[k] - middle[against][k]:+8.0f}" if against in middle else f"{'?':>8}"
+        print(f"{name:38}{m['pss']:8.0f}{change('pss')}{m['uss']:8.0f}{change('uss')}{m['cpu']:8.2f}{m['since_start']:9.1f}   {min(t['pss']):.0f} to {max(t['pss']):.0f}{'' if against == 'as it is' else '   against: ' + against}")
     sys.exit(1 if failed else 0)
 
 

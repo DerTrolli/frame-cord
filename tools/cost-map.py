@@ -22,7 +22,7 @@ import argparse, base64, bisect, collections, datetime, glob, json, os, platform
 
 MB = 1 << 20
 CPU_CATEGORIES = ["toplevel", "base", "sequence_manager", "mojom", "v8", "devtools.timeline", "disabled-by-default-v8.cpu_profiler",
-                  "blink", "cc", "gpu", "viz", "audio", "media", "webrtc"]
+                  "blink", "cc", "gpu", "viz", "audio", "media", "webrtc", "blink.user_timing"]
 
 
 # ---- DevTools ---------------------------------------------------------------------------------------------------------
@@ -89,31 +89,25 @@ class DevTools:
             if "method" in r:
                 self.events.append(r)
 
-    def wait(self, name):
-        while True:
-            for e in self.events:
-                if e["method"] == name:
-                    self.events.remove(e)
-                    return e["params"]
-            r = self._read()
-            if "method" in r:
-                self.events.append(r)
-
     def trace(self, categories, during, **config):
-        """Records while during() runs and returns the events. They only ever exist in memory."""
-        self("Tracing.start", transferMode="ReturnAsStream", traceConfig={"includedCategories": categories, "excludedCategories": ["*"], **config})
+        """Records while during() runs and returns the events. They come over the connection: as a stream, Chromium would
+        put them into a file in /tmp first, with the addresses of pages in it."""
+        self("Tracing.start", transferMode="ReportEvents", traceConfig={"includedCategories": categories, "excludedCategories": ["*"], **config})
         try:
             during()
         finally:
             self("Tracing.end")
-            stream, out = self.wait("Tracing.tracingComplete")["stream"], []
-            while True:
-                r = self("IO.read", handle=stream, size=MB)
-                out.append(base64.b64decode(r["data"]) if r.get("base64Encoded") else r["data"].encode())
-                if r["eof"]:
-                    break
-            self("IO.close", handle=stream)
-        return json.loads(b"".join(out))["traceEvents"]
+            out, done = [], None
+            while not done:
+                for e in self.events:
+                    if e["method"] == "Tracing.dataCollected":
+                        out += e["params"]["value"]
+                    elif e["method"] == "Tracing.tracingComplete":
+                        done = e["params"]
+                self.events = [] if done else [r for r in [self._read()] if "method" in r]
+        if done.get("dataLossOccurred"):
+            print("the recording was too long for Chromium's memory: its first part is missing", file=sys.stderr)
+        return out
 
 
 # ---- Linux -----------------------------------------------------------------------------------------------------------
@@ -154,6 +148,14 @@ def threads(pid):
         woken = re.search(r"^voluntary_ctxt_switches:\s+(\d+)", status, re.M)
         out[tid] = (name, cpu, int(woken.group(1)) if woken else 0, inner_id(status) or tid)
     return out
+
+
+def cpu_so_far(pid, th):
+    """Nanoseconds of CPU of a process. Its own counter also has the threads that have ended, but counts in steps of 10 ms."""
+    f = read(f"/proc/{pid}/stat")
+    f = f[f.rindex(")") + 2:].split() if ")" in f else ["0"] * 13
+    alive, all_ = sum(t[1] for t in th.values()), (int(f[11]) + int(f[12])) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
+    return all_ if all_ > alive + 20_000_000 else alive
 
 
 def describe(pid, main):
@@ -218,7 +220,7 @@ def mapping_kind(path, exe):
         return "Other files"
     if base.endswith((".pak", ".dat", ".bin", ".asar")):
         return "Chromium's data files"
-    if re.search(r"\.(ttf|otf|ttc|pcf|pfb)(\.gz)?$", base) or "fontconfig" in path:
+    if re.search(r"\.(ttf|otf|ttc|pcf|pfb)(\.gz)?$", base) or "fontconfig" in path and ".so" not in base:
         return "Fonts"
     for name, rx in (("Graphics driver", GRAPHICS), ("Desktop libraries (GTK, X11)", DESKTOP), ("Sound and video libraries", SOUND)):
         if rx.search(base):
@@ -269,8 +271,10 @@ def gpu_memory(pid):
         t = read(f)
         client = re.search(r"^drm-client-id:\s*(\S+)", t, re.M)
         if client:
-            size = {k: int(n) * {"KiB": 1, "MiB": 1024, "": 1 / 1024}[u] for k, n, u in re.findall(r"^drm-(resident|total)-\w+:\s*(\d+)\s*(KiB|MiB|)$", t, re.M)}
-            seen[client.group(1)] = size.get("resident", size.get("total", 0))
+            size = collections.Counter()
+            for k, n, u in re.findall(r"^drm-(resident|total)-\w+:\s*(\d+)\s*(KiB|MiB|)$", t, re.M):
+                size[k] += int(n) * {"KiB": 1, "MiB": 1024, "": 1 / 1024}[u]
+            seen[client.group(1)] = size["resident"] if "resident" in size else size["total"]
     return round(sum(seen.values()))
 
 
@@ -318,16 +322,17 @@ class Node:
 
 # ---- memory ---------------------------------------------------------------------------------------------------------
 def dump_values(events):
-    """{inner pid: {dump: effective bytes}} from Chromium's memory dump. Effective: what several owners share is split."""
+    """{inner pid: {area: (bytes, bytes that are its own)}} from Chromium's memory dump. What an area holds for another one
+    counts for the other one: the text of a script is in "web_cache" and not once more in "partition_alloc"."""
     out = collections.defaultdict(dict)
     for e in events:
         if e.get("ph") != "v":
             continue
         for name, a in e["args"]["dumps"].get("allocators", {}).items():
             at = a.get("attrs", {})
-            v = at.get("effective_size") or at.get("size")
-            if v and v.get("type") == "scalar":
-                out[e["pid"]][name] = int(v["value"], 16)
+            size, own = ((int(at[k]["value"], 16) if at.get(k, {}).get("type") == "scalar" else None) for k in ("size", "effective_size"))
+            if size or own:
+                out[e["pid"]][name] = size or own, own or 0
     return out
 
 
@@ -335,48 +340,56 @@ SPACES = {"old_space": "JavaScript objects that stay", "new_space": "young JavaS
           "new_large_object_space": "young large objects", "code_space": "compiled code", "code_large_object_space": "large compiled code",
           "trusted_space": "bytecode and code data", "trusted_large_object_space": "large bytecode", "read_only_space": "V8's own constants",
           "shared_space": "shared objects"}
+PARTITIONS = {"array_buffer": "ArrayBuffers", "buffer": "strings and buffers", "fast_malloc": "Blink's C++ objects", "layout": "layout"}
+AREAS = {"blink_gc": ("Page elements (Blink)", "DOM, styles, layout"), "blink_objects": ("Page elements (Blink)", "DOM, styles, layout"),
+         "web_cache": ("Loaded files and pictures", "loaded files (web cache)"), "skia": ("Loaded files and pictures", "drawing (Skia caches)"),
+         "canvas": ("Loaded files and pictures", "canvas pictures"), "font_caches": ("Loaded files and pictures", "font caches"),
+         "parkable_strings": ("Page data", "long strings"), "parkable_images": ("Loaded files and pictures", "pictures"),
+         "sqlite": ("Databases", "SQLite"), "leveldatabase": ("Databases", "LevelDB"), "site_storage": ("Databases", "storage of the page"),
+         "net": ("Network and media", "network"), "media": ("Network and media", "media")}
+# Not in a process's own memory: shared with others or in the graphics driver. "tracing" is this recording
+ELSEWHERE = {"shared_memory", "global", "gpu", "cc", "discardable", "tracing", "gpumemorybuffer", "viz"}
 
 
 def allocator_tree(d):
-    """Chromium's dump as a tree with names one can read. Values in KB."""
-    root, kb = Node(), lambda n: d.get(n, 0) / 1024
-    tops = {n for n in d if "/" not in n}
+    """What Chromium says about a process's own memory, with names one can read. Values in KB."""
+    root, own, size = Node(), (lambda n: d.get(n, (0, 0))[1] / 1024), (lambda n: d.get(n, (0, 0))[0] / 1024)
     for iso in ("main", "workers", "utility", "shared"):
         base, name = f"v8/{iso}", {"main": "the page", "workers": "workers", "utility": "Node.js", "shared": "shared"}[iso]
-        whole = kb(base)
-        if not whole:
-            continue
         used = 0
         for n in d:
             m = re.fullmatch(re.escape(base) + r"/(?:heap/)?(\w+_space)", n)
             if m:
-                root.add(["JavaScript (V8)", name, SPACES.get(m.group(1), m.group(1))], kb(n))
-                used += kb(n)
-        if whole > used:
-            root.add(["JavaScript (V8)", name, "V8's bookkeeping"], whole - used)
-    if kb("blink_gc"):
-        root.add(["Page elements (Blink)", "DOM, styles, layout"], kb("blink_gc"))
-    if kb("malloc"):
-        frag = max(0, kb("malloc") - kb("malloc/allocated_objects"))
-        root.add(["C++ objects (malloc)", "in use"], kb("malloc") - frag)
-        root.add(["C++ objects (malloc)", "free, kept for later"], frag)
-    parts = sorted((n for n in d if re.fullmatch(r"partition_alloc/partitions/\w+", n)), key=lambda n: -d[n])
-    for n in parts:
-        root.add(["Page data (PartitionAlloc)", {"array_buffer": "ArrayBuffers", "buffer": "strings and buffers", "fast_malloc": "Blink's C++ objects",
-                                                 "layout": "layout"}.get(n.rsplit("/", 1)[1], n.rsplit("/", 1)[1])], kb(n))
-    for n, name in (("skia", "drawing (Skia caches)"), ("cc", "drawn tiles (cc)"), ("canvas", "canvas pictures"), ("gpu", "graphics buffers"), ("web_cache", "loaded files (web cache)"),
-                    ("font_caches", "font caches"), ("sqlite", "databases (SQLite)"), ("leveldatabase", "databases (LevelDB)"), ("media", "media"), ("net", "network"),
-                    ("discardable", "discardable"), ("shared_memory", None), ("global", None)):
-        if name and n in tops and kb(n):
-            root.add(["Pictures, files, caches", name], kb(n))
+                root.add(["JavaScript (V8)", name, SPACES.get(m.group(1), m.group(1))], own(n))
+                used += own(n)
+        if own(base) > used:
+            root.add(["JavaScript (V8)", name, "V8's bookkeeping"], own(base) - used)
+    for area, name in (("malloc", "C++ objects (malloc)"), ("partition_alloc", "Page data")):
+        # What V8, the web cache and others took from here is under their names. Chromium leaves it in this one as well
+        lent = sum(size(n) for n in d if n.startswith(area + "/allocated_objects/__"))
+        whole = max(0, own(area) - lent)
+        free = sum(own(n) for n in d if re.fullmatch(area + r"/partitions", n))
+        used = max(0, whole - free)
+        parts = {n.rsplit("/", 1)[1]: size(n) for n in d if re.fullmatch(area + r"/allocated_objects/partitions/\w+", n)} if area == "partition_alloc" else {}
+        for n, v in parts.items():
+            root.add([name, "in use", PARTITIONS.get(n, n)], used * v / (sum(parts.values()) or 1))
+        if not parts:
+            root.add([name, "in use"], used)
+        root.add([name, "free, kept for later"], whole - used)
+    for n in d:
+        if "/" not in n and n not in ("v8", "malloc", "partition_alloc") and n not in ELSEWHERE:
+            root.add(AREAS.get(n, ("Other parts of Chromium", n)), own(n))
     return root
 
 
-def memory_tree(m, alloc):
+OTHERS = {"launcher", "ffmpeg", "overlay", "camera", "other"}
+
+
+def memory_tree(m, alloc, kind="main"):
     """One process in KB. Linux gives the sizes, Chromium what is inside its own part."""
-    root = Node()
-    root.add(["Program (Chromium)", "code, can be read again"], m["code"])
-    root.add(["Program (Chromium)", "changed at the start, own copy"], m["relocated"])
+    root, program = Node(), "Program" if kind in OTHERS else "Program (Chromium)"
+    root.add([program, "code, can be read again"], m["code"])
+    root.add([program, "changed at the start"], m["relocated"])
     for kind, names in m["files"].items():
         for name, v in names.items():
             root.add([kind, name], v)
@@ -387,7 +400,7 @@ def memory_tree(m, alloc):
     known = alloc.total() if alloc else 0
     if known:
         if known > m["anon"]:
-            alloc.scale(m["anon"] / known)  # reserved, but not all of it is in RAM
+            alloc.scale(m["anon"] / known)  # reserved, but not all of it is in RAM: how much, is "known" in the recording
         for name, k in alloc.kids.items():
             root.kids[name] = k
     rest = m["anon"] - min(known, m["anon"])
@@ -399,18 +412,22 @@ def memory_tree(m, alloc):
 # ---- CPU ------------------------------------------------------------------------------------------------------------
 WRAPPERS = {"ThreadController active", "AsyncTask Run", "v8.callFunction", "v8.run", "SimpleWatcher::OnHandleReady", "ThreadPool_RunTask", "BlinkScheduler_PerformMicrotaskCheckpoint",
             "ScopedBlockingCall", "ScopedBlockingCallWithBaseSyncPrimitives", "SequenceManager::DoIdleWork", "ThreadPoolDelayedTask"}
-OUR_MEASURING = re.compile(r"perfetto|tracing\.mojom|memory_instrumentation|cpu_profiler|TraceLog|devtools_", re.I)
+OUR_MEASURING = re.compile(r"perfetto|tracing\.mojom|memory_instrumentation|cpu_?profiler|TraceLog|devtools_|DevToolsSession", re.I)
+LOOPS = {"ThreadController active", "SequenceManager::DoIdleWork"}  # the profiler wakes these up without any work
 
 
 def script(url):
     """A script's file name. Never the address of a page: it can name a server or a channel."""
     if not url:
         return ""
-    if url.startswith("blob:"):
-        return "blob script"
-    path = urllib.parse.urlparse(url).path
-    base = path.rsplit("/", 1)[-1]
-    return base if re.search(r"\.(m?js|cjs|wasm)$", base) else "script in the page"
+    if url.startswith(("blob:", "data:")):
+        return "script made by the page"
+    if url.startswith(("node:", "electron/")):
+        return "Node.js and Electron"
+    base = re.split(r"[?#]", url)[0].rsplit("/", 1)[-1]
+    if re.fullmatch(r"(Extracted)?WebpackModule\d+", base):
+        return "Discord module changed by Vencord"
+    return base if re.search(r"\.(m?js|cjs|wasm)$|^(Vencord|Vesktop)\w*$", base) else "script in the page"
 
 
 def slice_name(e):
@@ -469,9 +486,11 @@ def cpu_trees(events):
         root, js = Node(), samples.get(key, [])
         times = [s[0] for s in js]
         list_.sort(key=lambda e: (e["ts"], -e["dur"]))
-        stack = []  # [end, names, own CPU, start, inner intervals]
+        stack = []  # [end, names, own CPU, start, inner intervals, not to be counted, the name in the recording]
         def leave(top):
-            end, path, own, start, inner = top
+            end, path, own, start, inner, skip, raw = top
+            if skip or raw in LOOPS and not inner:
+                return
             node = root.at(path)
             # JavaScript that ran in this box and in none of the boxes inside it
             i, found, total = bisect.bisect_left(times, start), collections.Counter(), 0
@@ -492,40 +511,44 @@ def cpu_trees(events):
             if stack:
                 stack[-1][2] -= e["tdur"]
                 stack[-1][4].append((e["ts"], e["ts"] + e["dur"]))
-            stack.append([e["ts"] + e["dur"], up + ((name,) if name and (not up or up[-1] != name) else ()), e["tdur"], e["ts"], []])
+            skip = bool(stack and stack[-1][5] or OUR_MEASURING.search(name or e["name"]))
+            stack.append([e["ts"] + e["dur"], up + ((name,) if name and (not up or up[-1] != name) else ()), e["tdur"], e["ts"], [], skip, e["name"]])
         while stack:
             leave(stack.pop())
-        for name in [n for n in root.kids if OUR_MEASURING.search(n)]:
-            del root.kids[name]
         result[key] = names.get(key, ""), root
     return names, result
 
 
-def cpu_tree(before, after, secs, inner_pid, names, traced):
-    """One process in thousandths of a core. The widths are Linux's, the parts inside a thread are the recording's."""
-    root, woken = Node(), 0
+def merge(to, frm):
+    to.v += frm.v
+    for n, k in frm.kids.items():
+        merge(to.kids.setdefault(n, Node()), k)
+
+
+def cpu_tree(before, after, ended, secs, inner_pid, names, traced):
+    """One process in thousandths of a core. The widths are Linux's, the parts inside are the recording's. Threads go by
+    their names: after a reload Discord's helpers are new threads, with new numbers."""
+    plain = lambda n: re.sub(r"[ /_-]?\d+$", "", n)
+    shapes = {}
+    for (pid, _), (name, shape) in traced.items():
+        if pid == inner_pid:
+            merge(shapes.setdefault(plain(name), Node()), shape)
+    root, woken, share = Node(), 0, collections.Counter()
     for tid, (comm, cpu, wakes, inner) in after.items():
         old = before.get(tid, (comm, 0, 0, inner))
-        share = (cpu - old[1]) / 1e9 / secs * 1000
+        name = names.get((inner_pid, inner)) or next((n for n in shapes if n[:15] == plain(comm) or n[:15] == comm), comm)
         woken += wakes - old[2]
-        if share <= 0:
-            continue
-        name = names.get((inner_pid, inner)) or comm
-        if "Perfetto" in name:
-            continue
-        name = re.sub(r"[ /_-]?\d+$", "", name)
-        shape = traced.get((inner_pid, inner), ("", None))[1]
-        node = root.at([name])
+        if "Perfetto" not in name:
+            share[plain(name)] += max(0, cpu - old[1]) / 1e9 / secs * 1000
+    share["threads that have ended"] = ended / 1e9 / secs * 1000
+    for name, v in share.items():
+        shape = shapes.get(name)
         whole = shape.total() if shape else 0
-        if whole <= 0:
-            node.v += share
-            continue
-        def merge(to, frm):
-            to.v += frm.v
-            for n, k in frm.kids.items():
-                merge(to.kids.setdefault(n, Node()), k)
-        shape.scale(share / whole)
-        merge(node, shape)
+        if whole > 0:
+            shape.scale(v / whole)
+            merge(root.at([name]), shape)
+        elif v > 0:
+            root.at([name]).v += v
     return root, round(woken / secs)
 
 
@@ -534,6 +557,17 @@ def attach(dt):
     """A session with Discord's page, or None."""
     page = next((t for t in dt("Target.getTargets")["targetInfos"] if t["type"] == "page" and "discord.com" in t["url"]), None)
     return page and dt("Target.attachToTarget", targetId=page["targetId"], flatten=True)["sessionId"]
+
+
+MARK = "frame-cord-cost-map"
+
+
+def mark(dt):
+    """Leaves a mark in the recording, which tells the process that holds Discord's page from other renderers."""
+    session = attach(dt)
+    if session:
+        dt("Runtime.evaluate", session, expression=f"performance.mark('{MARK}'); performance.clearMarks('{MARK}')")
+        dt("Target.detachFromTarget", sessionId=session)
 
 
 def load_again(dt):
@@ -575,7 +609,7 @@ def heap_by_script(dt, secs):
 
 # ---- commands --------------------------------------------------------------------------------------------------------
 def look_inside(dt, o):
-    """Memory by allocator and CPU by task and function: (dumps, thread names, trees)."""
+    """Memory by allocator and CPU by task and function: (dumps, thread names, trees, inner pid of Discord's page)."""
     try:
         dumps = dump_values(dt.trace(["disabled-by-default-memory-infra"], lambda: dt("Tracing.requestMemoryDump", levelOfDetail="detailed"),
                                      memoryDumpConfig={"triggers": []}))
@@ -584,11 +618,12 @@ def look_inside(dt, o):
         dumps = {}
 
     def watch():
+        mark(dt)
         if o.load:
             load_again(dt)
         time.sleep(o.secs if o.load else min(o.secs, 10))
-    names, traced = cpu_trees(dt.trace(CPU_CATEGORIES, watch, recordMode="recordAsMuchAsPossible"))
-    return dumps, names, traced
+    events = dt.trace(CPU_CATEGORIES, watch, recordMode="recordAsMuchAsPossible")
+    return dumps, *cpu_trees(events), next((e["pid"] for e in events if e["name"] == MARK), None)
 
 
 def record(o):
@@ -598,28 +633,44 @@ def record(o):
     pids = family(main)
     # 1. undisturbed: only /proc is read
     start = {p: threads(p) for p in pids}
+    so_far = {p: cpu_so_far(p, th) for p, th in start.items()}
     t0 = time.monotonic()
     if o.load:
         load_again(dt)
     time.sleep(max(0, o.secs - (time.monotonic() - t0)))
-    secs, end = time.monotonic() - t0, {p: threads(p) for p in pids}
+    secs, now = time.monotonic() - t0, family(main)
+    for p in pids.keys() - now.keys():
+        print(f"ended while it was measured, not in the result: {pids[p][1]}", file=sys.stderr)
+    pids = now
+    end = {p: threads(p) for p in pids}
+    all_cpu = {p: cpu_so_far(p, end[p]) - so_far.get(p, 0) for p in pids}
     ram = {p: memory(p) for p in pids}
     gpu = {p: gpu_memory(p) for p in pids}
     inner = {p: inner_id(read(f"/proc/{p}/status")) or p for p in pids}
     # 2. what is inside, from Chromium
-    dumps, names, traced = {}, {}, {}
+    dumps, names, traced, discord = {}, {}, {}, None
     if not o.beside_a_game:
-        dumps, names, traced = look_inside(dt, o)
+        dumps, names, traced, discord = look_inside(dt, o)
+    pages = [p for p in pids if pids[p][0] == "renderer"]
+    if pages:
+        page_pid = next((p for p in pages if discord in (p, inner[p])), None) or max(pages, key=lambda p: ram[p]["pss"])
+        pids.update({p: ("web", "Another page") for p in pages if p != page_pid})
     out = []
     for p, (kind, title) in sorted(pids.items()):
         d = dumps.get(p) or dumps.get(inner[p])
-        mt = memory_tree(ram[p], allocator_tree(d) if d else None)
-        ct, woken = cpu_tree(start[p], end[p], secs, p if any(k[0] == p for k in names) else inner[p], names, traced)
+        said = allocator_tree(d) if d else None
+        named = round(said.total()) if said else 0  # before it is fitted to what is really in RAM
+        mt = memory_tree(ram[p], said, kind)
+        old = start.get(p, {})
+        alive = sum(max(0, t[1] - old.get(i, (0, 0))[1]) for i, t in end[p].items())
+        ended = all_cpu[p] - alive if all_cpu[p] > alive + 20_000_000 else 0
+        ct, woken = cpu_tree(old, end[p], ended, secs, p if any(k[0] == p for k in names) else inner[p], names, traced)
         m = ram[p]
         if not m["pss"] and not ct.total():
             continue
         out.append({"kind": kind, "title": title, "threads": len(end[p]), "woken": woken, "gpu": gpu[p],
-                    **{k: m[k] for k in ("pss", "uss", "rss", "swap", "droppable")},
+                    **{k: m[k] for k in ("pss", "uss", "rss", "swap", "droppable", "anon")}, "named": named,
+                    "areas": {n: [round(v / 1024) for v in x] for n, x in (d or {}).items() if x[0] >= MB and re.fullmatch(r"\w+(/allocated_objects|/partitions(/\w+)?)?", n)},
                     "ram": mt.out(title, max(48, mt.total() / 700)), "cpu": ct.out(title, max(0.02, ct.total() / 700))})
     heap = heap_by_script(dt, 30) if o.heap else None
     mem = {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+) kB", read("/proc/meminfo"), re.M)}
@@ -644,10 +695,10 @@ def say(r):
 
 
 def page(o):
-    pack = lambda files: json.dumps([json.load(open(f)) for f in files], separators=(",", ":")).replace("</", "<\\/")
+    pack = lambda files: json.dumps([json.load(open(f)) for f in files], separators=(",", ":")).replace("<", "\\u003c")
     template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cost-map.html")).read()
     with open(o.out, "w") as f:
-        f.write(template.replace("/*RECORDINGS*/[]", pack(o.files)).replace("/*LAB*/[]", pack(o.lab)))
+        f.write(re.sub(r"/\*(RECORDINGS|LAB)\*/\[\]", lambda m: pack(o.files if m.group(1) == "RECORDINGS" else o.lab), template))
     print("written:", o.out)
 
 
