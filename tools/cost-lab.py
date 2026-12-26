@@ -41,7 +41,7 @@ VARIANTS = {
     "loaded files not kept": (["--disable-features=MemoryCacheStrongReference"], {}, None, 60, "60 s later"),
     "60 s after a clean-up signal": ([], {}, CLEAN_UP, 60, "60 s later"),
     # What a kind of file costs: the page is loaded once more, without it
-    "loaded again": ([], {}, []),
+    "loaded again": ([], {}, [], 0),
     "loaded again without fonts": ([], {}, ["*.woff*", "*.ttf*", "*.otf*"], 0, "loaded again"),
     "loaded again without pictures": ([], {}, ["*.png*", "*.jp*g*", "*.webp*", "*.avif*", "*.gif*", "*.svg*"], 0, "loaded again"),
     "loaded again without sound and video": ([], {}, ["*.mp3*", "*.ogg*", "*.wav*", "*.mp4*", "*.webm*"], 0, "loaded again"),
