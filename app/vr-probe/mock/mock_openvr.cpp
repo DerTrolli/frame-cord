@@ -73,6 +73,7 @@
 //   kbchar QUEUE HEX [foreign]              typed text. QUEUE: global, window or both. foreign: another program's value
 //   kbdone QUEUE | kbclosed QUEUE           only the events
 //   kbgone                                  the keyboard disappears without an event
+//   kbother 0|1                             only the replacement goes or comes, whatever SteamVR's does
 // "KEYBOARD steam=0 replacement=1" is logged when one of the two comes or goes.
 #include <openvr.h>
 
@@ -403,6 +404,7 @@ bool world_line(const std::string &line) {
     if ((c == "kbdone" || c == "kbclosed") && is >> a)
         return keyboard_event(a, keyboard_ev(c == "kbdone" ? VREvent_KeyboardDone : VREvent_KeyboardClosed, g_kb.user)), true;
     if (c == "kbshow") return keyboard_visible(KB_STEAM, true), laser(), true;
+    if (c == "kbother") return is >> a, keyboard_visible(KB_OTHER, a == "1"), laser(), true;
     if (c == "kbgone") {
         for (int i = 0; i < 4; i++) keyboard_visible(i, false);
         return laser(), true;

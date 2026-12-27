@@ -16,6 +16,7 @@
 
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <string>
 
 // The keyboard's part of an event. A copy: openvr.h packs events so that it is not where its 64 bit fields want to be.
@@ -128,7 +129,7 @@ public:
             // SteamVR's own does not count as visible any more, whatever SteamVR says about it.
             if (state_ == ASKED) return;
             if (now_() - t0_ < RIGHT_AFTER) {
-                if (k.uUserValue == uv_ && !closed_key_ && seen_key_ != REPLACEMENT) closed_key_ = seen_key_;
+                if (k.uUserValue == uv_ && !closed_key_) closed_key_ = seen_key_ != REPLACEMENT ? seen_key_ : first_visible(1);
                 return;
             }
             state_ = IDLE, ours_t_ = now_();
@@ -204,13 +205,21 @@ private:
              k.overlayHandle == vr::k_ulOverlayHandleInvalid ? "no overlay" : k.overlayHandle == window_ ? "our window" : "another overlay",
              k.uUserValue == uv_ ? "with our value" : "without our value");
     }
-    vr::VROverlayHandle_t find() {
-        for (const char *key : KEYS) {
-            if (key == closed_key_) continue;
+    // The first visible one, 1: of SteamVR's own. Null: none
+    const char *first_visible(size_t from, vr::VROverlayHandle_t *handle = nullptr) {
+        for (size_t i = from; i < std::size(KEYS); i++) {
+            if (KEYS[i] == closed_key_) continue;
             vr::VROverlayHandle_t h = vr::k_ulOverlayHandleInvalid;
-            if (ov_->FindOverlay(key, &h) == vr::VROverlayError_None && ov_->IsOverlayVisible(h)) return seen_key_ = key, h;
+            if (ov_->FindOverlay(KEYS[i], &h) != vr::VROverlayError_None || !ov_->IsOverlayVisible(h)) continue;
+            if (handle) *handle = h;
+            return KEYS[i];
         }
-        return vr::k_ulOverlayHandleInvalid;
+        return nullptr;
+    }
+    vr::VROverlayHandle_t find() {
+        vr::VROverlayHandle_t h = vr::k_ulOverlayHandleInvalid;
+        if (const char *key = first_visible(0, &h)) seen_key_ = key;
+        return h;
     }
     void attempt(Way way, double t) {
         way_ = way, state_ = ASKED, t0_ = t, from_ = -1, closed_key_ = nullptr, tried_++;

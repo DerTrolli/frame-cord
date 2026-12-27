@@ -1603,6 +1603,23 @@ test("keyboard: a replacement takes over during the press: the press's second re
     } finally { await s.close(); }
 });
 
+test("keyboard: a replacement comes before SteamVR's is closed, and that one still counts as visible: closed with the replacement", async () => {
+    const s = await world();
+    try {
+        await opened(s);
+        s.event("kbother 1");
+        await sleep(120);
+        s.event("kbclosed global");
+        await sleep(2100);
+        eq(got(s, "kbd_closed"), 0, "the replacement is there");
+        s.event("kbother 0");
+        await s.msg(m => m.t === "kbd_closed", "closed", 2500);
+        s.aim("right", onKeyboard(s, 0, 0));
+        await sleep(600);
+        eq(s.laser(), [], "no laser where nothing is");
+    } finally { await s.close(); }
+});
+
 test("keyboard: another press while none is visible asks at once", async () => {
     const s = await world();
     try {

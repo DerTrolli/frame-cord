@@ -5,7 +5,7 @@ Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#rel
 ## Next update (no version yet)
 Prepared, not released. Tested with stand-ins for the headset only.
 
-- **One press asks for the keyboard once.** It asked twice, and the second time could bring Steam's own keyboard back over an installed one. An installed keyboard is not moved any more either. Whether this makes the installed keyboard open is not known.
+- **A press asks for the keyboard once.** It could ask twice, and the second time could bring Steam's own keyboard back over an installed one. An installed keyboard is not moved any more either. Whether this makes the installed keyboard open is not known.
 - The log says which keyboard is visible for five seconds after a text field was pressed.
 
 ## 0.29.0 (Dec 26)
