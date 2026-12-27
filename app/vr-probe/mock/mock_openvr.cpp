@@ -66,11 +66,15 @@
 // target of the laser, 0.8 x 0.32 m, where SetKeyboardTransformAbsolute put it. Lines:
 //   kb plain|overlay|never|error|replaced   which call brings one: ShowKeyboard (default), only ShowKeyboardForOverlay,
 //                                           neither, ShowKeyboard fails, or SteamVR's is closed at once for a replacement
+//   kb takeover HIDE SHOW                   a replacement takes over: SteamVR's is there at once, HIDE ms later it is closed,
+//                                           SHOW ms later the replacement is there. One that is asked for meanwhile stays
 //   kb busy|stuck                           both calls fail (KeyboardAlreadyInUse); closed at once but still "visible"
 //   kbshow                                  SteamVR's keyboard appears: late, or because another program asked for it
 //   kbchar QUEUE HEX [foreign]              typed text. QUEUE: global, window or both. foreign: another program's value
 //   kbdone QUEUE | kbclosed QUEUE           only the events
 //   kbgone                                  the keyboard disappears without an event
+//   kbother 0|1                             only the replacement goes or comes, whatever SteamVR's does
+// "KEYBOARD steam=0 replacement=1" is logged when one of the two comes or goes.
 #include <openvr.h>
 
 #include <algorithm>
@@ -212,6 +216,9 @@ struct Keyboard {
     bool visible[4] = {};
     uint64_t user = 0;
     Mat at = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -1}}};
+    int hide = 0, show = 0;                       // takeover: ms after since
+    std::chrono::steady_clock::time_point since;
+    bool hides = false, shows = false;            // takeover: still to come
 } g_kb;
 VREvent_t ev(EVREventType t);
 VREvent_t mouse(EVREventType t, float x, float y, uint32_t button);
@@ -257,7 +264,9 @@ void laser() {
     if (best && std::fabs(bx - g_world.x) + std::fabs(by - g_world.y) > 0.5f) send(best, mouse(VREvent_MouseMove, g_world.x = bx, g_world.y = by, 0));
 }
 void keyboard_visible(int i, bool on) {
+    const bool changed = g_kb.visible[i] != on;
     g_kb.visible[i] = on;
+    if (changed) rec("KEYBOARD steam=%d replacement=%d", g_kb.visible[KB_STEAM], g_kb.visible[KB_OTHER]);
     Place &p = g_place[KB + i];
     p.shown = p.takes_mouse = on, p.at = g_kb.at;
     g_width[KB + i] = 0.8f;
@@ -277,10 +286,27 @@ VREvent_t keyboard_ev(EVREventType t, uint64_t user, const std::string &hex = ""
     for (size_t i = 0; i < 7 && i * 2 + 1 < hex.size(); i++) e.data.keyboard.cNewInput[i] = (char)std::stoi(hex.substr(i * 2, 2), nullptr, 16);
     return e;
 }
+// What the replacement has to do by now. Called wherever somebody looks at the keyboards.
+void keyboard_tick() {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_kb.since).count();
+    if (g_kb.hides && ms >= g_kb.hide) {
+        g_kb.hides = false;
+        keyboard_visible(KB_STEAM, false);
+        keyboard_event("global", keyboard_ev(VREvent_KeyboardClosed, g_kb.user));
+    }
+    if (g_kb.shows && ms >= g_kb.show) g_kb.shows = false, keyboard_visible(KB_OTHER, true);
+}
 // A call that asks for a keyboard. overlay: ShowKeyboardForOverlay.
 EVROverlayError keyboard_asked(bool overlay, uint64_t user) {
     const std::string &m = g_kb.mode;
+    keyboard_tick();
     g_kb.user = user;
+    if (m == "takeover" && !overlay) {
+        if (!g_kb.shows && !g_kb.visible[KB_OTHER]) g_kb.hides = g_kb.shows = true, g_kb.since = std::chrono::steady_clock::now();
+        keyboard_visible(KB_STEAM, true);
+        g_global.push_back(ev(VREvent_KeyboardOpened_Global));
+        return laser(), VROverlayError_None;
+    }
     if (m == "busy" || (!overlay && m == "error")) return VROverlayError_KeyboardAlreadyInUse;
     if (overlay ? m == "overlay" || m == "error" : m == "plain") {
         keyboard_visible(KB_STEAM, true);
@@ -369,7 +395,7 @@ bool world_line(const std::string &line) {
         }
         return laser(), true;
     }
-    if (c == "kb") return is >> g_kb.mode, true;
+    if (c == "kb") return is >> g_kb.mode >> g_kb.hide >> g_kb.show, true;
     if (c == "kbchar" && is >> a) {
         std::string hex, who;
         is >> hex >> who;
@@ -378,6 +404,7 @@ bool world_line(const std::string &line) {
     if ((c == "kbdone" || c == "kbclosed") && is >> a)
         return keyboard_event(a, keyboard_ev(c == "kbdone" ? VREvent_KeyboardDone : VREvent_KeyboardClosed, g_kb.user)), true;
     if (c == "kbshow") return keyboard_visible(KB_STEAM, true), laser(), true;
+    if (c == "kbother") return is >> a, keyboard_visible(KB_OTHER, a == "1"), laser(), true;
     if (c == "kbgone") {
         for (int i = 0; i < 4; i++) keyboard_visible(i, false);
         return laser(), true;
@@ -914,7 +941,7 @@ public:
     }
     bool IsOverlayVisible(VROverlayHandle_t h) override {
         std::lock_guard<std::recursive_mutex> l(g_mu);
-        if (h >= KB && h < KB + 4) return g_kb.visible[h - KB];
+        if (h >= KB && h < KB + 4) return keyboard_tick(), g_kb.visible[h - KB];
         return (h == g_fc_dash && g_fc_visible) || (h == g_fc_bar && g_bar_visible);
     }
     EVROverlayError FindOverlay(const char *key, VROverlayHandle_t *h) override {
@@ -1004,6 +1031,7 @@ public:
     void HideKeyboard() override {
         rec("HideKeyboard");
         std::lock_guard<std::recursive_mutex> l(g_mu);
+        g_kb.hides = g_kb.shows = false;
         for (int i = 0; i < 4; i++)
             if (g_kb.visible[i]) {
                 keyboard_visible(i, false);
