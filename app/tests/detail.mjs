@@ -127,7 +127,9 @@ const runs = fs.existsSync(folder) ? fs.readdirSync(folder).sort() : [];
 check("a folder for each time it was on, also twice in one second", runs.length === 3, JSON.stringify(runs) + out.slice(-1500));
 if (process.env.FC_KEEP) fs.cpSync(folder, process.env.FC_KEEP, { recursive: true });
 const read = run => fs.readFileSync(path.join(folder, run, "log.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
-const log = runs[0] ? read(runs[0]) : [], again = runs[2] ? read(runs[2]) : [];
+const log = runs[0] ? read(runs[0]) : [];
+// The two that began within one moment write in threads of their own, so either can be the first to take its folder
+const again = runs.slice(1).map(read).find(r => r.at(-1)?.why === "quit") ?? [];
 const of = k => log.filter(l => l.k === k);
 const last = k => of(k).at(-1) ?? {};
 const events = of("event").map(e => e.what);
