@@ -42,7 +42,7 @@ public:
     }
     void button(Surface s, bool down, float x, float y, uint32_t b) {
         flush();
-        if (down) on(s), held_[s] |= b;
+        if (down) on(s), held_[s] |= b, presses_++;
         else held_[s] &= ~b;
         line(down ? "{\"t\":\"mouse\",\"k\":\"down\",\"x\":%.1f,\"y\":%.1f,\"b\":%u}" : "{\"t\":\"mouse\",\"k\":\"up\",\"x\":%.1f,\"y\":%.1f,\"b\":%u}", x_ = x, y_ = y, b);
     }
@@ -51,6 +51,7 @@ public:
         line("{\"t\":\"scroll\",\"dx\":%.3f,\"dy\":%.3f}", dx, dy);
     }
     uint32_t held(Surface s) const { return held_[s]; }
+    uint32_t presses() const { return presses_; }  // so far
     Surface surface() const { return surface_; }
     // Lets go of what is still pressed there: the surface went away, or the release got lost.
     void release(Surface s) {
@@ -64,7 +65,7 @@ private:
     Surface surface_ = NOWHERE;
     bool pending_ = false;
     float x_ = 0, y_ = 0;
-    uint32_t held_[3] = {};
+    uint32_t held_[3] = {}, presses_ = 0;
     template <class... A> void line(const char *fmt, A... a) {
         char b[160];
         snprintf(b, sizeof b, fmt, a...);
@@ -159,7 +160,7 @@ public:
             const bool own = shown_ && !away_ && !closing_ && open_.locked && open_.clicks() && page_->surface() != Page::TAB;
             return send_(own ? "{\"t\":\"kbd_none\",\"once\":1}" : "{\"t\":\"kbd_closed\"}");
         }
-        kbd_.show(desc, flags, now_());
+        kbd_.show(desc, flags, now_(), page_->presses(), game_was_);
     }
     bool keyboard_active() const { return kbd_.active(); }
     void keyboard_event(const vr::VREvent_t &e, WinKeyboard::Queue q) { kbd_.event(e, q); }

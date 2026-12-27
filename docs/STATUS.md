@@ -140,11 +140,14 @@ The [test round](DEVICE.md#test-round-for-0290), Dec 27, with detailed logging o
 | 3. Go Live, in a call with others | "stream works, colors are correct now". Microphone and the others' voices work. No message about software encoding "i think": the recording has to say |
 | 4 to 8. Stick, tracked hands, Beat Saber | Not reported yet |
 
-**New: the installed keyboard does not open.** The owner replaced SteamVR's keyboard with Full Keyboard. A field in our window brings Steam's own instead. The cause is **not known**. What we know:
+**New: the installed keyboard does not open.** The owner replaced SteamVR's keyboard with Full Keyboard. In Steam's own search field it opens. A field in Frame Cord brings Steam's own instead. Not known: whether that was the floating window or the flat one, and whether the Steam menu was open. **The cause is not proven.** Looked into on Dec 27, against the mock:
 
-- The helper asks with `ShowKeyboard`, and Steam's own keyboard counts as visible within the same millisecond (recording of 0.28.0, once). It is then put under the window at once with `SetKeyboardTransformAbsolute`. If a replacement takes over a moment later, that call could bring Steam's own back in front: others saw that placing it makes it appear ([finding 8](OVERLAY-WINDOW.md#4-findings-that-shape-the-design)). **A guess, not tested.**
-- In that recording the keyboard was closed again 12 ms after it opened, because the page said that the field had lost the focus. Nobody reported it then.
-- Full Keyboard's repository and documents stay closed to us: its licence forbids use with Claude. What we need has to come from our own log, from SteamVR's interface and from what the owner sees.
+- **Best guess: the replacement does not react to the way we ask.** Steam's search field very likely opens its keyboard inside Steam's own interface, we ask through SteamVR (`ShowKeyboard`). If the replacement only listens to the first, no change of timing helps. The second call, `ShowKeyboardForOverlay`, has very likely never been made on this headset, because the first one always brought a keyboard.
+- **A fault of ours, certain, but not shown to be the cause:** one press asks twice, when the trigger goes down and when it comes up. If a replacement has closed Steam's keyboard in between and is not there itself yet, the second request brings Steam's back. In the mock both are visible then, and the owner saw only Steam's. **Repaired for the next update**, together with a rule never to place a replacement.
+- **Placing Steam's keyboard is a weaker suspect than first written here:** it happens in the same moment as the request, before any replacement can take over.
+- **0.29.0 logs only the first keyboard that is visible.** A line that names Steam's does not prove that Steam's stayed. The next update logs every change for 5 s after a request ([how to read it](OVERLAY-WINDOW.md#the-keyboard-of-a-field-in-the-window)).
+- **In the recording of 0.28.0** the keyboard was closed again 12 ms after it opened, because the page said that the field had lost the focus. What was pressed is not in the recording. A dialog that takes the focus from its own field does the same in our test page. Nobody reported it.
+- **Full Keyboard's repository and documents stay closed to us:** its licence forbids use with Claude. What we need has to come from our own log, from SteamVR's interface and from what the owner sees.
 
 ### frame.25 on the headset
 

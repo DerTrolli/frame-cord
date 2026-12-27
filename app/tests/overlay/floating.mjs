@@ -1563,9 +1563,9 @@ test("keyboard: SteamVR's is closed at once and a replacement is there: that is 
     const s = await world();
     try {
         await mode(s, "replaced");
-        await opened(s);
+        ask(s);
         await sleep(600);
-        eq([got(s, "kbd_closed"), got(s, "kbd_none"), askedOverlay(s), hidden(s)], [0, 0, 0, 0], "still open");
+        eq([asked(s), got(s, "kbd_closed"), got(s, "kbd_none"), askedOverlay(s), hidden(s), placed(s)], [1, 0, 0, 0, 0, 0], "still open, in its own place");
         s.event("kbclosed global");  // a second one, right after: the replacement is visible
         await sleep(300);
         eq(got(s, "kbd_closed"), 0, "still open");
@@ -1573,6 +1573,46 @@ test("keyboard: SteamVR's is closed at once and a replacement is there: that is 
         const t0 = Date.now();
         await s.msg(m => m.t === "kbd_closed", "closed", 3000);
         assert(Date.now() - t0 >= 900, "not at the first look");
+    } finally { await s.close(); }
+});
+
+/** Which of the two keyboards is visible, by the mock. */
+const visible = s => [...s.mocklog().matchAll(/^KEYBOARD (.*)$/gm)].pop()?.[1];
+
+test("keyboard: a replacement takes over during the press: the press's second request does not bring SteamVR's back", async () => {
+    const s = await world();
+    try {
+        await mode(s, "takeover 40 400");
+        s.aim("right", [0, 1.5, -1.2]);
+        await waitFor(() => s.laser().length === 1, 2000, "laser");
+        s.event("trigger right 1");
+        await s.msg(m => m.t === "mouse" && m.k === "down", "press");
+        ask(s);
+        await waitFor(() => visible(s) === "steam=0 replacement=0", 1000, "SteamVR's is closed");
+        await sleep(60);
+        s.event("trigger right 0");
+        await s.msg(m => m.t === "mouse" && m.k === "up", "release");
+        ask(s);
+        await waitFor(() => /replacement=1/.test(visible(s)), 1500, "the replacement");
+        await sleep(300);
+        eq([visible(s), asked(s), askedOverlay(s), hidden(s), got(s, "kbd_none"), got(s, "kbd_closed")], ["steam=0 replacement=1", 1, 0, 0, 0, 0], "it stays, alone");
+        for (const l of ["wanted, before it: .*gamepadui.keyboard hidden.*; game: none, Steam menu closed", "gamepadui.keyboard visible", "s placed", "SteamVR says closed, for no overlay, with our value", "the same press asks again", "org.framekeyboard.panel visible, valve.steam.gamepadui.keyboard hidden"])
+            assert(new RegExp("window keyboard: .*" + l).test(s.out), "in the log: " + l + "\n" + s.out.slice(-2500));
+        s.event("kbchar global 68");
+        await s.msg(m => m.t === "key", "its text");
+    } finally { await s.close(); }
+});
+
+test("keyboard: another press while none is visible asks at once", async () => {
+    const s = await world();
+    try {
+        await mode(s, "takeover 40 9000");
+        s.aim("right", [0, 1.5, -1.2]);
+        await waitFor(() => s.laser().length === 1, 2000, "laser");
+        await s.click(), ask(s);
+        await waitFor(() => visible(s) === "steam=0 replacement=0", 1000, "SteamVR's is closed");
+        await s.click(), ask(s);
+        await waitFor(() => asked(s) === 2, 300, "asked again\n" + s.out.slice(-1500));
     } finally { await s.close(); }
 });
 

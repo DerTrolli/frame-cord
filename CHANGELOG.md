@@ -2,6 +2,12 @@
 
 Since 0.26.0 Frame Cord has its own version numbers ([rules](CONTRIBUTING.md#releasing)). Before that they were `<Vesktop version>-frame.<n>`, and 1.7.3-frame.25 counts as 0.25.0. Each version is a release `app-v<version>` built by CI from `app/VERSION`. Dates are 2026. Reconstructed from the git history on Dec 17; see `git log -- app/VERSION` for the commits.
 
+## Next update (no version yet)
+Prepared, not released. Tested with stand-ins for the headset only.
+
+- **One press asks for the keyboard once.** It asked twice, and the second time could bring Steam's own keyboard back over an installed one. An installed keyboard is not moved any more either. Whether this makes the installed keyboard open is not known.
+- The log says which keyboard is visible for five seconds after a text field was pressed.
+
 ## 0.29.0 (Dec 26)
 Fixes for what the first test of 0.28.0 in the headset found, and what its recording showed. Tested here with recorded Beat Saber play and stand-ins for the headset. **Not tried on a Frame yet.**
 

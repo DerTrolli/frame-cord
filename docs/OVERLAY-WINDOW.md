@@ -142,7 +142,7 @@ These findings are lettered so that the numbers around them stay the same.
 8. **(theirs)** With the menu closed, SteamVR's keyboard opened but was not drawn. Placing it by hand shows it, but SteamVR moves it again and takes the laser. So the floating window got its own keyboard, and the menu tab keeps SteamVR's.
 
 - **K. The owner wants the installed keyboard instead of ours (Dec 24):** Steam's own, or a replacement that is installed on the headset, because of layouts and sizes. **(theirs)** There are two calls. `ShowKeyboardForOverlay` is accepted on the Frame but shows nothing during a game, the plain `ShowKeyboard` does show the keyboard there. That comes from a mod in which the game itself asks ([SkyrimVR Frame Keyboard Summoner](https://github.com/Beatboxace/SkyrimVR-frame-keyboard-summoner), read only as a search result). A user report says a SteamVR beta has repaired the first call. **Not verified:** whether a helper like ours, which is not the game, may ask while a game runs, whether the laser reaches that keyboard then, and whether the game gets its controllers back when it closes. See [step 6](#step-6-steams-keyboard-in-the-window).
-- **L.** Replacements such as Full Keyboard say that they open when a program asks SteamVR for the keyboard, if that is switched on in them. So asking SteamVR is the way that works with all of them. **Do not open or clone Full Keyboard's repository with Claude:** its licence forbids any use with Claude models. We need nothing from it.
+- **L.** Whether a replacement opens when a program asks SteamVR for the keyboard is **not verified**. The first try on the headset says no: on Dec 27 Full Keyboard did not ([what we know](STATUS.md#0290-on-the-headset)). **Do not open or clone Full Keyboard's repository with Claude:** its licence forbids any use with Claude models. We need nothing from it.
 
 **Stability**
 
@@ -217,7 +217,7 @@ Drop the opt-in once step 4 has passed. Then update README, STATUS, DECISIONS an
 **Later, not part of this:** resizing with two hands, a shared-texture path without copies, and mute by holding a fist close to the face. The fist gesture waits for the result of `fc-input-probe`.
 
 ### Step 6: Steam's keyboard in the window
-**Built Dec 24 for 0.27.0** (asked for by the owner that day, findings K and L), tested against the mock only. **Nothing of it was tried on a headset.** Ours stays as the fallback and as a choice. How it works is in sections [9](#the-keyboard-of-a-field-in-the-window) and [10](#10-how-the-app-does-it).
+**Built Dec 24 for 0.27.0** (asked for by the owner that day, findings K and L), tested against the mock only. On the headset (Dec 27) Steam's own opens, **the installed one does not** ([what we know](STATUS.md#0290-on-the-headset)). Ours stays as the fallback and as a choice. How it works is in sections [9](#the-keyboard-of-a-field-in-the-window) and [10](#10-how-the-app-does-it).
 
 1. The helper asks SteamVR for the keyboard when a field in the window is pressed: `ShowKeyboard` first, `ShowKeyboardForOverlay` with the window second.
 2. A keyboard counts only when one of the known keyboard overlays is visible. SteamVR's opened event is not enough, because "accepted but not drawn" was seen elsewhere. If neither call brings one, the page's own keyboard opens.
@@ -409,15 +409,20 @@ Options: `--no-window`, `--no-wrist` (with both, the helper behaves as in frame.
 
 ### The keyboard of a field in the window
 
-In `keyboard.hpp`. **Nothing of it was tried on a headset.**
+In `keyboard.hpp`. On the headset (Dec 27, 0.29.0) Steam's own keyboard comes, the installed replacement does not ([what we know](STATUS.md#0290-on-the-headset)).
 
 - **Asking.** `ShowKeyboard` with a user value of our own, not modal, `KeyboardFlag_Minimal` (each key is sent as it is pressed) and arrow keys. Always for several lines and 2000 characters, because an open keyboard also serves the next field. If the call fails or no keyboard is visible after 1.5 s: `ShowKeyboardForOverlay` with the window, after a `HideKeyboard` if SteamVR had accepted the first call. The call that worked is tried first next time.
 - **None comes.** `kbd_none` with `once`: the page's own keyboard for this field. After a second field without one `kbd_none` without `once`, and from then on at once for the rest of the run: the first time may only have been slow. `KeyboardAlreadyInUse` never counts towards that. One that appears up to 3 s after we gave up is closed again.
 - **Somebody else's.** One that was visible before we asked, a game's for example, is not ours: not asked, moved, pointed at or closed, and this field gets the page's own. In the 2 s after ours closed it is taken for ours.
-- **Is it there?** `FindOverlay` of `valve.steam.gamepadui.keyboard`, `system.keyboard`, `valve.steam.keyboard` and `org.framekeyboard.panel`, then `IsOverlayVisible`. By key only, never a scan.
+- **Is it there?** `FindOverlay` of `org.framekeyboard.panel` (the replacement, first because Steam's may still count as visible behind it), `valve.steam.gamepadui.keyboard`, `system.keyboard` and `valve.steam.keyboard`, then `IsOverlayVisible`. By key only, never a scan.
 - **Text.** Events of the global queue count only with our user value. Events of the window's own queue count as they are. If two queues bring the same, the one that spoke first counts.
-- **Closed.** A "closed" event within 2 s of asking does not count by itself: a replacement may be hiding SteamVR's. SteamVR's own overlay then no longer counts as visible, even if SteamVR still says so. No keyboard visible for 1 s does count. Later the event counts. A press into the field while none is visible asks again.
-- **Place.** Once, when it first appears: `SetKeyboardTransformAbsolute`, under the window's lower edge, 0.15 m nearer and tilted back 35 degrees. The numbers are guesses.
+- **Closed.** A "closed" event within 2 s of asking does not count by itself: a replacement may be hiding SteamVR's. SteamVR's own overlay then no longer counts as visible, even if SteamVR still says so. No keyboard visible for 1 s does count. Later the event counts. A new press into the field while none is visible asks again. The same press does not: it reports twice, when the trigger goes down and when it comes up, and in between a replacement may have closed SteamVR's without being there itself yet.
+- **Place.** Once, when it first appears: `SetKeyboardTransformAbsolute`, under the window's lower edge, 0.15 m nearer and tilted back 35 degrees. The numbers are guesses. A replacement is not placed.
+- **In the log,** each line starts with `window keyboard:`. `wanted, before it` lists the known keyboards, hidden or visible, the game and the Steam menu. For 5 s after a call every change of that list is logged with the seconds since the call, and so are `placed`, a second request of the same press, and what SteamVR says about opened and closed. No typed text. How to read it:
+  - The replacement stays `hidden` and Steam's `visible`: it does not react to our call.
+  - Steam's goes `hidden` and comes back: look at what stands right before, `placed` or a new `ShowKeyboard`.
+  - The replacement is `visible` and Steam's `hidden`: it works.
+  - No line at all: the field was not in the floating window, or Frame Cord's own keyboard is chosen.
 - **We close it** (`HideKeyboard`, `kbd_closed`) when the window is hidden, locked or closed, when the menu tab is used, in standby and before the helper leaves SteamVR. Not when SteamVR's server is gone.
 
 ### Who has the controllers
