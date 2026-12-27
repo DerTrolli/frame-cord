@@ -4,7 +4,7 @@ Checked Dec 26, 2026 against the code and the pull requests. The older dated log
 
 ## In one paragraph
 
-Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.28.0 on Dec 26, with detailed logging on** ([results](#0280-on-the-headset)): the window took the controllers from Beat Saber, the stick did not always move it, tracked hands had no gesture for it, and Vencord's own updater and backups were still in the settings. The recording added three faults nobody had seen: the first Go Live fell back to software, the window was drawn 30 times a second for nothing, and one of the closer looks never ended. **0.29.0 fixes all of them. It has not been tried on a headset yet** ([test round](DEVICE.md#test-round-for-0290)). **Still open: does a viewer see the right colours?** The headset's own check says yes, no person has. After that comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
+Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware-encoded Go Live have been used on the device. The floating SteamVR window with wrist buttons (off until switched on), the update button and Frame Cord's own launch screen came with 0.26.0 and are in use. **The owner tried 0.28.0 on Dec 26, with detailed logging on** ([results](#0280-on-the-headset)): the window took the controllers from Beat Saber, the stick did not always move it, tracked hands had no gesture for it, and Vencord's own updater and backups were still in the settings. The recording added three faults nobody had seen: the first Go Live fell back to software, the window was drawn 30 times a second for nothing, and one of the closer looks never ended. **0.29.0 fixes all of them. The test on the headset has begun** (Dec 27, [results so far](#0290-on-the-headset)): **Go Live has its right colours**, and the keyboard that the owner installed does not open for our window. After the test comes the [work plan](ROADMAP.md#work-plan-dec-24-2026).
 
 ## Releases and what is installed
 
@@ -12,11 +12,11 @@ Frame Cord works as a Discord app on the Frame: voice, chat, camera and hardware
 | --- | --- |
 | Newest version | [`app-v0.29.0`](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.29.0) (Dec 26), what is in it: [CHANGELOG](../CHANGELOG.md). CI publishes it from `main` after the build and the launch test. Before it: [0.28.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.28.0) (Dec 26), [0.27.1](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.1) (Dec 25), [0.27.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.27.0), [0.26.0](https://github.com/DerTrolli/frame-cord/releases/tag/app-v0.26.0) and [frame.25](https://github.com/DerTrolli/frame-cord/releases/tag/app-v1.7.3-frame.25) (Dec 24). |
 | Vesktop | v1.7.3 with Electron 45.8.2 (`app/UPSTREAM`), 57 patches (52 in 0.28.0). 1.7.3 brings stricter rules for who may call into the app and which permissions a page gets, so camera, microphone and Go Live need a look on the headset. |
-| On the owner's headset | **0.28.0** (Dec 26, from the recording). |
+| On the owner's headset | **0.29.0** (Dec 27, the owner read it in the settings). |
 
 ## Pull requests
 
-**0.29.0** is [PR 17](https://github.com/DerTrolli/frame-cord/pull/17), everything from the test of 0.28.0 in one update, merged on Dec 26 with the owner's go-ahead. Not tried on a headset yet ([test round](DEVICE.md#test-round-for-0290)). Two choices in it are the owner's to change ([12 and 13 in the list](ROADMAP.md#open-choices-for-the-owner)).
+**0.29.0** is [PR 17](https://github.com/DerTrolli/frame-cord/pull/17), everything from the test of 0.28.0 in one update, merged on Dec 26 with the owner's go-ahead. The owner is testing it ([test round](DEVICE.md#test-round-for-0290), [results so far](#0290-on-the-headset)). Two choices in it are the owner's to change ([12 and 13 in the list](ROADMAP.md#open-choices-for-the-owner)).
 
 0.28.0 is [PR 16](https://github.com/DerTrolli/frame-cord/pull/16), merged on Dec 26:
 
@@ -115,7 +115,7 @@ What only the recording showed:
 | **The first Go Live fell back to software** after 2 pictures. The page then used about 75 % of a core for it. The second one ran on the hardware encoder at 1080p, 4202 pictures without a stop | The dialog's preview gave the camera back while ffmpeg was already reading it. On this driver that ends every other reader ([why](ARCHITECTURE.md#hardware-encoder-path)) |
 | **The window was drawn 30 times a second** with nothing moving on it: 103 % of a core for all of Frame Cord with the window shown, 77 % hidden | The still card in the streamer's own tile was played as a video ([details](PERFORMANCE.md#what-was-found-on-the-way)) |
 | **The closer look at the JavaScript memory never ended**, and our reader threw away everything after it | Electron silently drops an answer that is nested too deeply, and Discord's page has such deep calls |
-| **The camera sends `RGB3` (24 bit), and the colour check on the GPU came back right** in 182 ms | The very format that made the stream red up to 0.27.0. With 0.28.0 the GPU gives the right colours back on the device. That a viewer sees them is still for a person to say |
+| **The camera sends `RGB3` (24 bit), and the colour check on the GPU came back right** in 182 ms | The very format that made the stream red up to 0.27.0. With 0.28.0 the GPU gives the right colours back on the device. A person confirmed it on 0.29.0 ([below](#0290-on-the-headset)) |
 | **No tab in SteamVR's menu** (`menu tab: off, started from Steam`) | As planned for one Frame Cord in the bar. Whether the owner saw one or two was not said |
 | Beat Saber: 90 pictures a second, about 15 dropped in the 2.4 minutes it ran | Beside the call, the stream and the window |
 
@@ -128,6 +128,23 @@ What 0.29.0 does about it. **Tested here with recorded Beat Saber play, stand-in
 - **Go Live** waits until the preview has let go of the camera, and an encoder that loses it all the same is started afresh. Only one that loses it again within 4 s leaves the stream to software.
 - **The streamer's own tile stands still** while the stream runs in hardware. Measured here: 30 pictures of the window a second before, none after.
 - **Detailed logging:** no look can hang any more, and the reader reads recordings of 0.28.0 to their end.
+
+### 0.29.0 on the headset
+
+The [test round](DEVICE.md#test-round-for-0290), Dec 27, with detailed logging on. Not finished; the recording has not been read yet.
+
+| Step | Result |
+| --- | --- |
+| 1. Update | The settings say 0.29.0. One or two Frame Cords in SteamVR's bar: asked, not answered |
+| 2. Settings | One section, as planned |
+| 3. Go Live, in a call with others | "stream works, colors are correct now". Microphone and the others' voices work. No message about software encoding "i think": the recording has to say |
+| 4 to 8. Stick, tracked hands, Beat Saber | Not reported yet |
+
+**New: the installed keyboard does not open.** The owner replaced SteamVR's keyboard with Full Keyboard. A field in our window brings Steam's own instead. The cause is **not known**. What we know:
+
+- The helper asks with `ShowKeyboard`, and Steam's own keyboard counts as visible within the same millisecond (recording of 0.28.0, once). It is then put under the window at once with `SetKeyboardTransformAbsolute`. If a replacement takes over a moment later, that call could bring Steam's own back in front: others saw that placing it makes it appear ([finding 8](OVERLAY-WINDOW.md#4-findings-that-shape-the-design)). **A guess, not tested.**
+- In that recording the keyboard was closed again 12 ms after it opened, because the page said that the field had lost the focus. Nobody reported it then.
+- Full Keyboard's repository and documents stay closed to us: its licence forbids use with Claude. What we need has to come from our own log, from SteamVR's interface and from what the owner sees.
 
 ### frame.25 on the headset
 
@@ -149,7 +166,7 @@ The owner's wishes from it: 30 fps for everybody (a stored 60 stays today), reso
 | --- | --- | --- |
 | Voice call, mic, speakers | Tested (Dec 13, frame.25 on Dec 24) | |
 | Discord camera (headset view) | Tested (Dec 13) | Colours correct. |
-| Go Live, hardware encode, 720p30 | Used (Dec 14 and Dec 24). **Colours wrong up to 0.27.0** | A full Beat Saber song on frame.6. On 0.27.0 with somebody in the call: only black, white and red ([details](#0270-on-the-headset)). Fixed in 0.27.1; on 0.28.0 the device's own colour check was right, **a viewer has yet to confirm it**. |
+| Go Live, hardware encode, 720p30 | Used (Dec 14 and Dec 24). **Colours wrong up to 0.27.0** | A full Beat Saber song on frame.6. On 0.27.0 with somebody in the call: only black, white and red ([details](#0270-on-the-headset)). Fixed in 0.27.1; on 0.28.0 the device's own colour check was right, and **on 0.29.0 the owner, in a call with others, says that the colours are correct** (Dec 27). |
 | Go Live at 480p, at 60 fps and at 1080p30 | 1080p30 "seems to be smooth" (Dec 24, 0.27.0). 480p gave a picture. 60 fps: **no recorded test** | 1080p is offered to Nitro accounts as a test. |
 | Taking the headset off while streaming | **Not verified** | The stream waits for the camera and gets a fresh encoder (0.26.0). Seen only with a stand-in camera. |
 | Game audio in Go Live | Partly | The app's audio source can be picked; a game-only source was not listed in one test. |
@@ -174,7 +191,7 @@ Automated tests (CI on ARM64): headset view, unit, end to end in Electron, probe
 Found by reading code or from device runs; "not verified" means nobody has reproduced it.
 
 1. **480p streams were probably garbled up to frame.24.** 854x480 does not fit the encoder's steps of 128. Read from the code and simulated, never seen on the headset ([details](PERFORMANCE.md#480p-is-probably-garbled-from-the-code-not-seen)). frame.25 pads the picture (patch 0036) and makes 720p the default. **To confirm on the headset.**
-2. **Wrong colours in hardware Go Live up to 0.27.0: only black, white and red.** Seen by the owner on 0.27.0, very likely in every version with the hardware encoder ([cause](PERFORMANCE.md#red-pictures-up-to-0270)). Fixed in 0.27.1 (patch 0049), and the GPU's colours are checked on the device (patch 0052). An earlier fix for the colour matrix (patch 0037, frame.25) is also needed but did not help alone. **To confirm on the headset.**
+2. **Wrong colours in hardware Go Live up to 0.27.0: only black, white and red.** Seen by the owner on 0.27.0, very likely in every version with the hardware encoder ([cause](PERFORMANCE.md#red-pictures-up-to-0270)). Fixed in 0.27.1 (patch 0049), and the GPU's colours are checked on the device (patch 0052). An earlier fix for the colour matrix (patch 0037, frame.25) is also needed but did not help alone. **Confirmed on the headset with 0.29.0** (Dec 27).
 3. **SteamVR tab only, fixed in frame.25, not tried on a headset:** the helper could start SteamVR (another project reports that this can leave the headset stuck on passthrough), it gave up silently when it could not start, a crashed app was not started again, Restart lowered the app's priority each time, and a letter typed quickly could overtake Enter or Backspace.
 4. **Started from Steam, Go Live never got the hardware encoder.** Steam passes its own `LD_LIBRARY_PATH` (`~/.local/share/Steam/steamrtarm64`) to the launcher and everything after it. The system's ffmpeg then loads Steam's smaller `libavformat.so.62` and dies with `undefined symbol: avpriv_mpegts_parse_close`. Found on Dec 24 on SteamOS 0.5.12 and reproduced by hand there; with a clean environment ffmpeg works, so SteamOS is fine. Fixed twice: launcher v7 drops `LD_LIBRARY_PATH` and `LD_PRELOAD` (reaches installed headsets by itself), and the app starts ffmpeg without them (patch 0039, in 0.26.0). **To confirm on the headset**, started from Steam.
    **It also stayed hidden:** Go Live fell back to software encoding and said so only in `app.log`. From 0.26.0 it says so on screen. And up to frame.25, when ffmpeg stopped giving pictures in the middle of a stream, viewers kept a frozen picture; 0.26.0 restarts it.
